@@ -10,8 +10,11 @@
 #include "UriParser.h"
 
 #include "Base64.h"
+#include "ClashSubset.h"
+#include "SingBoxSubset.h"
 #include "SubscriptionDecoder.h"
 #include "XhttpExtra.h"
+#include "YamlLite.h"
 #include "parse_internal.h"
 
 #include <QUrl>
@@ -510,6 +513,21 @@ QString normalizeFingerprint(const QString &fp, QStringList *warnings)
     return QStringLiteral("chrome");
 }
 
+bool isSupportedSsMethod(const QString &method)
+{
+    // 【实测口径】Xray 26.11.9 只认这五种（表见 SPEC §分享链接字段映射）。
+    // 老加密（rc4-md5 / aes-256-cfb / ...）内核直接拒绝，必须在解析层挡掉，
+    // 否则用户看到的是"节点在列表里、点连接就失败"。
+    static const QStringList kMethods = {
+        QStringLiteral("aes-128-gcm"),
+        QStringLiteral("aes-256-gcm"),
+        QStringLiteral("chacha20-ietf-poly1305"),
+        QStringLiteral("2022-blake3-aes-128-gcm"),
+        QStringLiteral("2022-blake3-aes-256-gcm"),
+    };
+    return kMethods.contains(method.trimmed().toLower());
+}
+
 bool normalizeUuid(const QString &in, QString *out)
 {
     QString uuid = in.trimmed().toLower();
@@ -853,6 +871,29 @@ bool parseMetaLine(const QString &line, SubscriptionMeta *meta)
     return true; // 其它 '#' / '//' 行一律忽略
 }
 
+// 扫一遍正文里的 `#` / `//` 元信息行。
+//
+// 为什么 Clash / sing-box 两条路径也要调它：
+//   · Clash 配置里的 `# subscription-userinfo: ...` 是**同期机场生态的惯例**
+//     （很多机场给三种格式的订阅都在头部带同一行），漏扫的后果是节点页流量条
+//     在这条路径上永远是空的 —— 用户会以为"这个订阅没有流量信息"。
+//   · sing-box 的 JSON 里不会有注释，但调用它的成本是零（没有 '#' 行就什么都不做）。
+//
+// 注意：只认 `#` / `//` 开头的行，且必须含 ':' —— 这样 YAML 正文里的
+//      `# 这是注释` 不会污染 meta（parseMetaLine 对无冒号的行直接返回）。
+SubscriptionMeta scanMetaLines(const QString &text)
+{
+    SubscriptionMeta meta;
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.startsWith(QLatin1Char('#')) || line.startsWith(QStringLiteral("//"))) {
+            parseMetaLine(line, &meta);
+        }
+    }
+    return meta;
+}
+
 } // namespace
 
 } // namespace detail
@@ -944,7 +985,64 @@ ParsedSubscription parseLines(const QString &text, QString *decodeErrorCode,
         decodeErrorDetail->clear();
     }
 
-    // —— 入口：整份解码（SPEC R3，方案 A）——
+    // —— 入口 ①：**先判订阅形态**（分享链接列表 / Clash YAML / sing-box JSON）——
+    //
+    // 为什么嗅探放在 base64 解码之前：Clash YAML 与 sing-box JSON 都不是
+    // "xxx:// 行列表"，若先走解码再逐行 parse()，它们会被判成
+    // "整份无法识别（XE-SUB-FMT-004）" —— 用户看到的就是"我的订阅导不进来"。
+    // 而这两个形态的正文**自身带足够强的语法锚点**（顶格 `proxies:` /
+    // 顶层 `outbounds`），先认出来最省事，也避免把一份 YAML 当 base64 去试解。
+    //
+    // 顺序：Clash → sing-box → 分享链接。前两者都要求强锚点，
+    // 所以一份普通的 `vless://...` 列表永远不会被误判成配置。
+    if (YamlLite::looksLikeClashYaml(text)) {
+        ClashSubset::Result parsed = ClashSubset::parse(text);
+        if (parsed.ok) {
+            result.nodes = parsed.nodes;
+            result.skipped = parsed.skipped;
+            // Clash 配置里没有 `#subscription-userinfo`，但可能带同样的注释行；
+            // 扫一遍让"流量条"在这条路径上也能工作（不扫就永远是空的）。
+            result.meta = detail::scanMetaLines(text);
+            if (result.meta.title.isEmpty() && !parsed.title.isEmpty()) {
+                result.meta.title = parsed.title;
+            }
+            result.sourceFormat = ParsedSubscription::SourceFormat::ClashYaml;
+            return result;
+        }
+        // 锚点像 Clash 但解析失败：**不要**退回逐行解析（只会得到"跳过 N 行"），
+        // 直接把格式原因报上去，用户才知道是 YAML 写坏了还是订阅坏了。
+        if (decodeErrorCode != nullptr) {
+            *decodeErrorCode = codes::kSubFormat;
+        }
+        if (decodeErrorDetail != nullptr) {
+            *decodeErrorDetail = parsed.errorLine > 0
+                                     ? QStringLiteral("Clash 配置第 %1 行：%2")
+                                           .arg(parsed.errorLine)
+                                           .arg(parsed.errorDetail)
+                                     : parsed.errorDetail;
+        }
+        return result;
+    }
+
+    if (SingBoxSubset::looksLikeSingBox(text)) {
+        SingBoxSubset::Result parsed = SingBoxSubset::parse(text);
+        if (parsed.ok) {
+            result.nodes = parsed.nodes;
+            result.skipped = parsed.skipped;
+            result.meta = detail::scanMetaLines(text);
+            result.sourceFormat = ParsedSubscription::SourceFormat::SingBoxJson;
+            return result;
+        }
+        if (decodeErrorCode != nullptr) {
+            *decodeErrorCode = codes::kSubFormat;
+        }
+        if (decodeErrorDetail != nullptr) {
+            *decodeErrorDetail = parsed.errorDetail;
+        }
+        return result;
+    }
+
+    // —— 入口 ②：分享链接列表（原路径，含整份 base64 解码，SPEC R3 方案 A）——
     //
     // 这一步是本函数**最重要的一行**：真实机场订阅常常是整份 base64
     // （实测 2026-11-28：114 KB 的正文解出 120 行 vless://）。
@@ -966,6 +1064,32 @@ ParsedSubscription parseLines(const QString &text, QString *decodeErrorCode,
         return result;
     }
     result.decodedFromBase64 = decoded.wasBase64;
+    result.sourceFormat = ParsedSubscription::SourceFormat::ShareLinks;
+
+    // base64 解出来之后，**还有一次机会**是 Clash / sing-box：
+    // 真实机场确实有把 YAML 整份 base64 之后再吐出来的（少见，但出现过）。
+    // 不在这里补这一刀，那类订阅会一路走到"逐行 parse()"，然后 0 个节点。
+    if (decoded.wasBase64) {
+        if (YamlLite::looksLikeClashYaml(decoded.text)) {
+            ClashSubset::Result parsed = ClashSubset::parse(decoded.text);
+            if (parsed.ok) {
+                result.nodes = parsed.nodes;
+                result.skipped = parsed.skipped;
+                result.meta = detail::scanMetaLines(decoded.text);
+                result.sourceFormat = ParsedSubscription::SourceFormat::ClashYaml;
+                return result;
+            }
+        } else if (SingBoxSubset::looksLikeSingBox(decoded.text)) {
+            SingBoxSubset::Result parsed = SingBoxSubset::parse(decoded.text);
+            if (parsed.ok) {
+                result.nodes = parsed.nodes;
+                result.skipped = parsed.skipped;
+                result.meta = detail::scanMetaLines(decoded.text);
+                result.sourceFormat = ParsedSubscription::SourceFormat::SingBoxJson;
+                return result;
+            }
+        }
+    }
 
     const QStringList lines = decoded.text.split(QLatin1Char('\n'));
     for (qsizetype i = 0; i < lines.size(); ++i) {

@@ -92,6 +92,37 @@ bool onlyCommentLines(const QString &text)
     return sawAny;
 }
 
+// 解出来的文本"算不算订阅正文"。
+//
+// 三个强锚点（理由见 decode() 里 ② 的注释）：分享链接 / Clash YAML / sing-box JSON。
+// 这里的判据刻意比 UriParser 里的嗅探更宽松一点（只判"疑似"）：
+//   · 解码层只负责"要不要采用解码结果"，采用之后由 parser 精确判定形态；
+//   · 若这里判错成"不是订阅"，用户得到的是 FMT-004（完全无从下手）；
+//     若这里判宽了，最坏结果只是把一份不像订阅的 base64 交给 parser，
+//     而 parser 会给出准确的"Clash 配置第 N 行……"之类的原因。
+//   两种错法的代价不对称，所以这里选**宽松**。
+bool looksLikeSubscriptionBody(const QString &text)
+{
+    if (text.contains(kSchemeMarker)) {
+        return true;
+    }
+    // Clash YAML：顶格（或两格内）出现 `proxies:`
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.startsWith(QLatin1String("proxies:"))) {
+            return true;
+        }
+    }
+    // sing-box JSON：顶层对象里出现 "outbounds"
+    const QString trimmed = text.trimmed();
+    if (trimmed.startsWith(QLatin1Char('{')) && trimmed.endsWith(QLatin1Char('}'))
+        && trimmed.contains(QLatin1String("\"outbounds\""))) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 namespace SubscriptionDecoder {
@@ -116,21 +147,34 @@ Decoded decode(const QString &raw)
         return result;
     }
 
-    // —— ② 整串是合法 base64，且解出的内容含 "://" ——
+    // —— ② 整串是合法 base64，且解出的内容"像订阅" ——
     //
     // 顺序不能反：必须**先**试解码再看结果，而不是先看原文有没有 "://"。
     // 反过来的话，一份"base64 里恰好含 //"的正文会被当成明文（base64 字母表
     // 里确实有 '/'，且 "//" 在 base64 里非常常见）。
+    //
+    // 【2026-11-28 扩展：语义锚点不止 "://"】
+    //   原来只认"解出来含 ://"，理由是"base64 字母表里没有 ':'，解出 :// 不可能是巧合"。
+    //   但用户要求支持 Clash / sing-box 订阅之后，这个判据漏掉了两类真实形态：
+    //     · 整份 Clash YAML 被 base64 包一层（机场确实这么干）；
+    //     · 整份 sing-box JSON 同理。
+    //   它们解出来**一个 "://" 都没有**，于是被下面的 ③ 判成"明文不含 ://"→
+    //   FMT-004，用户看到的就是"我的订阅导不进来"。
+    //   所以锚点集合扩成三个，且都必须是**强**锚点（宁可漏认、不可误认）：
+    //     · "://"                          —— 分享链接列表
+    //     · 行首 `proxies:`（顶格或两格内） —— Clash YAML
+    //     · 顶层 JSON 且含 "outbounds"      —— sing-box
+    //   仍然**只解码一次**，绝不二次解码（SPEC R3 末句）。
     QByteArray decodedBytes;
     if (Base64::decode(trimmed, &decodedBytes)) {
         const QString decodedText = normalizeNewlines(toText(decodedBytes));
-        if (decodedText.contains(kSchemeMarker)) {
+        if (looksLikeSubscriptionBody(decodedText)) {
             result.ok = true;
             result.text = decodedText;
             result.wasBase64 = true;
             return result;
         }
-        // 解出来但里面没有 "://" → 不是订阅正文（可能是别的 base64 内容）。
+        // 解出来但不像订阅正文 → 不是订阅（可能是别的 base64 内容）。
         // **不要**在这里报错：继续走③，让"明文含 ://"的路径去判。
         // 这一条正是"明文恰好像 base64"的兜底。
     }

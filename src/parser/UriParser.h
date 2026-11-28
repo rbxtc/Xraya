@@ -76,9 +76,24 @@ struct LineResult {
 };
 
 struct ParsedSubscription {
+    // 订阅正文的**真实形态**（2026-11-28 新增：用户要求支持 Clash / sing-box 订阅）
+    //
+    // 为什么要把它回传给调用方，而不是让调用方自己猜：
+    //   · 日志里"这份订阅是 Clash YAML"能立刻解释"为什么没有 base64 解码"；
+    //   · 导入汇总文案要说清来源（用户贴了一份 sing-box 配置进来，得让他确认
+    //     程序真的读懂了，而不是碰巧"节点数 0 但没报错"）；
+    //   · 将来若要给 Clash 路径加"忽略 proxy-providers"之类的提示，判据在这里，
+    //     不必在 UI 层再嗅一遍正文。
+    enum class SourceFormat {
+        ShareLinks,     // `vmess://` / `vless://` … 行列表（含整份 base64，原路径）
+        ClashYaml,      // Clash / Mihomo YAML（`proxies:`）
+        SingBoxJson,    // sing-box 配置 JSON（`outbounds`）
+    };
+
     QVector<LineResult> nodes;    // 所有 xxx:// 行（含"识别出但不支持"的 ok=true 结果）
     QVector<LineResult> skipped;  // ok=false 的行
     SubscriptionMeta    meta;     // 从 `#subscription-userinfo:` 等行解析出来的元信息
+    SourceFormat        sourceFormat = SourceFormat::ShareLinks;
 
     // 本次解析是否在**入口处**做过一次整份 base64 解码（SPEC R3②）。
     //

@@ -1,0 +1,144 @@
+# 测试用 Clash / Mihomo 订阅（手工构造，非真实机场数据）
+#
+# 覆盖真实 Clash 订阅里出现过的全部写法：
+#   - vless + reality + grpc
+#   - vless + tls + ws（带 ws-opts headers.Host 与 path）
+#   - vmess + ws + tls，alterId>0（应降级为 AEAD）
+#   - trojan + ws + tls
+#   - ss（aes-256-gcm，接受）
+#   - ss（rc4-md5，白名单外 → 跳过）
+#   - hysteria2（hy2 别名也要认）
+#   - tuic（内核不支持，但要可见地落库）
+#   - 认不出的 type（anytls → 可见地不支持）
+#   - skip-cert-verify: true（allowInsecure 家族，识别并丢弃）
+#   - network: h2（应迁移到 xhttp）
+#   - 流式 alpn、引号包裹的字符串、行内注释
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+# profile-title: 测试用 Clash 订阅
+# subscription-userinfo: upload=1073741824; download=2147483648; total=107374182400; expire=1800000000
+
+proxies:
+  - name: "🇭🇰 香港-REALITY-grpc"
+    type: vless
+    server: hk1.example.com
+    port: 443
+    uuid: 11111111-2222-4333-8444-555555555555
+    tls: true
+    servername: www.example.com
+    client-fingerprint: chrome
+    flow: xtls-rprx-vision
+    network: grpc
+    grpc-opts:
+      grpc-service-name: mygrpc
+    reality-opts:
+      public-key: nvHo50Qb3yfop-E4H215Lh6YMvPgX7yAxh-GRGMGmBc
+      short-id: a1b2c3d4
+    udp: true
+
+  - name: 日本-TLS-ws
+    type: vless
+    server: jp2.example.com
+    port: 8443
+    uuid: 11111111-2222-4333-8444-666666666666
+    tls: true
+    servername: jp2.example.com
+    network: ws
+    ws-opts:
+      path: /ws/path
+      headers:
+        Host: cdn.example.com
+    alpn: [h2, http/1.1]
+
+  - name: 新加坡-vmess-ws
+    type: vmess
+    server: sg3.example.com
+    port: 2053
+    uuid: 11111111-2222-4333-8444-777777777777
+    alterId: 64
+    cipher: auto
+    tls: true
+    network: ws
+    ws-opts:
+      path: /vm
+      headers:
+        Host: sg3.example.com
+
+  - name: 台湾-trojan-ws
+    type: trojan
+    server: tw4.example.com
+    port: 443
+    password: 'trojan#pass"word'
+    network: ws
+    ws-opts:
+      path: /tj
+      headers:
+        Host: tw4.example.com
+    skip-cert-verify: true
+
+  - name: 韩国-ss-gcm
+    type: ss
+    server: kr5.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: ss-password-123
+    udp: true
+
+  - name: 美国-ss-legacy-cipher
+    type: ss
+    server: us6.example.com
+    port: 8389
+    cipher: rc4-md5
+    password: old-cipher-password
+
+  - name: 德国-hysteria2
+    type: hysteria2
+    server: de7.example.com
+    port: 443
+    password: hy2-password
+    sni: de7.example.com
+    obfs: none
+
+  - name: 法国-hy2-alias
+    type: hy2
+    server: fr8.example.com
+    port: 8443
+    password: hy2-alias-password
+
+  - name: 荷兰-tuic
+    type: tuic
+    server: nl9.example.com
+    port: 443
+    uuid: 11111111-2222-4333-8444-888888888888
+    password: tuic-password
+
+  - name: 加拿大-anytls
+    type: anytls
+    server: ca10.example.com
+    port: 443
+    password: anytls-password
+
+  - name: 澳洲-h2-migrated
+    type: vless
+    server: au11.example.com
+    port: 443
+    uuid: 11111111-2222-4333-8444-999999999999
+    tls: true
+    network: h2
+    h2-opts:
+      path: /h2path
+      host:
+        - h2.example.com
+        - backup.example.com
+
+proxy-groups:
+  - name: 自动选择
+    type: url-test
+    proxies:
+      - "🇭🇰 香港-REALITY-grpc"
+      - 日本-TLS-ws
+
+rules:
+  - MATCH,自动选择

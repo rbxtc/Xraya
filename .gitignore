@@ -63,9 +63,11 @@ team/
 tools/ui-shots/
 
 # —— 运行期数据目录（若有人把 XRAYA_DATA_DIR 指进仓库）——
-logs/
-data/
-config/config.json
+# 注意：必须写成根锚定的 `/data/` 与 `/config/`。
+# 早期版本写成 `data/`，结果把 tests/data/ 下的测试 fixture 也一起忽略了 ——
+# 那些 fixture 是**测试的输入**，不进仓库等于测试在别人的机器上直接跳过。
+/data/
+/config/config.json
 
 # —— 编辑器 / 系统 ——
 .vscode/

@@ -35,18 +35,15 @@ ParseOutcome failure(const QString &code, const QString &field, const QString &d
     return outcome;
 }
 
-// Xray 内核支持的 ss 加密方式白名单（SPEC §分享链接字段映射）。
-// 白名单外（rc4-md5、aes-256-cfb 这类老加密）内核直接拒绝，必须在解析层挡掉。
+// Xray 内核支持的 ss 加密方式白名单。
+//
+// **表本身已移到 parse_internal.h 的 detail::isSupportedSsMethod** —— 因为
+// Clash YAML 与 sing-box JSON 两个新入口也要判同一件事，三份拷贝必然会走散
+// （症状：某个 method 只在一条路径上被放行，表现为"某份订阅的节点就是连不上"）。
+// 这里保留一个薄转发，只是为了让本文件读起来仍然自洽。
 bool isSupportedMethod(const QString &method)
 {
-    static const QStringList kMethods = {
-        QStringLiteral("aes-128-gcm"),
-        QStringLiteral("aes-256-gcm"),
-        QStringLiteral("chacha20-ietf-poly1305"),
-        QStringLiteral("2022-blake3-aes-128-gcm"),
-        QStringLiteral("2022-blake3-aes-256-gcm"),
-    };
-    return kMethods.contains(method.trimmed().toLower());
+    return UriParser::detail::isSupportedSsMethod(method);
 }
 
 bool is2022Method(const QString &method)

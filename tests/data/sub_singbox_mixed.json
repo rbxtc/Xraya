@@ -1,0 +1,112 @@
+{
+  "log": { "level": "info", "timestamp": true },
+  "dns": {
+    "servers": [{ "tag": "dns-remote", "address": "https://1.1.1.1/dns-query" }]
+  },
+  "inbounds": [
+    { "type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": ["香港-vless-reality", "日本-vless-ws", "direct"],
+      "default": "香港-vless-reality"
+    },
+    {
+      "type": "vless",
+      "tag": "香港-vless-reality",
+      "server": "hk1.example.com",
+      "server_port": 443,
+      "uuid": "22222222-3333-4444-8555-666666666666",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.example.com",
+        "utls": { "enabled": true, "fingerprint": "chrome" },
+        "reality": {
+          "enabled": true,
+          "public_key": "nvHo50Qb3yfop-E4H215Lh6YMvPgX7yAxh-GRGMGmBc",
+          "short_id": "deadbeef",
+          "handshake": { "server": "www.example.com", "server_port": 443 }
+        }
+      },
+      "transport": { "type": "grpc", "service_name": "singgrpc" }
+    },
+    {
+      "type": "vless",
+      "tag": "日本-vless-ws",
+      "server": "jp2.example.com",
+      "server_port": 8443,
+      "uuid": "22222222-3333-4444-8555-777777777777",
+      "tls": {
+        "enabled": true,
+        "server_name": "jp2.example.com",
+        "alpn": ["h2", "http/1.1"]
+      },
+      "transport": {
+        "type": "ws",
+        "path": "/sbws",
+        "headers": { "Host": "cdn.example.com" }
+      }
+    },
+    {
+      "type": "vmess",
+      "tag": "新加坡-vmess",
+      "server": "sg3.example.com",
+      "server_port": 2053,
+      "uuid": "22222222-3333-4444-8555-888888888888",
+      "security": "auto",
+      "tls": { "enabled": true, "server_name": "sg3.example.com" },
+      "transport": { "type": "ws", "path": "/vm", "headers": { "Host": "sg3.example.com" } }
+    },
+    {
+      "type": "trojan",
+      "tag": "台湾-trojan",
+      "server": "tw4.example.com",
+      "server_port": 443,
+      "password": "trojan-sb-password",
+      "tls": { "enabled": true, "server_name": "tw4.example.com", "insecure": true },
+      "transport": { "type": "httpupgrade", "path": "/tjh", "host": "tw4.example.com" }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "韩国-ss",
+      "server": "kr5.example.com",
+      "server_port": 8388,
+      "method": "chacha20-ietf-poly1305",
+      "password": "ss-sb-password"
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "美国-ss-old",
+      "server": "us6.example.com",
+      "server_port": 8389,
+      "method": "aes-256-cfb",
+      "password": "old-sb-password"
+    },
+    {
+      "type": "hysteria2",
+      "tag": "德国-hysteria2",
+      "server": "de7.example.com",
+      "server_port": 443,
+      "password": "hy2-sb-password",
+      "tls": { "enabled": true, "server_name": "de7.example.com" }
+    },
+    {
+      "type": "tuic",
+      "tag": "荷兰-tuic",
+      "server": "nl9.example.com",
+      "server_port": 443,
+      "uuid": "22222222-3333-4444-8555-999999999999",
+      "password": "tuic-sb-password"
+    },
+    { "type": "direct", "tag": "direct" },
+    { "type": "block", "tag": "block" },
+    { "type": "dns", "tag": "dns-out" }
+  ],
+  "route": {
+    "rules": [{ "outbound": "proxy", "network": "tcp,udp" }],
+    "final": "proxy"
+  }
+}

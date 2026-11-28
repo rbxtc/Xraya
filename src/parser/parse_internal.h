@@ -150,6 +150,16 @@ bool validateCombination(Transport transport, Security security, QString *reason
 // 其它 → chrome + warning。返回规范化后的值。
 QString normalizeFingerprint(const QString &fp, QStringList *warnings);
 
+// Shadowsocks 加密方式白名单（**全项目唯一一份**）。
+//
+// 为什么必须收敛到一处：分享链接（parse_ss.cpp）、Clash YAML（ClashSubset.cpp）、
+// sing-box JSON（SingBoxSubset.cpp）三个入口都要判同一件事。三份白名单里
+// 只要有一份多写/少写一个 method，症状就是"这条订阅的节点导进来了、就是连不上"，
+// 而排查的人根本想不到是三个文件不一致。内核支持哪些 method 是**内核事实**，
+// 不是各入口的偏好。
+bool isSupportedSsMethod(const QString &method);
+
+
 // UUID 规范化：大小写无关，输出小写 36 位（8-4-4-4-12 十六进制）。
 // 非法（含缺省、长度不对、含非十六进制）→ false。
 bool normalizeUuid(const QString &in, QString *out);
