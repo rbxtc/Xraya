@@ -67,8 +67,29 @@ public:
     // 单次尝试的超时。3 秒的取舍：
     //   · 用户点完在等，超过 3 秒他就开始怀疑"是不是没反应"；
     //   · 跨境节点握手 1~2 秒是常态，设 1 秒会误杀大量正常节点。
-    // 注意：v6 失败后退回 v4 是**第二次尝试**，各自计时，总上限约 6 秒。
     static constexpr int kTimeoutMs = 3000;
+
+    // ⚠️ v6 的试探窗口要比 v4 短。
+    //
+    // 用户要求是"有 ipv6 就用 ipv6"，语义是**优先试**，不是"必须等满"。
+    // 实测（QA 2026-11-28）：双栈域名 www.qq.com:443 成功但耗时 3195ms ——
+    // 因为先试 AAAA、等满 3 秒超时才退回 v4。机场节点里"域名有 AAAA 但
+    // 那个地址不通"并不少见，每次都白等 3 秒，用户体感是"测延迟特别慢"。
+    //
+    // 1.5 秒足够给真正的 v6 节点完成握手（国内 v6 RTT 通常 10~60ms，
+    // 跨境 v6 也很少超过 1 秒），又不会让"v6 不通"的常见情况白等太久。
+    static constexpr int kIpv6ProbeTimeoutMs = 1500;
+
+    // **全局截止**：从发起解析算起的总时长上限。
+    //
+    // 这条是补一个真 bug（QA 实测 23803ms）。原来的实现按候选地址逐个试、
+    // 每个各给 kTimeoutMs，而候选数量是解析出来的**全部地址** —— 一个域名
+    // 有 8 条 A 记录就是 8 × 3 = 24 秒。注释写的是"总上限约 6 秒"（按
+    // "最多一个 v6 + 一个 v4"推的），代码是 N 次，两者对不上。
+    //
+    // UI 是异步的不卡，但"正在测…"挂 24 秒，用户会以为死了。
+    // 加全局截止后，无论多少候选，到点就报"超时（已试 N/M 个地址）"。
+    static constexpr int kTotalBudgetMs = 6000;
 
     // 开始测量。会先取消上一次未完成的（幂等，用户连点两下不会产生并发）。
     void probe(const QString &host, int port);
@@ -102,6 +123,9 @@ private:
     QTcpSocket *m_socket = nullptr;
     QTimer *m_timeout = nullptr;
     QElapsedTimer m_clock;
+    // 全局预算计时（从 probe() 发起算起），到点强制收敛。
+    QElapsedTimer m_budgetClock;
+    QTimer *m_budgetTimer = nullptr;
     bool m_busy = false;
 
     // 本次测量解析出的候选地址（已按"IPv6 优先"排好序）。

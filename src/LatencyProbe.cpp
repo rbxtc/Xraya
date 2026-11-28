@@ -57,6 +57,29 @@ void LatencyProbe::probe(const QString &host, int port)
     //
     // 计时从**发起解析**开始：这正是用户点完之后开始等的那一刻。
     m_clock.start();
+    m_budgetClock.start();
+    // 全局预算：到点无论还剩多少候选都强制收敛，避免"正在测…"挂几十秒。
+    if (m_budgetTimer == nullptr) {
+        m_budgetTimer = new QTimer(this);
+        m_budgetTimer->setSingleShot(true);
+        connect(m_budgetTimer, &QTimer::timeout, this, [this] {
+            if (!m_busy)
+                return;
+            // 分两种情况报告，否则会出现"已试 0/0 个地址"这种对用户无意义的话。
+            if (m_candidates.isEmpty()) {
+                // 预算在**解析阶段**就用完了：慢 DNS 或解析服务不可达。
+                failWith(QStringLiteral("超时（域名解析超过 %1 秒）")
+                             .arg(kTotalBudgetMs / 1000.0, 0, 'g', 2));
+                return;
+            }
+            // 报告已经试了几个，用户才知道"不是只试了一个就放弃"。
+            const int tried = qMin(m_attemptIndex + 1, int(m_candidates.size()));
+            failWith(QStringLiteral("超时（已试 %1/%2 个地址）")
+                         .arg(tried)
+                         .arg(m_candidates.size()));
+        });
+    }
+    m_budgetTimer->start(kTotalBudgetMs);
     ++m_lookupCounter;
     m_lookupId = m_lookupCounter;
     const int thisId = m_lookupId;
@@ -121,13 +144,16 @@ void LatencyProbe::startAttempt()
             //
             // ⚠️ 必须显式标记 m_timedOut：定时器触发时 socket 的 error()
             //    往往还是 NoError（连接还在 SYN 重传中，网络栈没放弃），
-            //    于是分类会落到 default 分支报"连接失败"——把"等了 3 秒
+            //    于是分类会落到 default 分支报"连接失败"——把"等满超时
             //    没人应答"说成"连接失败"，诊断信息就丢了。
             m_timedOut = true;
             onSocketError();
         });
     }
-    m_timeout->start(kTimeoutMs);
+    // v6 用更短的试探窗口：用户要的是"优先试 v6"，不是"必须等满"。
+    // 详见 kIpv6ProbeTimeoutMs 的注释（实测双栈域名白等 3 秒才退回 v4）。
+    const bool isV6 = target.protocol() == QAbstractSocket::IPv6Protocol;
+    m_timeout->start(isV6 ? kIpv6ProbeTimeoutMs : kTimeoutMs);
 
     // 直接连已解析的地址：地址族是我们自己挑的，不让 QTcpSocket 再解析一遍
     // （否则它可能选回 v4，用户要求的优先级就失效了）。
@@ -209,6 +235,8 @@ void LatencyProbe::finishWith(int rttMs)
     if (!m_busy)
         return;
     const Family fam = m_lastFamily;
+    if (m_budgetTimer != nullptr)
+        m_budgetTimer->stop();
     teardownSocket();
     m_busy = false;
     emit finished(rttMs, fam);
@@ -218,6 +246,8 @@ void LatencyProbe::failWith(const QString &reason)
 {
     if (!m_busy)
         return;
+    if (m_budgetTimer != nullptr)
+        m_budgetTimer->stop();
     teardownSocket();
     m_busy = false;
     emit failed(reason);
@@ -227,12 +257,21 @@ void LatencyProbe::cancel()
 {
     if (!m_busy)
         return;
+    if (m_budgetTimer != nullptr)
+        m_budgetTimer->stop();
     teardownSocket();
     m_busy = false;
 }
 
 void LatencyProbe::teardownSocket()
 {
+    // ⚠️ 这里**只停本次尝试的定时器**，不能停全局预算定时器。
+    //
+    // 踩过的坑：teardownSocket() 在每次尝试之间都会被调用（换下一个候选
+    // 地址时），如果它把 m_budgetTimer 也停掉，那预算就永远不会触发 ——
+    // 实测 8 个候选仍然耗时 24.5 秒，和加预算之前一模一样。
+    // 预算的生命周期是"整次 probe()"，所以在 finishWith/failWith/cancel
+    // 那三个真正的收敛点停它。
     if (m_timeout != nullptr)
         m_timeout->stop();
     if (m_socket != nullptr) {
