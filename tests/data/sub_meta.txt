@@ -1,0 +1,11 @@
+#subscription-userinfo: upload=1234; download=5678; total=99999; expire=1735689600
+#profile-title: 我的机场
+#profile-update-interval: 12
+# 这一行是纯注释，也不是节点
+// 这也是注释行
+
+vmess://eyJ2IjogIjIiLCAicHMiOiAiXHVkODNjXHVkZGVmXHVkODNjXHVkZGY1IFx1NjVlNVx1NjcyY1x1NGUxY1x1NGVhYyAwMSIsICJhZGQiOiAianAxLmV4YW1wbGUuY29tIiwgInBvcnQiOiAiNDQzIiwgImlkIjogIjM5ODAxZDI2LTA1NTYtNDU1ZS1iZDEzLWUwZTAzZTk2ZmI0ZSIsICJhaWQiOiAiMCIsICJzY3kiOiAiYXV0byIsICJuZXQiOiAid3MiLCAidHlwZSI6ICJub25lIiwgImhvc3QiOiAianAxLmV4YW1wbGUuY29tIiwgInBhdGgiOiAiL3JheSIsICJ0bHMiOiAidGxzIiwgInNuaSI6ICJqcDEuZXhhbXBsZS5jb20ifQ==
+vless://39801d26-0556-455e-bd13-e0e03e96fb4e@us1.example.com:443?encryption=none&security=reality&pbk=uePc2zjj3nZ3oYRCPcXJWbzNCoJvYNm-eM2YW3toByI&fp=chrome&sni=www.microsoft.com&sid=6ba85179&type=tcp#🇺🇸 美国洛杉矶 02
+trojan://mypassword@hk1.example.com:443?security=tls&sni=hk1.example.com&type=ws&path=/trojan#🇭🇰 香港 03
+ss://YWVzLTI1Ni1nY206cGFzczEyMw@sg1.example.com:8388#🇸🇬 新加坡 04
+hysteria2://pass@hy.example.com:443?sni=hy.example.com#🇰🇷 韩国 05
