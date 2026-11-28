@@ -17,7 +17,13 @@
 
 set -u
 
-PROJECT="${1:-/mnt/data/Xraya}"
+# 项目根：默认取**脚本所在的仓库根**，而不是某台机器的绝对路径。
+# 公开仓库里写死 /mnt/data/Xraya 对任何 clone 下来的人都是无效默认值
+# （脚本会指向不存在的目录），所以这里用脚本自身位置反推。
+# 仍可用第一个参数覆盖。
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_PROJECT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+PROJECT="${1:-$DEFAULT_PROJECT}"
 SAVE_DIR="$HOME/.xraya-autosave"
 INTERVAL=30          # 秒
 KEEP=200             # 保留多少个快照

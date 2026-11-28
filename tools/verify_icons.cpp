@@ -41,6 +41,7 @@
 #include <QColor>          // qAlpha / qGray（PixelStats 用）
 #include <QDir>
 #include <QFileInfo>
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QImage>
 #include <QPainter>
@@ -92,11 +93,22 @@ int main(int argc, char *argv[])
     // 所以 QTextStream 直接绑到 stdout（见下）。
     QTextStream out(stdout);
 
-    // 图标源目录：优先相对当前工作目录（在项目根目录跑），
-    // 找不到再退回绝对路径，方便从任意目录执行。
+    // 图标源目录：优先相对当前工作目录（在项目根目录跑）；
+    // 找不到就沿可执行文件路径往上找仓库根。
+    // 这里**不写死绝对路径**：公开仓库里的 /mnt/data/Xraya 对别人是无效值，
+    // 而且会把某个人的本机目录结构带进源码里。
     QString iconDir = QStringLiteral("resources/icons");
-    if (!QDir(iconDir).exists())
-        iconDir = QStringLiteral("/mnt/data/Xraya/resources/icons");
+    if (!QDir(iconDir).exists()) {
+        QDir probe = QCoreApplication::applicationDirPath();
+        for (int depth = 0; depth < 6 && !QDir(probe.filePath(QStringLiteral("resources/icons"))).exists(); ++depth) {
+            if (!probe.cdUp()) {
+                break;
+            }
+        }
+        const QString candidate = probe.filePath(QStringLiteral("resources/icons"));
+        if (QDir(candidate).exists())
+            iconDir = candidate;
+    }
 
     const QString outDir = QStringLiteral("/tmp/icon-verify");
     QDir().mkpath(outDir);

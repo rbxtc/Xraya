@@ -12,7 +12,10 @@
 
 set -u
 SAVE_DIR="$HOME/.xraya-autosave"
-PROJECT="${2:-/mnt/data/Xraya}"
+# 项目根：默认取**脚本所在的仓库根**（理由同 xraya-guard.sh），可用第 2 个参数覆盖。
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_PROJECT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+PROJECT="${2:-$DEFAULT_PROJECT}"
 
 if [ ! -d "$SAVE_DIR/.git" ]; then
     echo "没有找到快照仓库 $SAVE_DIR"
