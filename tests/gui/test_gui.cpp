@@ -48,6 +48,7 @@
 #include "MapPane.h"
 #include "MapView.h"
 #include "SettingsPage.h"
+#include "StatsPoller.h"
 #include "Paths.h"
 #include "ProfileStore.h"
 #include "Settings.h"
@@ -603,6 +604,7 @@ void GuiWiringTest::drawerHeaderShowsNodeProtocolAndSpeed()
              "速度格显示了 B/s 数字 —— 目前没有真实速率数据源，"
              "任何具体数字都是编出来的");
 
+
     // 折线图控件必须在（用户要求这一格有图），且此刻**没有样本**。
     auto *spark = sheet->findChild<QWidget *>(QStringLiteral("speedSparkline"));
     QVERIFY2(spark != nullptr, "抽屉里找不到 #speedSparkline（速度折线图那一格）");
@@ -624,6 +626,39 @@ void GuiWiringTest::drawerHeaderShowsNodeProtocolAndSpeed()
                  qPrintable(QStringLiteral("没有速率数据时折线图画出了 %1 个彩色像素 —— "
                                            "那是一条伪造的曲线").arg(colored)));
     }
+
+    // ---- ③b 显示层防线：**0 值一律不显示成数字** ----
+    //
+    // （放在折线图"无样本"断言之后：那一条要求此刻确实还没有样本。）
+    //
+    // 背景（QA 2026-11-28 实测）：Xray 的 traffic 计数器要等 TCP 连接
+    // **关闭**才结算一次，传输期间读数恒为 0。所以"正在下载"和"真的没流量"
+    // 在数据上完全一样。我们没有能力区分时，不能替用户断言"速率是 0"。
+    //
+    // 注意判据是"读到 0 就不显示数字"，**不是**"连续 N 帧为 0 才降级"：
+    // 按 QA 的实测，这个数据源在传输期间给的就是旧值 0，0 从来不是可信答案，
+    // 所以不存在"连续几帧之后才该降级"这种阈值问题。
+    // 走 StatsPoller::sampled 的公开信号（不依赖真内核）。
+    auto *stats = m_window->findChild<StatsPoller *>();
+    QVERIFY2(stats != nullptr, "找不到 StatsPoller");
+    for (int frame = 0; frame < 3; ++frame) {
+        QVERIFY(QMetaObject::invokeMethod(stats, "sampled", Qt::DirectConnection,
+                                          Q_ARG(qint64, 0), Q_ARG(qint64, 0),
+                                          Q_ARG(bool, false)));
+        QApplication::processEvents();
+    }
+    QVERIFY2(speed->text() == QStringLiteral("—"),
+             qPrintable(QStringLiteral("读到 0 之后速度格是「%1」——"
+                                       "这个数据源给不出可信的 0，不能显示成 0 B/s")
+                            .arg(speed->text())));
+
+    // 负向对照：有真实非零样本时必须显示数字（防线不能把所有值都吃掉）
+    QVERIFY(QMetaObject::invokeMethod(stats, "sampled", Qt::DirectConnection,
+                                      Q_ARG(qint64, 0), Q_ARG(qint64, 12345),
+                                      Q_ARG(bool, false)));
+    QApplication::processEvents();
+    QVERIFY2(speed->text() != QStringLiteral("—"),
+             "喂了非零样本速度格仍是 — —— 防线把真实数据也吞了");
 
     search->clear();
     QApplication::processEvents();

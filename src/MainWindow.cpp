@@ -349,8 +349,32 @@ MainWindow::MainWindow(QWidget *parent)
                     // 保持 "—" 直到第一个真实差值到手。
                     return;
                 }
-                m_sheet->pushSpeedSample(static_cast<double>(downBps));
-                m_sheet->setSpeedText(QStringLiteral("%1/s").arg(formatBytes(downBps)));
+                // —— 显示层防线：产品里不出现 "0 B/s" ——
+                //
+                // 背景（2026-11-28 QA 实测、@前端 独立复现）：Xray 的
+                // inbound / outbound traffic 计数器**不是实时累加的**，它要等
+                // TCP 连接关闭才结算一次。实测 60 MB 限速下载，传输全程
+                // downlink 恒为 12 字节，连接关闭后才一次性砸出 62914779。
+                //
+                // 结论：这个数据源在"连接仍在传输"的整个期间给的都是旧值 0。
+                // 也就是说 **0 不是"没流量"，而是"还不知道"** —— 我们没有任何
+                // 工况下能确定它真的是 0。
+                //
+                // 所以不做"连续 N 帧为 0 才降级"这种阈值判断：按上面的实测，
+                // 那种判断在真实下载里会覆盖绝大多数时间，等于用一个拍脑袋的
+                // 阈值去描述一个必然发生的状态。直接的做法是 ——
+                // **0 一律不显示成数字**。
+                //
+                // 代价与取舍：一条连接里真的没流量时，用户也看不到 "0 B/s"，
+                // 只看到 "—"。这是有意的：宁可少一个数字，不要多一个假数字。
+                // 等上游换成真正的实时数据源（per-connection / online 类接口），
+                // 把这里的判断去掉即可 —— 那时 0 才是可信的 0。
+                if (downBps > 0) {
+                    m_sheet->pushSpeedSample(static_cast<double>(downBps));
+                    m_sheet->setSpeedText(QStringLiteral("%1/s").arg(formatBytes(downBps)));
+                } else {
+                    m_sheet->setSpeedText(QStringLiteral("—"));
+                }
                 Q_UNUSED(upBps);
             });
     connect(m_stats, &StatsPoller::unavailable, this, [this](const QString &reason) {
