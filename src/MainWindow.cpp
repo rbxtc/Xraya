@@ -2600,6 +2600,17 @@ void MainWindow::onConnectionStateChanged(int state)
         m_statusText->setText(QStringLiteral("已连接"));
         appendLog(QStringLiteral("已连接（本地代理 127.0.0.1:%1 / :%2）")
                       .arg(m_conn->socksPort()).arg(m_conn->httpPort()));
+        // 端口行必须在这里**再刷一次**。
+        //
+        // 实测抓到的真 bug（@qa 提的验收判据把它逼出来的）：占住 10808 后
+        // 连接，控制器顺延到 10809/10810，但抽屉那行仍显示 10808/10809。
+        // 原因是这一行只在 onProfileSelected() 里刷过，而那时还没连上；
+        // 连接成功后没有任何人再刷它。
+        //
+        // 后果比"不显示"严重：用户会照 10808 去配浏览器，然后连不上，
+        // 而界面上一路显示"已连接"。
+        if (m_sheetPorts)
+            m_sheetPorts->setText(localPortsDisplay());
         // 地图打点：用节点名启发式定位（真实 IP 地理库是后续任务）
         if (const Profile *p = currentProfile()) {
             QPointF lonLat;
@@ -2625,6 +2636,10 @@ void MainWindow::onConnectionStateChanged(int state)
     case S::Disconnected:
         setRunningState(false);
         m_statusText->setText(QStringLiteral("已停止"));
+        // 端口行退回"设置值"文案：连接期间显示的是实际端口，断开后那个
+        // 数字已经不代表任何东西，留着会让用户以为下次还是那个。
+        if (m_sheetPorts)
+            m_sheetPorts->setText(localPortsDisplay());
         // 断开 = 地图上不该再有定位点（用户明确要求）。
         // setMarkerActive(false) 现在是"整段不画"而不是"转灰"：
         // 点位坐标留在 MapView 里，下次连上同一节点可以直接亮出来，

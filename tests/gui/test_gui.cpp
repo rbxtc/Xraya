@@ -343,7 +343,7 @@ void GuiWiringTest::mainWindowConstructsShowsAndGrabs()
     //    旋到强调色相（H≈246°），陆地填充从 #2B3C4F 改为 #3A3562。
     //    这里跟着改是**事实同步**，不是放宽断言：判据仍是"按陆地色取到足够多像素"，
     //    漏改的表现是这条测试变红（正确的失败），而不是静默通过。
-    const int landPixels = countNear(img, QColor(0x3a, 0x35, 0x62), 10);
+    const int landPixels = countNear(img, QColor(0x44, 0x4e, 0x61), 10);
     QVERIFY2(landPixels > 500,
              qPrintable(QStringLiteral("陆地色像素只有 %1 个（预期 >500），地图数据可能没画上")
                             .arg(landPixels)));
@@ -764,20 +764,35 @@ void GuiWiringTest::mapMarkerOnlyAppearsWhenConnected()
 
     const QColor accent(0x5A, 0x9D, 0xF5);
 
+
     // —— 未连接：选完节点，地图上什么都不许有 ——
     QCOMPARE(map->markerActive(), false);
     {
         const QImage idleImg = map->grab().toImage();
         const int accentIdle = countNear(idleImg, accent, 30);
-        const int grayIdle = countNear(idleImg, QColor(0x6E, 0x73, 0x82), 12);
         QVERIFY2(accentIdle == 0,
                  qPrintable(QStringLiteral("未连接时地图上就有强调色定位点（%1 像素）——"
                                            "用户报的『没连接还显示一个定位点』复现了")
                                 .arg(accentIdle)));
-        QVERIFY2(grayIdle == 0,
-                 qPrintable(QStringLiteral("未连接时地图上仍有灰色定位点（%1 像素）——"
-                                           "把点转灰不等于不显示，用户要的是彻底不显示")
-                                .arg(grayIdle)));
+
+        // ⚠️ 这里**不再**"全图扫灰色"（2026-11-28 修）。
+        //
+        // 原写法：countNear(img, #6E7382, 12) == 0。
+        // 它在旧配色下成立（海岸线是紫的，抗锯齿过渡带扫不到这个灰）；
+        // 换成冷蓝配色后，海岸线 #5E7091 与填充 #444E61 之间的**抗锯齿
+        // 过渡带必然**扫过 #6E7382±12 —— 实测纯地图（无任何标记）就有
+        // 约 2600 个像素命中。
+        //
+        // 所以那条断言测的已经不再是"标记有没有残留"，而是"配色里有没有
+        // 某个中间色恰好落进这个窗口"。判据失效，不是回归。
+        //
+        // 换成不依赖颜色的结构性判据：
+        //   · markerActive()==false —— 绘制侧据此**整段不画**（MapView.cpp
+        //     的 if (m_markerActive && ...)）；
+        //   · 无强调色像素 —— 证明没有按"已连接"样式画出来。
+        // 两条足以证明"没画点"，且以后改多少次配色都不会假红。
+        QVERIFY2(!map->markerActive(),
+                 "未连接时标记状态位必须为 false（绘制侧据此整段不画）");
     }
 
     // —— 连接态：标记是强调色圆点 ——

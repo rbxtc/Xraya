@@ -179,7 +179,7 @@ tests/
 | 用例 | 覆盖内容 | 断言类型 |
 |---|---|---|
 | `resourcesAreMounted` | `:/theme/app.qss`（含 `QLabel#statusDot` 与绿灯色 `#3DDC97`）、`:/map/world.json`（含 `points`）、6 个 `:/icons/*.svg` 非 null、`qApp->styleSheet()` 非空 | 前提自检 |
-| `mainWindowConstructsShowsAndGrabs` | 能构造 / `isVisible()` / `grab()` 非空且尺寸 = 1280×800；整窗颜色种类 > 32（证明真的渲染了）；陆地色 `#3A3562` 像素 > 500（证明地图数据画上了） | 构造 + 像素 |
+| `mainWindowConstructsShowsAndGrabs` | 能构造 / `isVisible()` / `grab()` 非空且尺寸 = 1280×800；整窗颜色种类 > 32（证明真的渲染了）；陆地色 `#444E61` 像素 > 500（证明地图数据画上了） | 构造 + 像素 |
 | `statusDotFollowsConnectionState` | `Connected` → `running=true` + `statusText=已连接` + 灯中心像素 ≈ `#3DDC97`；`Disconnected` → `running=false` + `已停止` + 灯中心 ≈ `#24262E`；负向：断开后不得仍是绿 | 属性 + 像素 |
 | `mapVisibilityFollowsPageSwitch` | `navList.setCurrentRow(0)` → `MapPane::isMapVisible()==true`；1/2/3 → `false`；切回 0 → 恢复 `true` | 状态 |
 | `profileSearchFiltersAndUpdatesCount` | `8/8` → 搜「香港」`4/8` 且列表 4 行 → 无命中 `0/8` → 清空恢复 `8/8`；另加按 server 搜（`hk1.example.com` → 1 行） | 状态 |
