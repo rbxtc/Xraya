@@ -1,0 +1,28 @@
+{
+  "_comment": "反例：hysteria 出站的 network 必须是 \"hysteria\"，写成 tcp 报 not hysteria transport。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "127.0.0.1",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "pass123"
+        }
+      }
+    }
+  ]
+}

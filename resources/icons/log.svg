@@ -1,0 +1,10 @@
+<!-- 日志/终端：侧栏第 3 项（窗口 + 提示符 >_）
+     24×24 viewBox；数字写全。
+     安全区：x 范围 2..22 → 含线宽半宽后 1..23；y 范围 4..20 → 3..21。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <rect x="2" y="4" width="20" height="16" rx="3"/>
+  <path d="M 6 9 L 9 12 L 6 15"/>
+  <path d="M 12 15 L 17 15"/>
+</svg>

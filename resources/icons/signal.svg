@@ -1,0 +1,16 @@
+<!-- 信号塔（备用）：节点卡片前缀 / 「连接中」状态
+     用途：节点列表项的协议标识、或连接中的动效底图（配合 QSS 无法实现的旋转动画）。
+     结构：底部短竖线 + 两道同心圆弧（90° 开口朝上的弧）+ 一个实心点。
+     圆弧圆心都在 (12,12)：
+       内弧 r=4.5，端点 (8.82,8.82) / (15.18,8.82)（±45°）
+       外弧 r=8.5，端点 (5.99,5.99) / (18.01,5.99)
+     每段都是 90°，large-arc=0 恒定自洽。
+     24×24 viewBox；数字写全。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 12 15.5 L 12 21"/>
+  <path d="M 8.82 8.82 A 4.5 4.5 0 0 1 15.18 8.82"/>
+  <path d="M 5.99 5.99 A 8.5 8.5 0 0 1 18.01 5.99"/>
+  <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
+</svg>

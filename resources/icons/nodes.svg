@@ -1,0 +1,13 @@
+<!-- 节点/服务器列表：侧栏第 2 项（上下两层服务器，左端状态灯，右侧一条线表示内容）
+     24×24 viewBox；数字写全。
+     安全区：x 范围 3..21 → 含线宽半宽后 2..22；y 范围 4..20 → 3..21。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="4" width="18" height="6" rx="2"/>
+  <circle cx="7" cy="7" r="1"/>
+  <path d="M 11 7 L 17 7"/>
+  <rect x="3" y="14" width="18" height="6" rx="2"/>
+  <circle cx="7" cy="17" r="1"/>
+  <path d="M 11 17 L 17 17"/>
+</svg>

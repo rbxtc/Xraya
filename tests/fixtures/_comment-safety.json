@@ -1,0 +1,37 @@
+{
+  "_comment": "QA 探针：在 7 个层级（top/log/outbounds[]/settings/vnext[]/users[]/streamSettings）同时插入 _comment，用于证明内核静默忽略未知字段 —— 这是全部 fixture 带 _comment 的依据。",
+  "log": {
+    "loglevel": "warning",
+    "_comment": "log层"
+  },
+  "outbounds": [
+    {
+      "_comment": "outbound层",
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "_comment": "settings层",
+        "vnext": [
+          {
+            "_comment": "vnext项",
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [
+              {
+                "_comment": "user项",
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "_comment": "流层",
+        "network": "tcp",
+        "security": "none"
+      }
+    }
+  ]
+}

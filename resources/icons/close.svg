@@ -1,0 +1,9 @@
+<!-- 关闭/断开：两条对角线的 X。
+     端点 (6,6)-(18,18)、(6,18)-(18,6)，round linecap 让端头圆润。
+     24×24 viewBox；数字写全。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 18 6 L 6 18"/>
+  <path d="M 6 6 L 18 18"/>
+</svg>

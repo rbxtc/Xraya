@@ -1,0 +1,40 @@
+{
+  "_comment": "Shadowsocks + WebSocket + TLS（少见但内核接受）。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pass123"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "path": "/ws",
+          "headers": {
+            "Host": "example.com"
+          }
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome"
+        }
+      }
+    }
+  ]
+}

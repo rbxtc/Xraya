@@ -1,0 +1,28 @@
+{
+  "_comment": "反例：protocol 必须写 \"hysteria\"，写 \"hysteria2\" 会 unknown config id。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "hysteria2",
+      "settings": {
+        "version": 2,
+        "address": "127.0.0.1",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        },
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "pass123"
+        }
+      }
+    }
+  ]
+}

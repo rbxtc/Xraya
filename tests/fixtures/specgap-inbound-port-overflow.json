@@ -1,0 +1,23 @@
+{
+  "_comment": "【spec-gap】inbound.port=70000 越界，内核 -test 仍 exit 0，且静默截断为 4464（70000 mod 65536）后正常启动并监听。SPEC 未覆盖此行为：应用层必须自己校验端口，绝不能依赖内核。对比 invalid-outbound-port-overflow.json（出站越界会被拦）。",
+  "log": {
+    "loglevel": "error"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 70000,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

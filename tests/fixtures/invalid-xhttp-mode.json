@@ -1,0 +1,37 @@
+{
+  "_comment": "反例：xhttpSettings.mode 只接受 auto/packet-up/stream-up/stream-one（区分大小写），其它值报 unsupported mode。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        },
+        "xhttpSettings": {
+          "mode": "bogus-mode"
+        }
+      }
+    }
+  ]
+}

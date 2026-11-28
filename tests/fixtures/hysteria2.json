@@ -1,0 +1,33 @@
+{
+  "_comment": "Hysteria2：protocol=\"hysteria\" + settings.version=2 + network=\"hysteria\" + hysteriaSettings.version=2。三处必填，缺一不可。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "127.0.0.1",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "pass123"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "fingerprint": "chrome"
+        }
+      }
+    }
+  ]
+}

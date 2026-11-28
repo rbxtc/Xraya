@@ -1,0 +1,748 @@
+//
+// tests/gui/test_gui.cpp —— GUI 回归测试（xraya_gui_tests 的唯一入口）
+//
+// ─────────────────────────────────────────────────────────────────────────────
+// 为什么必须单独一个可执行目标，而不是并进 xraya_tests：
+//   tests/unit/ 的入口是 QCoreApplication（见 tests/unit/test_main.cpp），
+//   它**创建不了 QWidget**（Qt 在 QCoreApplication 下会直接 abort：
+//   "QWidget: Cannot create a QWidget without QApplication"）。
+//   所以凡是"窗口真的画出来没有""状态灯颜色对不对""地图显隐有没有跟着切页"
+//   这类断言，过去只能写进 temp/verify_wiring.cpp 手工跑 ——
+//   它不在 ctest 里，等于没有自动回归，T14/T15 验收里写"已验证"的那些项
+//   实际是**人工点过**，而不是每次提交都会跑。
+//
+// 本文件把这些断言搬进 ctest，并额外补了三条 verify_wiring 当时靠肉眼确认的项：
+//   · 资源（theme / map / icons）是否真的挂在测试目标上
+//   · 强调色是否从 MainWindow 一路灌到 MapView（F7）
+//   · 整窗 grab 是否真渲染出了内容（而不是一片纯色）
+//
+// 8 组断言：
+//   ① 资源是否真的挂上了（QSS / 地图数据 / 图标）
+//   ② 主窗口能构造 / show / grab（且 grab 出的是真内容）
+//   ③ 状态灯：连接态 → running=true + 绿；断开 → running=false + 灰
+//   ④ 地图显隐：showPage(0) 可见，showPage(1/2/3) 不可见
+//   ⑤ 搜索过滤：节点页输入后 N/M 计数变化
+//   ⑥ 标记状态：setMarkerActive(false) 后**转灰而非消失**（位置仍在）
+//   ⑦ 点「连接」后不能乐观显示"已连接"
+//   ⑧ **本轮新增**：页面架构 —— 抽屉只在主界面，其余三页是独立全屏页面
+//
+// 为什么第 ⑧ 组必须存在（这是本轮重构的核心不变量）：
+//   重构前的 bug 是"所有界面都有那个抽屉"。如果只靠肉眼看截图，
+//   以后任何人往 m_pageStack 里再加一页、或把某个页面塞回抽屉，
+//   都不会有任何自动回归拦住它 —— 又会退回"每个界面都顶着一个抽屉"。
+//   这条断言把"抽屉的父链只在页 0"钉死成结构约束，而不是视觉约定。
+//
+// 运行方式（必须 offscreen，否则无头环境连 X11 会直接失败）：
+//   QT_QPA_PLATFORM=offscreen ./build/xraya_gui_tests
+//   ctest --test-dir build -R xraya_gui_tests --output-on-failure
+// 注：ctest 里由 CMakeLists 的 set_tests_properties 自动注入
+//     QT_QPA_PLATFORM=offscreen，手工跑时才需要自己带上。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#include "gui_fixtures.h"
+
+#include "AppLog.h"
+#include "BottomSheet.h"
+#include "ConnectionController.h"
+#include "MainWindow.h"
+#include "MapPane.h"
+#include "MapView.h"
+#include "SettingsPage.h"
+#include "Paths.h"
+#include "Settings.h"
+#include "Theme.h"
+
+#include <QApplication>
+#include <QColor>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QIcon>
+#include <QImage>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QPixmap>
+#include <QSet>
+#include <QSettings>
+#include <QStackedWidget>
+#include <QTemporaryDir>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+
+#include <QtTest>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 像素断言辅助
+// ---------------------------------------------------------------------------
+
+// 颜色近似比较：抗锯齿 / 圆环描边会让中心像素偏离色值几个单位，
+// 钉死精确相等会把断言变成"测试实现细节"。
+bool colorNear(const QColor &a, const QColor &b, int tolerance = 40)
+{
+    return std::abs(a.red() - b.red()) <= tolerance
+           && std::abs(a.green() - b.green()) <= tolerance
+           && std::abs(a.blue() - b.blue()) <= tolerance;
+}
+
+// 整图里与目标色相近的像素数。
+// 为什么不取一个固定坐标的像素：标记落点会随 centerOn() 的边界约束（clampPan）
+// 微调几个像素，钉死坐标会让断言变成"标记在哪个像素"而不是"标记画出来了"。
+int countNear(const QImage &img, const QColor &target, int tolerance = 24)
+{
+    int n = 0;
+    for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) {
+            if (colorNear(img.pixelColor(x, y), target, tolerance)) {
+                ++n;
+            }
+        }
+    }
+    return n;
+}
+
+// 控件中心像素（状态灯的 12×12 小图直接取中心即可）。
+QColor centerPixel(QWidget *widget)
+{
+    const QImage img = widget->grab().toImage();
+    if (img.isNull()) {
+        return QColor();
+    }
+    return img.pixelColor(img.width() / 2, img.height() / 2);
+}
+
+// 节点页的树：只统计**二级项**（真正的节点行），不数订阅分组项。
+//
+// 为什么需要它：节点页从 QListWidget 改成了 QTreeWidget（两级分组），
+// `list->count()` 这个"一行一个节点"的语义在树上不再成立 ——
+// 树的 topLevelItemCount() 是**分组数**，把分组数当节点数会让所有计数断言
+// 变成"测试自己算错了"，而不是"实现坏了"。所以统一走这个函数。
+int countProfileRows(QTreeWidget *tree)
+{
+    if (!tree)
+        return 0;
+    int n = 0;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        n += tree->topLevelItem(i)->childCount();
+    }
+    return n;
+}
+
+// 选中"第一条真正的节点行"（跳过订阅分组项）。
+bool selectFirstProfileRow(QTreeWidget *tree)
+{
+    if (!tree)
+        return false;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *group = tree->topLevelItem(i);
+        if (group->childCount() > 0) {
+            tree->setCurrentItem(group->child(0));
+            return true;
+        }
+    }
+    return false;
+}
+
+// 把 QWidget 的父子链上所有 QLabel/QLineEdit 的 objectName 打出来 —— 只在
+// 断言失败时用：findChild 找不到控件时，光看 "nullptr" 无法定位是谁改了名字。
+QString dumpObjectNames(QWidget *root)
+{
+    QStringList names;
+    for (const QLabel *l : root->findChildren<QLabel *>()) {
+        if (!l->objectName().isEmpty()) {
+            names << l->objectName();
+        }
+    }
+    for (const QLineEdit *e : root->findChildren<QLineEdit *>()) {
+        if (!e->objectName().isEmpty()) {
+            names << e->objectName();
+        }
+    }
+    names.sort();
+    return names.join(QStringLiteral(", "));
+}
+
+} // namespace
+
+// ===========================================================================
+// 测试夹具
+// ===========================================================================
+class GuiWiringTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void initTestCase();
+    void cleanupTestCase();
+
+    void resourcesAreMounted();
+    void mainWindowConstructsShowsAndGrabs();
+    void statusDotFollowsConnectionState();
+    void mapVisibilityFollowsPageSwitch();
+    void profileSearchFiltersAndUpdatesCount();
+    void mapMarkerOnlyAppearsWhenConnected();
+    void startClickDoesNotOptimisticallyReportConnected();
+    // 本轮重构新增：抽屉只在主界面
+    void drawerOnlyOnMainPage();
+
+private:
+    // —— 断言用的控件指针（initTestCase 里一次性取好）——
+    MainWindow *m_window = nullptr;
+    QString m_dumpAllNames;
+
+    // QTemporaryDir 必须在 window 之前构造、之后析构：
+    // 窗口构造期就会读 profiles.json、QSettings，路径一失效就全乱。
+    std::unique_ptr<QTemporaryDir> m_tmp;
+};
+
+// ---------------------------------------------------------------------------
+// 一次性准备：数据隔离 + 主题 + 建窗
+// ---------------------------------------------------------------------------
+void GuiWiringTest::initTestCase()
+{
+    // ① 数据隔离：绝不碰用户真实的 ~/.local/share/Xraya 与 ~/.config/Xraya。
+    //    Paths::setOverrideRoot() 是项目约定的唯一重定向入口（CONTRACT §9.1）。
+    m_tmp = std::make_unique<QTemporaryDir>();
+    QVERIFY2(m_tmp->isValid(), "临时目录创建失败（磁盘满或无写权限），无法隔离数据目录");
+    Paths::setOverrideRoot(m_tmp->path());
+
+    AppLog::instance().setFileLoggingEnabled(false);
+    AppLog::instance().clear();
+
+    // ② QSettings 也重定向到临时目录。
+    //    ⚠️ 顺序：必须在**任何** QSettings 对象构造之前设置默认格式与路径，
+    //    而 Settings::instance() 内部就会构造 QSettings —— 所以这一步要抢在它前面。
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_tmp->path());
+
+    Settings::instance().resetToDefaults();
+
+    // ③ 夹具数据：1 个订阅 + 8 条节点（数量由 kFixtureProfileCount 单点定义）
+    QVERIFY2(!XrayaGuiTest::writeProfilesJson(Paths::dataDir()).isEmpty(),
+             "profiles.json 写入失败，后续所有计数断言都会失去意义");
+
+    // ④ 端口用高位，避免与开发机上正在跑的代理/测试撞车；
+    //    内核路径只是写进 QSettings，本文件除最后一条用例外都不会真的启动它。
+    {
+        QSettings qs;
+        qs.setValue(QStringLiteral("net/socksPort"), 21808);
+        qs.setValue(QStringLiteral("net/httpPort"), 21809);
+        qs.setValue(QStringLiteral("core/path"), QStringLiteral("/usr/bin/xray"));
+        qs.sync();
+    }
+
+    // ⑤ 主题必须在**创建任何 QWidget 之前**应用：
+    //    Theme::apply() 里 setStyleSheet() 只对之后创建的控件生效。
+    QApplication::setApplicationName(QStringLiteral("Xraya"));
+    Theme::apply(*qApp);
+
+    // ⑥ 建窗。1280×800 是 verify_wiring 用过的尺寸，像素断言的余量按它算过。
+    m_window = new MainWindow;
+    m_window->resize(1280, 800);
+    m_window->show();
+    QApplication::processEvents();
+
+    m_dumpAllNames = dumpObjectNames(m_window);
+}
+
+void GuiWiringTest::cleanupTestCase()
+{
+    delete m_window;
+    m_window = nullptr;
+    // m_tmp 由 unique_ptr 自动清理（Qt 会连同 profiles.json 一起删掉）。
+}
+
+// ---------------------------------------------------------------------------
+// ① 资源是否真的挂到了测试目标上
+//
+// 这条断言是"GUI 测试可信"的前提：CMakeLists 若忘了给 xraya_gui_tests 挂
+// qt_add_resources，窗口照样能构造、grab 也不为空 —— 只是样式和图标全是空的。
+// 那种"绿得毫无意义"的测试比没有测试更危险，所以先钉死资源。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::resourcesAreMounted()
+{
+    // 主题 QSS：窗口样式、状态灯色值（#3DDC97 等）全部来自它。
+    QFile qss(QStringLiteral(":/theme/app.qss"));
+    QVERIFY2(qss.open(QIODevice::ReadOnly | QIODevice::Text),
+             ":/theme/app.qss 打不开 —— CMakeLists 没有给 xraya_gui_tests 挂 theme 资源");
+    const QString sheet = QString::fromUtf8(qss.readAll());
+    qss.close();
+    QVERIFY(sheet.contains(QStringLiteral("QLabel#statusDot")));
+    QVERIFY(sheet.contains(QStringLiteral("#3DDC97")));   // 连接态绿灯的色值来源
+
+    // 地图数据：没有它 MapView 只画网格和空白海面，标记断言会"碰巧通过"。
+    QFile map(QStringLiteral(":/map/world.json"));
+    QVERIFY2(map.open(QIODevice::ReadOnly),
+             ":/map/world.json 打不开 —— CMakeLists 没有给 xraya_gui_tests 挂 mapdata 资源");
+    const QByteArray mapJson = map.readAll();
+    map.close();
+    QVERIFY(mapJson.contains("\"points\""));
+
+    // 图标：侧栏四个导航项都靠它，资源缺失时 QIcon 是 null（不崩，但界面空白）。
+    const QStringList icons = {
+        QStringLiteral(":/icons/map.svg"),    QStringLiteral(":/icons/nodes.svg"),
+        QStringLiteral(":/icons/log.svg"),    QStringLiteral(":/icons/settings.svg"),
+        QStringLiteral(":/icons/power.svg"),  QStringLiteral(":/icons/close.svg"),
+    };
+    for (const QString &path : icons) {
+        QVERIFY2(!QIcon(path).isNull(),
+                 qPrintable(QStringLiteral("图标资源缺失：%1").arg(path)));
+    }
+
+    // Theme::apply() 的 QSS 必须已经落在 qApp 上（否则 QSS 一条都没生效）。
+    QVERIFY(!qApp->styleSheet().isEmpty());
+}
+
+// ---------------------------------------------------------------------------
+// ② 主窗口：能构造、能 show、grab 出来的是**真内容**
+//
+// 只断言 "pixmap.isNull() == false" 是不够的：一个全透明的窗口也能通过。
+// 所以这里同时统计"整窗出现的颜色种类"与"地图陆地色像素数"——
+// 只有真的完成了一次 paintEvent 合成，才会同时出现这两种东西。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::mainWindowConstructsShowsAndGrabs()
+{
+    QVERIFY(m_window != nullptr);
+    QVERIFY(m_window->isVisible());
+
+    const QPixmap shot = m_window->grab();
+    QVERIFY2(!shot.isNull(), "MainWindow::grab() 返回空 pixmap");
+    QCOMPARE(shot.size(), QSize(1280, 800));
+
+    const QImage img = shot.toImage();
+
+    // 颜色种类：全窗只有一两种颜色说明"什么都没画出来"（典型是布局没生效）。
+    QSet<QRgb> distinct;
+    for (int y = 0; y < img.height(); y += 4) {
+        for (int x = 0; x < img.width(); x += 4) {
+            distinct.insert(img.pixel(x, y));
+        }
+    }
+    QVERIFY2(distinct.size() > 32,
+             qPrintable(QStringLiteral("整窗只有 %1 种颜色，说明界面没有真正渲染")
+                            .arg(distinct.size())));
+
+    // 陆地填充色 #2B3C4F：证明 :/map/world.json 被解析并画了出来。
+    const int landPixels = countNear(img, QColor(0x2b, 0x3c, 0x4f), 10);
+    QVERIFY2(landPixels > 500,
+             qPrintable(QStringLiteral("陆地色像素只有 %1 个（预期 >500），地图数据可能没画上")
+                            .arg(landPixels)));
+}
+
+// ---------------------------------------------------------------------------
+// ③ 侧栏状态灯
+//
+// 断言"可见状态"而不是"内部布尔值"：verify_wiring 当时只看了 property，
+// 而用户能看到的其实是 QSS 上色后的像素。两样都断言才算真验证。
+//
+// ⚠️ setRunningState(bool) 是 private 且**不是槽**，测试侧无法直接调用
+//    （要调它就得改 src/MainWindow.h 加 friend，那属于别人的写权限）。
+//    这里改走它的唯一真实调用点 onConnectionStateChanged()（private slot，
+//    QMetaObject::invokeMethod 可达），这也是生产代码里状态灯唯一的驱动路径。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::statusDotFollowsConnectionState()
+{
+    auto *dot = m_window->findChild<QLabel *>(QStringLiteral("statusDot"));
+    QVERIFY2(dot != nullptr,
+             qPrintable(QStringLiteral("找不到 statusDot。现有 objectName：%1").arg(m_dumpAllNames)));
+    auto *statusText = m_window->findChild<QLabel *>(QStringLiteral("statusText"));
+    QVERIFY2(statusText != nullptr, qPrintable(m_dumpAllNames));
+
+    // —— 连接态：running 属性为 true，灯变绿 ——
+    const bool okConnected = QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected)));
+    QVERIFY2(okConnected, "onConnectionStateChanged 不是可反射调用的槽（签名被改过？）");
+    QApplication::processEvents();
+
+    QCOMPARE(dot->property("running").toBool(), true);
+    QCOMPARE(statusText->text(), QStringLiteral("已连接"));
+
+    const QColor green = centerPixel(dot);
+    QVERIFY2(colorNear(green, QColor(0x3D, 0xDC, 0x97), 40),
+             qPrintable(QStringLiteral("连接态灯色应为绿(#3DDC97)，实际 %1").arg(green.name())));
+
+    // —— 断开态：running 属性为 false，灯变灰 ——
+    const bool okDisconnected = QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected)));
+    QVERIFY2(okDisconnected, "onConnectionStateChanged 调用失败");
+    QApplication::processEvents();
+
+    QCOMPARE(dot->property("running").toBool(), false);
+    QCOMPARE(statusText->text(), QStringLiteral("已停止"));
+
+    const QColor gray = centerPixel(dot);
+    QVERIFY2(colorNear(gray, QColor(0x24, 0x26, 0x2E), 40),
+             qPrintable(QStringLiteral("断开态灯色应为灰(#24262E)，实际 %1").arg(gray.name())));
+    // 负向断言：断开后不能还是绿的（否则"绿点常亮"这种回归会被放过）
+    QVERIFY(!colorNear(gray, QColor(0x3D, 0xDC, 0x97), 30));
+}
+
+// ---------------------------------------------------------------------------
+// ④ 地图显隐：只在「概览（第 0 页）」显示
+//
+// 切页路径用侧栏 navList 的 setCurrentRow()，这是**真实用户路径**
+// （currentRowChanged → onNavChanged → showPage）。
+// 不直接 invokeMethod("showPage")：它虽然存在，但声明在 private 里、
+// 不是槽，反射调用会失败 —— verify_wiring 里那一行其实一直是空转的
+// （它没检查返回值，且窗口本来就停在第 0 页，所以看起来"通过了"）。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::mapVisibilityFollowsPageSwitch()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    QVERIFY2(nav != nullptr, qPrintable(m_dumpAllNames));
+    auto *pane = m_window->findChild<MapPane *>();
+    QVERIFY2(pane != nullptr, "找不到 MapPane");
+
+    // 第 0 页（概览 / 主界面）：地图可见
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    QVERIFY2(pane->isMapVisible(), "概览页地图应当可见");
+
+    // 第 1/2/3 页（节点 / 日志 / 设置）：地图淡出
+    for (int page : {1, 2, 3}) {
+        nav->setCurrentRow(page);
+        QApplication::processEvents();
+        QVERIFY2(!pane->isMapVisible(),
+                 qPrintable(QStringLiteral("切到第 %1 页后地图应当不可见").arg(page)));
+    }
+
+    // 回到第 0 页应当恢复（这条防的是"切出去回不来"的半吊子实现）
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    QVERIFY2(pane->isMapVisible(), "切回概览页后地图应当恢复可见");
+}
+
+// ---------------------------------------------------------------------------
+// ⑧ 页面架构：抽屉**只在主界面**，其余三页是独立全屏页面（本轮重构的核心）
+//
+// 重构前的 bug：四页内容全塞在抽屉里，切到任何界面都还是那块抽屉
+// （用户的原话："怎么所有界面都有那个抽屉"）。
+// 重构后的结构约束（MainWindow::buildUi）：
+//   QStackedWidget m_pageStack
+//     ├ [页0] MapPane        ← 地图 + BottomSheet（抽屉只属于这一页）
+//     ├ [页1] ProfilesPage   ← 整页
+//     ├ [页2] LogPage        ← 整页
+//     └ [页3] SettingsPage   ← 整页
+//
+// 这条断言分三层验证，缺一层都会被"看起来通过了"骗过去：
+//   ① 结构层：BottomSheet 是页 0（MapPane）的后代，**不是**页 1/2/3 的后代；
+//   ② 可见层：切到页 1/2/3 时 sheet->isVisible() == false（父链不可见）；
+//      这一项不能只判 geometry —— 切走的页面几何还在，只是不显示；
+//   ③ 反向层：每一页自己的关键控件在它自己那一页里（防止"页面建好了但
+//      没 addWidget 进 m_pageStack"，那种情况下页面尺寸是 100x30、
+//      用户看到的是空白页，而其它断言仍然是绿的）。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::drawerOnlyOnMainPage()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    auto *pane = m_window->findChild<MapPane *>();
+    QVERIFY2(nav != nullptr, qPrintable(m_dumpAllNames));
+    QVERIFY2(sheet != nullptr, "找不到 BottomSheet —— 抽屉不能消失（它是主界面的核心交互）");
+    QVERIFY2(pane != nullptr, "找不到 MapPane");
+
+    // ---- ① 结构层：抽屉的祖先链上，MapPane 必须在 stack 的页 0 ----
+    QWidget *ancestor = sheet->parentWidget();
+    while (ancestor && ancestor->objectName() != QStringLiteral("pageStack"))
+        ancestor = ancestor->parentWidget();
+    QVERIFY2(ancestor != nullptr, "抽屉的祖先链上没有 pageStack —— 页面栈结构被改坏了");
+    auto *stack = qobject_cast<QStackedWidget *>(ancestor);
+    QVERIFY2(stack != nullptr, "pageStack 不是 QStackedWidget");
+    QCOMPARE(stack->count(), 4);   // 主界面 + 节点 + 日志 + 设置
+    QVERIFY2(stack->widget(0) == pane,
+             "页 0 必须是 MapPane —— 抽屉的宿主页面只能是主界面");
+
+    // 反向：抽屉不在页 1/2/3 的子树里（这是"抽屉只在主界面"的结构证据）
+    for (int page : {1, 2, 3}) {
+        QWidget *w = stack->widget(page);
+        QVERIFY2(w != nullptr, qPrintable(QStringLiteral("页 %1 是空的").arg(page)));
+        QVERIFY2(w->findChild<BottomSheet *>() == nullptr,
+                 qPrintable(QStringLiteral("页 %1 里居然有 BottomSheet —— 抽屉又跑出主界面了")
+                                .arg(page)));
+    }
+
+    // ---- ② 可见层：逐页切换看抽屉的在屏状态 ----
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    QVERIFY2(stack->currentIndex() == 0, "选中主界面后 pageStack 应停在页 0");
+    QVERIFY2(sheet->isVisible(), "主界面上抽屉必须可见（它是地图详情的入口）");
+    // 抽屉贴底 + 左侧让位侧栏（64 = 64 + 0 + 0），这条顺带钉住 F4 的几何不变量。
+    // 本轮变更：侧栏改为"浮层但贴左侧边"，左缝与间距都归零，让位量从 88 降到 64。
+    QCOMPARE(sheet->x(), 64);
+    QCOMPARE(sheet->y() + sheet->height(), pane->height());
+
+    for (int page : {1, 2, 3}) {
+        nav->setCurrentRow(page);
+        QApplication::processEvents();
+        QCOMPARE(stack->currentIndex(), page);
+        QVERIFY2(!sheet->isVisible(),
+                 qPrintable(QStringLiteral("切到第 %1 页后抽屉仍然可见 —— 又回到"
+                                           "「所有界面都有抽屉」了").arg(page)));
+    }
+
+    // 回到主界面：抽屉必须回来（防"切出去回不来"）
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    QVERIFY2(sheet->isVisible(), "切回主界面后抽屉应当恢复可见");
+
+    // ---- ③ 反向层：每一页的关键控件确实在它自己那一页里 ----
+    // 节点页：搜索框 / 列表
+    nav->setCurrentRow(1);
+    QApplication::processEvents();
+    auto *profilesPage = stack->widget(1);
+    QVERIFY2(profilesPage->findChild<QLineEdit *>(QStringLiteral("profileSearch")) != nullptr,
+             "页 1（节点）里找不到 #profileSearch —— 页面没被真正挂进 pageStack？");
+    QVERIFY2(profilesPage->findChild<QTreeWidget *>(QStringLiteral("profileTree")) != nullptr,
+             "页 1（节点）里找不到 #profileTree —— 节点页已改成两级分组树，"
+             "旧的扁平 #profileList 不再存在");
+
+    // 日志页：日志视图在页 2
+    nav->setCurrentRow(2);
+    QApplication::processEvents();
+    auto *logPage = stack->widget(2);
+    QVERIFY2(logPage->findChild<QWidget *>(QStringLiteral("logView")) != nullptr,
+             "页 2（日志）里找不到 #logView");
+
+    // 设置页：SettingsPage 本体在页 3
+    nav->setCurrentRow(3);
+    QApplication::processEvents();
+    auto *settingsPage = stack->widget(3);
+    QVERIFY2(settingsPage->findChild<SettingsPage *>() != nullptr,
+             "页 3（设置）里找不到 SettingsPage");
+
+    // 收尾：回到主界面，避免影响后续用例（后面的像素断言假设当前是地图页）
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑤ 节点页搜索：N/M 计数随输入变化
+// ---------------------------------------------------------------------------
+void GuiWiringTest::profileSearchFiltersAndUpdatesCount()
+{
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *count = m_window->findChild<QLabel *>(QStringLiteral("profileCount"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY2(search != nullptr, qPrintable(m_dumpAllNames));
+    QVERIFY2(count != nullptr, qPrintable(m_dumpAllNames));
+    QVERIFY2(tree != nullptr, qPrintable(m_dumpAllNames));
+
+    const int total = XrayaGuiTest::kFixtureProfileCount;
+
+    // 初始：全部命中
+    const QString all = QStringLiteral("%1/%1").arg(total);
+    QCOMPARE(count->text(), all);
+    QCOMPARE(countProfileRows(tree), total);
+
+    // 搜「香港」：3 条名称命中 + 1 条「香港 TUIC」= 4 条
+    search->setText(QStringLiteral("香港"));
+    QApplication::processEvents();
+    QCOMPARE(count->text(), QStringLiteral("4/%1").arg(total));
+    QCOMPARE(countProfileRows(tree), 4);
+
+    // 负向：搜一个不可能命中的串 → 0/N，而不是"保持原样"
+    search->setText(QStringLiteral("连不上的关键字"));
+    QApplication::processEvents();
+    QCOMPARE(count->text(), QStringLiteral("0/%1").arg(total));
+    QCOMPARE(countProfileRows(tree), 0);
+
+    // 清空 → 恢复全量（防止"过滤时顺手删数据"这类回归）
+    search->clear();
+    QApplication::processEvents();
+    QCOMPARE(count->text(), all);
+    QCOMPARE(countProfileRows(tree), total);
+
+    // 也支持按 server 搜（过滤不只匹配名称，实现里 name/server 都可命中）
+    search->setText(QStringLiteral("hk1.example.com"));
+    QApplication::processEvents();
+    QCOMPARE(countProfileRows(tree), 1);
+    search->clear();
+    QApplication::processEvents();
+    QCOMPARE(countProfileRows(tree), total);
+}
+
+// ---------------------------------------------------------------------------
+// ⑥ 地图标记：**只有已连接才画**，未连接连灰点都不许有
+//
+// 用户反馈：「现在地图没有连接的时候仍然会显示一个定位点」。
+// 旧实现是"断开后转灰、位置留着"，观感上是"还没连，地图上就已经标着一个国家"，
+// 容易被读成"已经连上了这台机器"。现在的契约是二元的：
+//   · 已连接 → 强调色圆点 + 光晕（像素 > 0）
+//   · 未连接 → 整段不画（强调色像素 == 0，灰点像素 == 0）
+// 且"选节点"这个动作本身**不能**让点出现（那正是用户看到的那一幕）。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::mapMarkerOnlyAppearsWhenConnected()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *map = m_window->findChild<MapView *>();
+    auto *pane = m_window->findChild<MapPane *>();
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(map != nullptr);
+    QVERIFY(nav != nullptr);
+    QVERIFY(pane != nullptr);
+    QVERIFY(search != nullptr);
+    QVERIFY(tree != nullptr);
+
+    // 先确保处在"未连接"：用例顺序不该决定这条断言的前提。
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+
+    // 先切回地图页：地图被淡出到 opacity=0 时 grab 出来是空的，
+    // 像素断言会变成"随机失败"（这条是 verify_wiring 没意识到的坑）。
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    QVERIFY(pane->isMapVisible());
+
+    // 强调色显式设成 #5A9DF5：默认值取决于 QSettings（用户可能改过），
+    // 把它钉死，像素断言才有确定的目标色。
+    // 顺带验证 F7「换色一路灌到地图」——地图是自绘的，不走 QSS。
+    m_window->setAccentColor(QStringLiteral("#5A9DF5"));
+    QCOMPARE(map->accentColor().name(), QStringLiteral("#5a9df5"));
+
+    // 选中「东京 01」：guessLocation() 认得它 —— 但**未连接时不该出现任何点**
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QCOMPARE(countProfileRows(tree), 1);
+    QVERIFY2(selectFirstProfileRow(tree), "东京过滤后找不到任何节点行");
+    QApplication::processEvents();
+
+    // 等淡入动画（180ms）与 restoreMapOpacityAfterFadeIn 的 220ms 补偿跑完，
+    // 否则 contentOpacity 还停在 0.x，蓝点像素会被 alpha 混成别的颜色。
+    QTRY_VERIFY_WITH_TIMEOUT(map->contentOpacity() > 0.99, 3000);
+
+    const QColor accent(0x5A, 0x9D, 0xF5);
+
+    // —— 未连接：选完节点，地图上什么都不许有 ——
+    QCOMPARE(map->markerActive(), false);
+    {
+        const QImage idleImg = map->grab().toImage();
+        const int accentIdle = countNear(idleImg, accent, 30);
+        const int grayIdle = countNear(idleImg, QColor(0x6E, 0x73, 0x82), 12);
+        QVERIFY2(accentIdle == 0,
+                 qPrintable(QStringLiteral("未连接时地图上就有强调色定位点（%1 像素）——"
+                                           "用户报的『没连接还显示一个定位点』复现了")
+                                .arg(accentIdle)));
+        QVERIFY2(grayIdle == 0,
+                 qPrintable(QStringLiteral("未连接时地图上仍有灰色定位点（%1 像素）——"
+                                           "把点转灰不等于不显示，用户要的是彻底不显示")
+                                .arg(grayIdle)));
+    }
+
+    // —— 连接态：标记是强调色圆点 ——
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected))));
+    QApplication::processEvents();
+    QCOMPARE(map->markerActive(), true);
+
+    const QImage activeImg = map->grab().toImage();
+    const int blueActive = countNear(activeImg, accent, 30);
+    QVERIFY2(blueActive > 0,
+             qPrintable(QStringLiteral("连接态地图上找不到强调色标记点（蓝像素=%1）")
+                            .arg(blueActive)));
+
+    // —— 断开态：点必须消失（不是转灰）——
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+    QCOMPARE(map->markerActive(), false);
+
+    const QImage inactiveImg = map->grab().toImage();
+    const int blueInactive = countNear(inactiveImg, accent, 30);
+    const int grayInactive = countNear(inactiveImg, QColor(0x6E, 0x73, 0x82), 12);
+
+    QVERIFY2(blueInactive == 0,
+             qPrintable(QStringLiteral("断开后仍有强调色像素（%1 个），定位点没有被撤掉")
+                            .arg(blueInactive)));
+    QVERIFY2(grayInactive == 0,
+             qPrintable(QStringLiteral("断开后地图上还留着灰点（%1 像素）——"
+                                       "契约是未连接整段不画")
+                            .arg(grayInactive)));
+
+    // —— 失败态同样不该留点 ——
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected))));
+    QApplication::processEvents();
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Failed))));
+    QApplication::processEvents();
+    QCOMPARE(countNear(map->grab().toImage(), accent, 30), 0);
+
+    // 收尾：清掉搜索词，避免影响后续用例
+    search->clear();
+    QApplication::processEvents();
+
+    // 状态也归位成"已停止"：这条用例最后一步是 Failed，
+    // 而后面 startClickDoesNotOptimisticallyReportConnected 的第一句断言
+    // 就是状态文案 == "已停止"。用例顺序不该决定它的前提。
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑦ 点「连接」后**不能**乐观显示"已连接"（T15 的核心缺陷回归）
+//
+// 这条需要真实内核（/usr/bin/xray）：onStartClicked() 会进入 Connecting 并
+// 异步拉起进程。环境里没有内核时按项目约定 QSKIP 并在 tests/README.md 登记，
+// 绝不把"没跑"伪装成"通过"。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::startClickDoesNotOptimisticallyReportConnected()
+{
+    if (!QFile::exists(QStringLiteral("/usr/bin/xray"))) {
+        QSKIP("环境里没有 /usr/bin/xray，无法验证『点连接后不乐观置位』（见 tests/README.md 未验证项）");
+    }
+
+    auto *statusText = m_window->findChild<QLabel *>(QStringLiteral("statusText"));
+    auto *dot = m_window->findChild<QLabel *>(QStringLiteral("statusDot"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(statusText != nullptr);
+    QVERIFY(dot != nullptr);
+    QVERIFY(tree != nullptr);
+
+    // 先选一个内核支持的节点（东京 01 = trojan）
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    QVERIFY(search != nullptr);
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QVERIFY(countProfileRows(tree) > 0);
+    QVERIFY(selectFirstProfileRow(tree));
+    QApplication::processEvents();
+
+    QCOMPARE(statusText->text(), QStringLiteral("已停止"));
+
+    QVERIFY(QMetaObject::invokeMethod(m_window, "onStartClicked", Qt::DirectConnection));
+
+    // ⚠️ 刻意**不跑事件循环**：要的就是 onStartClicked 返回那一刻的界面状态。
+    //    乐观置位的 bug 正是在这一刻就把文案写成"已连接"。
+    const QString immediate = statusText->text();
+    QVERIFY2(immediate != QStringLiteral("已连接"),
+             "点连接后立刻显示『已连接』—— 存在乐观置位（内核还没起来就宣布成功）");
+    QCOMPARE(immediate, QStringLiteral("连接中…"));
+    QCOMPARE(dot->property("running").toBool(), false);
+
+    // 收尾：停掉可能已经起来的内核进程（SPEC B12 不允许残留）
+    QVERIFY(QMetaObject::invokeMethod(m_window, "onStopClicked", Qt::DirectConnection));
+    QApplication::processEvents();
+
+    search->clear();
+    QApplication::processEvents();
+}
+
+QTEST_MAIN(GuiWiringTest)
+#include "test_gui.moc"

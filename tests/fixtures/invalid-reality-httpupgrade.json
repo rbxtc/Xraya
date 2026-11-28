@@ -1,0 +1,41 @@
+{
+  "_comment": "反例：REALITY + HTTPUpgrade 同样失败（不在白名单内）。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "httpupgrade",
+        "security": "reality",
+        "httpupgradeSettings": {
+          "path": "/hu",
+          "host": "example.com"
+        },
+        "realitySettings": {
+          "serverName": "www.example.com",
+          "publicKey": "XYYO0GtIAVCf8k8FkkDVN7PiGwx1Mitb8kv3WLAzERU",
+          "shortId": "ab12",
+          "fingerprint": "chrome"
+        }
+      }
+    }
+  ]
+}

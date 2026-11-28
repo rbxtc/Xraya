@@ -1,0 +1,27 @@
+{
+  "_comment": "反例：protocol:\"tuic\" -> unknown config id。TUIC 在 26.11.9 无出站实现，UI 必须灰显。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "tuic",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 443
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        }
+      }
+    }
+  ]
+}

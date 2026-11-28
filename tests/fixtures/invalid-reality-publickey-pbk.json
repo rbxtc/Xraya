@@ -1,0 +1,37 @@
+{
+  "_comment": "反例：reality 公钥字段名写错成 pbk -> 被静默忽略，等价于没写 -> empty \"password\"。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.example.com",
+          "pbk": "XYYO0GtIAVCf8k8FkkDVN7PiGwx1Mitb8kv3WLAzERU",
+          "shortId": "ab12",
+          "fingerprint": "chrome"
+        }
+      }
+    }
+  ]
+}

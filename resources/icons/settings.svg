@@ -1,0 +1,18 @@
+<!-- 设置：齿轮（侧栏底部入口）
+     取舍：真实齿形在 24px 下会糊成一坨，因此用「中心圆 + 8 根辐条」的极简齿轮
+     （Linear / Raycast 同款思路）。辐条内端半径 5.2、中心圆 r=3.2，
+     两者留 2px 空隙，缩到 16px 仍能看出是齿轮而不是太阳。
+     24×24 viewBox；数字写全。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="3.2"/>
+  <path d="M 12 2.8 L 12 6.8"/>
+  <path d="M 12 17.2 L 12 21.2"/>
+  <path d="M 2.8 12 L 6.8 12"/>
+  <path d="M 17.2 12 L 21.2 12"/>
+  <path d="M 5.5 5.5 L 8.3 8.3"/>
+  <path d="M 15.7 15.7 L 18.5 18.5"/>
+  <path d="M 5.5 18.5 L 8.3 15.7"/>
+  <path d="M 15.7 8.3 L 18.5 5.5"/>
+</svg>

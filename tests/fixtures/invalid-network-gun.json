@@ -1,0 +1,31 @@
+{
+  "_comment": "反例：gun/meek/domainsocket/http2 等根本不存在，报 unknown transport protocol。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vmess",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "alterId": 0,
+                "security": "auto"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "gun",
+        "security": "none"
+      }
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "_comment": "反例：outbound.port=70000 越界 -> exit 23（uint16 解码失败）。对比 inbound 的静默截断：出站会被拦、入站不会。",
+  "log": {
+    "loglevel": "error"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 70000,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    }
+  ]
+}

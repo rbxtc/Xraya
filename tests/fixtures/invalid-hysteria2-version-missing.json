@@ -1,0 +1,27 @@
+{
+  "_comment": "反例：hysteriaSettings.version 缺失 -> version != 2。version 必须显式写 2（top-level settings.version 也必须是 2）。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "address": "127.0.0.1",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "example.com"
+        },
+        "hysteriaSettings": {
+          "auth": "pass123"
+        }
+      }
+    }
+  ]
+}

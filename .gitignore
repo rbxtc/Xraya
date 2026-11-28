@@ -1,0 +1,74 @@
+# ============================================================================
+# Xraya .gitignore —— 只让「源码 / 文档 / 测试 / 资源」进版本库
+#
+# 背景：本仓库曾长期没有任何 commit，工作区里同时堆着 20 个 CMake 构建目录
+#      （合计约 570 MB 的 .o / 可执行文件 / CMakeCache），以及团队协作产物
+#      与临时探针。把构建产物提交进去的后果不是"仓库大一点"，而是：
+#        · 每次 clangd / CMake 重跑都会产生二进制 diff，review 无法阅读；
+#        · 不同构建目录里的同名目标互相覆盖，历史无法复原出"能编过的状态"。
+#      所以基线提交只包含可复现源码树，构建目录一律不进。
+# ============================================================================
+
+# —— CMake / Ninja 构建目录（本项目按成员隔离，一个成员一个 build-*） ——
+build/
+build-*/
+cmake-build-*/
+
+# 构建副产物（万一有人在源码树里就地编译）
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.exe
+*.pdb
+*.d
+*.dSYM/
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+.ninja_deps
+.ninja_log
+build.ninja
+
+# —— Qt 生成物 ——
+*_autogen/
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
+*.qm
+
+# —— 本地工具缓存 ——
+.cache/
+.clangd/
+.ccache/
+
+# —— 临时草稿与验证探针（不是产品代码；按需手工留存）——
+temp/
+*.tmp
+*.bak
+.dsh_probe.tmp
+.dsh_write_probe.txt
+*.orig
+*.rej
+*~
+
+# —— 团队协作产物（run 目录、看板、日志、评审记录）——
+# 这些是过程记录，不属于可发布的代码/文档，也不随产品分发。
+team/
+
+# —— 截图产物（docs/ 下的预览图是文档的一部分，保留；这里是工具的批量输出）——
+tools/ui-shots/
+
+# —— 运行期数据目录（若有人把 XRAYA_DATA_DIR 指进仓库）——
+logs/
+data/
+config/config.json
+
+# —— 编辑器 / 系统 ——
+.vscode/
+.idea/
+*.swp
+.DS_Store

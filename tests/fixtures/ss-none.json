@@ -1,0 +1,26 @@
+{
+  "_comment": "Shadowsocks + TCP 无 TLS。注意：Shadowsocks 出站仍可带 streamSettings。",
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 8388,
+            "method": "aes-128-gcm",
+            "password": "pass123"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    }
+  ]
+}

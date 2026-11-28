@@ -1,0 +1,16 @@
+<!-- 删除：垃圾桶（盖子 + 桶身 + 两条竖筋）
+     24×24 viewBox；数字写全。
+     桶身**不用圆弧**：改用直线收口 + stroke-linejoin="round" 让转角自然圆润。
+     理由：桶身的左右斜边与底边本来就是直线，硬塞两段圆弧只会让
+     "圆心唯一可解"这件事变得脆弱（弦长与半径必须严丝合缝，否则
+     不同解析器给的圆心不同、图形会歪）。直线版本零歧义。
+     安全区：x 3..21，y 3..20.9；加线宽半宽 1 → x 2..22、y 2..21.9，未被裁切。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+     fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round">
+  <path d="M 3 6.5 L 21 6.5"/>
+  <path d="M 9.5 6.5 L 9.5 4.8 A 1.8 1.8 0 0 1 11.3 3 L 12.7 3 A 1.8 1.8 0 0 1 14.5 4.8 L 14.5 6.5"/>
+  <path d="M 5.5 6.5 L 6.9 20.9 L 17.1 20.9 L 18.5 6.5"/>
+  <path d="M 10 10.5 L 10 17"/>
+  <path d="M 14 10.5 L 14 17"/>
+</svg>

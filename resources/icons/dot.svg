@@ -1,0 +1,13 @@
+<!-- 圆点：QRadioButton::indicator:checked 的背景图（app.qss）
+     ⚠️ 颜色写死 #FFFFFF，理由同 check.svg：QSS 的 image: url() 不经过
+     makeThemedIcon() 的染色流程，currentColor 会被渲染成黑色。
+
+     ⚠️ 尺寸同 check.svg：width/height = 16（指示器尺寸），viewBox 24 仅供坐标。
+
+     几何：实心圆 r=4 居中。为什么这么小：它要画在 16×16 的指示器里，
+     半径过大会让选中态看起来像"实心圆按钮"而不是"单选点"。
+     缩放到 16px 时半径 ≈ 2.7px，仍是清晰的圆点。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"
+     fill="none" stroke="none">
+  <circle cx="12" cy="12" r="4" fill="#FFFFFF"/>
+</svg>
