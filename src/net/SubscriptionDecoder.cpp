@@ -8,6 +8,11 @@
 
 #include "Base64.h"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QJsonValue>
 #include <QStringDecoder>
 #include <QStringList>
 
@@ -114,11 +119,24 @@ bool looksLikeSubscriptionBody(const QString &text)
             return true;
         }
     }
-    // sing-box JSON：顶层对象里出现 "outbounds"
+    // sing-box JSON：顶层对象里 `outbounds` 是数组，且至少一项带 type
+    // （判据必须与 SingBoxSubset::looksLikeSingBox 一致 —— 两处判据分叉的
+    //   症状就是"解码器认了、解析器不认"或反之，最终表现为 0 节点）
     const QString trimmed = text.trimmed();
-    if (trimmed.startsWith(QLatin1Char('{')) && trimmed.endsWith(QLatin1Char('}'))
-        && trimmed.contains(QLatin1String("\"outbounds\""))) {
-        return true;
+    if (trimmed.startsWith(QLatin1Char('{')) && trimmed.endsWith(QLatin1Char('}'))) {
+        QJsonParseError error{};
+        const QJsonDocument doc = QJsonDocument::fromJson(trimmed.toUtf8(), &error);
+        if (error.error == QJsonParseError::NoError && doc.isObject()) {
+            const QJsonValue outbounds = doc.object().value(QStringLiteral("outbounds"));
+            if (outbounds.isArray()) {
+                for (const QJsonValue &item : outbounds.toArray()) {
+                    if (item.isObject()
+                        && item.toObject().value(QStringLiteral("type")).isString()) {
+                        return true;
+                    }
+                }
+            }
+        }
     }
     return false;
 }
@@ -179,8 +197,16 @@ Decoded decode(const QString &raw)
         // 这一条正是"明文恰好像 base64"的兜底。
     }
 
-    // —— ③ 原文含 "://" → 按明文处理 ——
-    if (trimmed.contains(kSchemeMarker)) {
+    // —— ③ 原文"像订阅正文" → 按明文处理 ——
+    //
+    // 【2026-11-28 修：这里曾经只认 "://"，与 parseLines 的判定分叉】
+    //   实测反例（QA 独立复现，我复核过）：同一份**明文 Clash YAML**
+    //       decode()     → ok=0  XE-SUB-FMT-004
+    //       parseLines() → nodes=10
+    //   今天没人受害只是因为 MainWindow 只调 parseLines；但解码器的契约已经和
+    //   解析器相反，将来任何一处信了 `decode().ok` 就会把能导入的订阅报成格式错。
+    //   契约必须是"decode 认得的 ⊇ parseLines 认得的"，所以这里直接复用同一个判据。
+    if (looksLikeSubscriptionBody(trimmed)) {
         result.ok = true;
         result.text = trimmed;
         result.wasBase64 = false;

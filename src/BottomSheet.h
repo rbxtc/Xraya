@@ -1,10 +1,12 @@
 #pragma once
 
+#include <QColor>
 #include <QWidget>
 
 class QPropertyAnimation;
 class QStackedWidget;
 class QLabel;
+class SpeedSparkline;
 
 // 可拖动的底部抽屉（BottomSheet）。
 //
@@ -15,6 +17,22 @@ class QLabel;
 //      每帧把 own geometry 同步到这个值，视觉上就是平滑长高/变矮。
 //   3. 拖动时**不做动画**直接跟手，松手才吸附到最近档位：
 //      拖动中加动画会出现"手指在走、面板在追"的橡皮筋感。
+//
+// ============================================================================
+// 折叠态摘要行的排布（用户指定，2026-11-28）
+// ============================================================================
+//   |当前节点 | 协议 | 当前速度 + 小折线图 | 连接按钮|
+//
+//   为什么是这四格、且按这个顺序：折叠态只有 96px（一行），它要回答的是
+//   用户扫一眼就想知道的三件事 ——「连的是谁」(节点名)、「用什么连的」(协议)、
+//   「现在跑不跑」(速度)，最后才是动作按钮。改动前这里放的是
+//   `↓ 0 B/s   ↑ 0 B/s` 这段**硬编码假数据**（README 已知限制第 1 条），
+//   既没有协议、也没有真实速率 —— 用户看到的"消息太少"指的就是这个。
+//
+//   ⚠️ 速率仍然没有真实数据源（要走 `xray api statsquery`，需要 gRPC）。
+//   所以折线图控件 SpeedSparkline 在**没有样本**时画一条平底纹，
+//   绝不伪造曲线；`setSpeedText` 收到的文案由调用方决定，
+//   没数据时调用方传 "—"，不要传 "0 B/s"（那会被读成"测过了，是 0"）。
 class BottomSheet : public QWidget
 {
     Q_OBJECT
@@ -50,11 +68,34 @@ public:
     void setContentIndex(int index);
     int contentCount() const;
 
-    // 折叠态那一行摘要（节点名 + 速率），由 MainWindow 更新。
-    // 摘要标签的 objectName 分别是 profileName / sheetSummarySub，
-    // 与 SPEC 的 #profileName 保持一致（测试按 findChild 找）。
+    // 折叠态摘要行（用户指定的四格排布）：
+    //   |当前节点 | 协议 | 当前速度 + 小折线图 | 连接按钮|
+    //
+    // objectName 一览（测试与 QSS 都按它们找，改名要同步 tests/gui/test_gui.cpp）：
+    //   #sheetSummary    —— 当前节点名（保留旧名，SPEC 的 #profileName 另有其人）
+    //   #sheetProtocol   —— 协议（如 "VLESS"、"Trojan"），没选节点时是 "—"
+    //   #sheetSpeed      —— 速度文案；**目前没有真实数据源**，调用方传 "—"
+    //   #speedSparkline  —— 小折线图（无样本时画平底纹，见 SpeedSparkline.h）
+    //
+    // 为什么把 setSummaryText 留着不改名：它是既有调用点（MainWindow 里 3 处）
+    // 与测试都在用的名字，改名的收益只有"更整齐"，代价是同步两处 ——— 不划算。
     void setSummaryText(const QString &text);
-    void setSummarySubText(const QString &subText);
+
+    // 协议一栏。空串按 "—" 显示（没选节点时不该留一片空白）。
+    void setProtocolText(const QString &protocol);
+
+    // 速度一栏。**没有真实数据源时请传 "—"**，不要传 "0 B/s" ——
+    // 后者会被用户读成"测过了，真的是 0"。
+    void setSpeedText(const QString &text);
+
+    // 折线图：强调色由 MainWindow 灌入（与地图标记同一条派生命令），
+    // 连接态决定它的存在感（未连接时压暗）。样本入口是 pushSpeedSample()。
+    void setSparklineAccent(const QColor &color);
+    void setSparklineRunning(bool running);
+    void pushSpeedSample(double bytesPerSecond);
+    void clearSpeedSamples();
+    // 供测试取像素 / 判断"这条线到底有没有数据"。
+    QWidget *sparkline() const;
 
     // 折叠态右侧的按钮容器：MainWindow 把「连接 / 断开」按钮塞进来。
     // 为什么不在 BottomSheet 里自己造按钮：按钮的启用状态、点击后的业务逻辑
@@ -110,8 +151,10 @@ private:
 
     QWidget *m_header = nullptr;         // 折叠态摘要行
     QWidget *m_actionHost = nullptr;     // 摘要行右侧：连接/断开按钮
-    QLabel *m_summary = nullptr;
-    QLabel *m_summarySub = nullptr;
+    QLabel *m_summary = nullptr;         // #sheetSummary  —— 当前节点名
+    QLabel *m_protocol = nullptr;        // #sheetProtocol —— 协议
+    QLabel *m_speed = nullptr;           // #sheetSpeed    —— 速度文案（"—" = 无数据）
+    QWidget *m_sparkline = nullptr;      // #speedSparkline—— 小折线图
     QStackedWidget *m_stack = nullptr;
 
     QPropertyAnimation *m_animation = nullptr;

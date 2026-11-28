@@ -20,7 +20,9 @@
 // 默认值（CONTRACT §3.5 表格，逐字）：
 //   socksPort=10808  httpPort=10809  apiPort=10085
 //   geoMode="offline"（离线优先：不向第三方泄露节点域名）
-//   geoQueryConsented=false  statsEnabled=false  onboardingDone=false
+//   geoQueryConsented=false  statsEnabled=true   onboardingDone=false
+//   （statsEnabled 由 false 改为 true：2026-11-28 接上真实速率后，
+//     默认关等于功能永不生效。关掉它的代价是用户永远看到 "—"。）
 //
 
 #include <QJsonObject>
@@ -122,7 +124,7 @@ private:
     double m_mapOpacity = 1.0;
     double m_uiOpacity = 1.0;
     QString m_wallpaperPath;
-    bool m_statsEnabled = false;
+    bool m_statsEnabled = true;
     QString m_lastProfileId;
     bool m_onboardingDone = false;
 };

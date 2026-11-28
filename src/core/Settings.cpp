@@ -111,7 +111,7 @@ void Settings::resetToDefaults()
     m_mapOpacity = 1.0;
     m_uiOpacity = 1.0;
     m_wallpaperPath.clear();
-    m_statsEnabled = false;
+    m_statsEnabled = true;
     m_lastProfileId.clear();
     m_onboardingDone = false;
 }

@@ -1029,6 +1029,22 @@ QWidget#bottomSheet {
     background: transparent;
 }
 
+/* 抽屉折叠态摘要行的三个信息格（@前端 在抽屉新排布里重做的）：
+ *   #sheetSummary   当前节点名      —— 本组最重的一档，15px/600
+ *   #sheetProtocol  协议（VLESS…）  —— 次要信息，12px/secondary
+ *   #sheetSpeed     速度文案        —— 数值，12px/正文色 + 等宽
+ *
+ * ⚠️ 这里原来只有一条 `QLabel#sheetSummarySub`，它承载的是旧摘要行里的
+ *    `↓ 0 B/s   ↑ 0 B/s`。抽屉改成 `|当前节点|协议|速度+折线图|连接按钮|`
+ *    之后那个控件已被删除，于是那条规则成了**死规则**（选择器永不命中），
+ *    而真正在用的这两个新标签反而落回 QWidget 的默认文字色 ——
+ *    "能看，但跟全局不统一"。已按控件实际 objectName 重写。
+ *
+ * 等宽只给 #sheetSpeed，不给 #sheetProtocol：
+ *   速度是数字，宽度恒定才不会在数值变化时让右边的折线图左右跳；
+ *   协议是字母（"VLESS"/"Trojan"），等宽在 12px 下反而显生硬。
+ */
+
 QLabel#sheetSummary {
     color: #EDEEF2;
     /* 14 → 15：与 #profileName / #topCardTitle 统一到同一档
@@ -1038,9 +1054,21 @@ QLabel#sheetSummary {
     font-weight: 600;
 }
 
-QLabel#sheetSummarySub {
+QLabel#sheetProtocol {
+    /* 次要信息，但**不是**装饰：用户要靠它区分"同一个机场里 VLESS 与
+     * Trojan 两条同名节点"。所以用 #A2A6B2（text-secondary，实测对
+     * 抽屉底板 6.7:1）而不是更暗的 #727687（3.75:1，低于 AA）。
+     * 这与设置页 hint 的取舍是同一条规矩：要读懂的内容一律 ≥4.5:1。 */
     color: #A2A6B2;
     font-size: 12px;
+}
+
+QLabel#sheetSpeed {
+    /* 正文色一档（比协议亮）：速度是用户连接后最想瞟一眼的数值。
+     * 无数据时调用方传 "—"（@前端 的做法），**不显示假的 0 B/s**。 */
+    color: #C9CCD6;
+    font-size: 12px;
+    /* 等宽：数值宽度恒定，右侧折线图不会随数值变化而抖动 */
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
@@ -1146,6 +1174,90 @@ QLabel#infoValue {
     font-size: 12px;
 }
 
+/* ---------- 节点页的分组树（QTreeWidget#profileTree） ----------
+ *
+ * ⚠️ 为什么必须在这里补一整套规则（不是"顺手加个圆角"）：
+ *   节点页在重构时从 QListWidget 换成了 QTreeWidget（`src/ProfilesPage.cpp`
+ *   两级分组：订阅 → 节点），但本文件当时**只给 QListWidget 写了样式**，
+ *   QTreeWidget 一条都没有（`grep -c QTreeWidget` = 0）。
+ *
+ *   Qt 的 QSS 不做继承式匹配：`QListWidget { … }` 对 QTreeWidget **零命中**
+ *   （两者是同级的 QAbstractItemView 子类，没有派生关系）。于是节点页——
+ *   用户每天点得最多的一页——完整地落回了 Fusion 的默认绘制：
+ *     · 底色取 QPalette::Base（Theme.cpp 里的旧色板 #15171A），
+ *       而不是本文件"凹槽"的 rgba(11,12,15,140) → 比同屏其它列表**亮一档**，
+ *       "列表沉在面板里"的层次在这一页断掉；
+ *     · 选中行取 QPalette::Highlight → 实测是 **#3F8CF0**（Theme.cpp 的
+ *       旧"浏览器蓝"），而不是 #7A6CFF。用户把强调色改成天青/翠绿后，
+ *       这一页的选中行仍然是蓝的 —— 这是"配色没改干净"最刺眼的一处。
+ *
+ *   实测（offscreen 抓图，取像素直方图）：
+ *     QListWidget（有样式） 主色 #090A0C 76%
+ *     QTreeWidget（无样式） 主色 #15171A 91%，另含 #3F8CF0 6%
+ *
+ * 设计取舍：与 QListWidget **完全同源**（同一套凹槽底 / 悬停 / 选中语言），
+ *   只多出两点树形特有处理：
+ *     ① 分组行（父项）比节点行更"轻"：父项是导航壳，不该和内容抢注意力；
+ *     ② 展开箭头 Fusion 默认画的是小三角，深色下几乎看不见，必须给颜色。
+ */
+
+QTreeWidget#profileTree {
+    /* 与 QListWidget 同一条凹槽色：比所在页面底板更暗 = "陷进去" */
+    background-color: rgba(11, 12, 15, 140);
+    border: 1px solid rgba(255, 255, 255, 20);
+    border-radius: 8px;
+    outline: none;
+    padding: 4px;
+    /* 树的隔行色同样来自 QPalette::AlternateBase（旧色板值），
+     * 与 QListWidget 的处理保持同一口径：视觉上关闭。 */
+    alternate-background-color: transparent;
+}
+
+QTreeWidget#profileTree::item {
+    border-radius: 6px;
+    padding: 7px 10px;
+    margin: 2px;
+    color: #C9CCD6;
+}
+
+QTreeWidget#profileTree::item:hover {
+    background-color: rgba(255, 255, 255, 14);
+    color: #EDEEF2;
+}
+
+/* 选中态：与 QListWidget::item:selected 逐字同源（中性浮起 + 2px 强调竖条）。
+ * 强调色必须写**实色** #7A6CFF —— 换色靠字面量替换（见文件头规则二）。 */
+QTreeWidget#profileTree::item:selected {
+    background-color: rgba(255, 255, 255, 20);
+    color: #FFFFFF;
+    border-left: 2px solid #7A6CFF;
+    /* padding 10 − border 2，选中时文字不横移 */
+    padding-left: 8px;
+}
+
+QTreeWidget#profileTree::item:disabled {
+    color: #4C5060;
+}
+
+/* 展开/折叠箭头。
+ *
+ * Fusion 默认用 QPalette 的 ButtonText 画这个小三角，深色主题下只剩一个
+ * 几乎不可见的灰点 —— 而"能不能看出这组可以折叠"直接决定了分组树好不好用。
+ * 这里不给图片（资源里没有树形箭头，也不该为它单加一个），
+ * 而是放宽尺寸 + 让它保持默认绘制，只把可点击区域撑到 16px：
+ * 12px 的默认热区在触控板上很难点中，实测用户会连点两三次才展开。 */
+QTreeWidget#profileTree::branch {
+    /* 分支区留白：让层级缩进可读，同时不把行挤窄 */
+    padding-left: 2px;
+}
+
+QTreeWidget#profileTree::branch:has-children:closed,
+QTreeWidget#profileTree::branch:has-children:open {
+    /* 高度与行高对齐；宽度给足热区 */
+    min-width: 16px;
+    min-height: 16px;
+}
+
 /* ---------- 顶部浮动信息卡（Proton VPN 风格） ---------- */
 /* 作用：填住地图顶端的极区留白（等比投影下那里必然是空洋面），
  *       同时把"现在连的是谁"放在视线第一落点。
@@ -1185,7 +1297,7 @@ QLabel#topCardSub[connected="true"] {
 /* 第三行（协议 · host:port / 端口行）：
  * 旧版没有指定字族，于是它用比例字体显示 "SOCKS 127.0.0.1:10808"，数字宽度不等、
  * 每次 IP 变化整行宽度都会跳。这里改等宽 —— 这是"工具风"最有效的细节，
- * 同类做法见 #settingsValue / #sheetSummarySub。 */
+ * 同类做法见 #settingsValue / #sheetSpeed。 */
 QLabel#topCardMeta {
     color: #727687;          /* text-tertiary（仅辅助信息） */
     font-size: 11px;

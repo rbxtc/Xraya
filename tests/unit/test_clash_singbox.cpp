@@ -36,6 +36,7 @@
 #include "ClashSubset.h"
 #include "Profile.h"
 #include "SingBoxSubset.h"
+#include "SubscriptionDecoder.h"
 #include "UriParser.h"
 #include "YamlLite.h"
 
@@ -652,6 +653,65 @@ private slots:
         QCOMPARE(result.skipped.size(), 1);
         QCOMPARE(result.skipped.first().outcome.error.code,
                  QStringLiteral("XE-NODE-VALUE-012"));
+    }
+
+    // ========================================================================
+    // 以下两条是 QA 独立验收报出来的缺陷的回归（2026-11-28）
+    // ========================================================================
+
+    // 【③】SubscriptionDecoder::decode() 与 parseLines() 对"明文 Clash"必须同向。
+    //
+    // 缺陷原样：decode() 的明文分支只认 "://"，于是同一份明文 Clash YAML
+    //   decode()     → ok=0  XE-SUB-FMT-004
+    //   parseLines() → nodes=10
+    // 今天没人受害只因为 MainWindow 只调 parseLines。但契约已经分叉：
+    // 将来任何一处信了 `decode().ok`，就会把能导入的订阅报成格式错。
+    // 不变量：**decode 认得的 ⊇ parseLines 认得的**。
+    void decoderAgreesWithParserOnPlaintextClash()
+    {
+        const QString yaml = readText(dataFile(QStringLiteral("sub_clash_mixed.yaml")));
+        QVERIFY(!yaml.isEmpty());
+
+        const auto decoded = SubscriptionDecoder::decode(yaml);
+        QString code;
+        const auto parsed = UriParser::parseLines(yaml, &code, nullptr);
+
+        QVERIFY2(!parsed.nodes.isEmpty(), "前置条件：这份 fixture 本身要能解析出节点");
+        QVERIFY2(decoded.ok,
+                 qPrintable(QStringLiteral("decode() 说不是订阅（%1），但 parseLines() "
+                                           "解出了 %2 个节点 —— 两者判据已经分叉")
+                                .arg(decoded.errorCode)
+                                .arg(parsed.nodes.size())));
+        QVERIFY(!decoded.wasBase64);
+    }
+
+    // 【④】sing-box 嗅探不能过严：只含 outbounds 的最小合法配置也要认。
+    //
+    // 缺陷原样：早期判据除 outbounds 外还要求 log/dns/inbounds/route 之一。
+    //   只含 outbounds 的最小配置 → 0 节点 + FMT-004
+    //   同一份 + 一个无关的 "log" 键 → 立刻解析出 1 节点
+    // "多一个无关键就能导入"说明判据锚错了地方。正确锚点是 outbounds 元素自身带 type。
+    void minimalSingBoxWithOnlyOutboundsIsAccepted()
+    {
+        const QString json = QStringLiteral(
+            "{\"outbounds\":[{\"type\":\"vless\",\"tag\":\"n1\","
+            "\"server\":\"a.example.com\",\"server_port\":443,"
+            "\"uuid\":\"11111111-2222-4333-8444-555555555555\"}]}");
+        QString code;
+        QString detail;
+        const auto parsed = UriParser::parseLines(json, &code, &detail);
+        QVERIFY2(code.isEmpty(), qPrintable(code + detail));
+        QCOMPARE(parsed.nodes.size(), 1);
+        QCOMPARE(parsed.sourceFormat, UriParser::ParsedSubscription::SourceFormat::SingBoxJson);
+    }
+
+    // 但"防巧合"不能因此丢掉：一份元素里**没有 type** 的 JSON 不该被当成配置。
+    void jsonWithoutTypedOutboundsIsNotSingBox()
+    {
+        const QString json = QStringLiteral("{\"outbounds\":[{\"server\":\"a.example.com\"}]}");
+        QVERIFY(!SingBoxSubset::looksLikeSingBox(json));
+        // 以及一份普通 JSON 对象（没 outbounds）也不认
+        QVERIFY(!SingBoxSubset::looksLikeSingBox(QStringLiteral("{\"a\": 1}")));
     }
 };
 

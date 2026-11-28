@@ -40,6 +40,8 @@
 #include <QStringList>
 #include <QWidget>
 
+#include <functional>
+
 class QLabel;
 class QLineEdit;
 class QPoint;
@@ -63,6 +65,16 @@ public:
     //   多个页面互相依赖，把 store 提前会牵扯一串初始化顺序）。
     //   所以这里允许"先建页面、后给 store"，给 store 的那一刻立刻重建一次树。
     void setStore(ProfileStore *store);
+
+    // 注入"当前正在连接的节点 id"（空串 = 没有连接）。
+    //
+    // 为什么需要它（SPEC B10）：删除**正在连接**的节点时，必须先断开再删，
+    // 否则内核还在跑、而它的 Profile 已经不在 store 里了 —— 状态机再也
+    // 收敛不回来，用户看到的是"界面显示已连接，但没有节点可查"。
+    //
+    // 参数是一个**回调**而不是 id 快照：连接目标会在两次点击之间变化，
+    // 页面不该缓存一份会过期的副本（那就成了第二份真相）。
+    void setConnectedProfileIdProvider(std::function<QString()> provider);
 
     // 全量重建（= 按当前过滤串重算可见分组与可见节点）。
     // 调用时机：store 变了 / 过滤串变了 / 增删之后。
@@ -119,7 +131,22 @@ private:
     // 这里只保证"内存改了但盘没写"这种情况一定被吞掉一次提示。
     void persist();
 
+    // 删除前问一句"这些 id 里有正在连接的吗"。
+    // 返回非空串 = 那条正在连接的节点名（用于专用确认框）；
+    // 返回空串 = 没在连接（走通用确认框）。
+    //
+    // 为什么返回名字而不是 bool：B10 的确认框文案要求点名"哪个节点正在连接"，
+    // 只说"有节点正在连接"用户还得自己回去找。
+    QString connectedNameAmong(const QStringList &profileIds) const;
+    // 同上，用于"整组删除"：这组里有没有正在连接的那个。
+    QString connectedNameInSubscription(const QString &subscriptionId) const;
+    // 真的去断开（由 MainWindow 的 ConnectionController 执行）。
+    void requestDisconnectForDelete(const QString &reason);
+
     ProfileStore *m_store = nullptr;
+
+    // 当前连接中的节点 id 提供者（见 setConnectedProfileIdProvider）。
+    std::function<QString()> m_connectedProfileIdProvider;
 
     QTreeWidget *m_tree = nullptr;
     QLineEdit *m_search = nullptr;
@@ -141,6 +168,10 @@ signals:
     void importRequested();
     // 用户要求刷新某个订阅（真正发 HTTP 的是 MainWindow 的 startSubscriptionFetch）
     void refreshSubscriptionRequested(const QString &subscriptionId);
+    // 删除流程要求先断开当前连接（SPEC B10）。
+    // 为什么走信号而不是直接调 ConnectionController：本页不持有控制器，
+    // 也不该持有 —— "谁在执行连接"是窗口级的事实（见文件头边界说明）。
+    void disconnectRequested(const QString &reason);
     // 面向用户的日志 / 状态栏文案
     void logMessage(const QString &text);
     void statusMessage(const QString &text, int timeoutMs);

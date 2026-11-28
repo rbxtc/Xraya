@@ -1,5 +1,7 @@
 #include "BottomSheet.h"
 
+#include "SpeedSparkline.h"
+
 #include <QCursor>
 #include <QEasingCurve>
 #include <QEvent>
@@ -46,11 +48,22 @@ void BottomSheet::setupUi()
     root->setContentsMargins(16, 26, 16, 10);
     root->setSpacing(8);
 
-    // ---- 折叠态摘要行（当前节点 + 上下行速率 + 连接/断开）----
+    // ---- 折叠态摘要行 ----
+    //
+    // 用户指定的排布（2026-11-28）：
+    //   |当前节点 | 协议 | 当前速度 + 小折线图 | 连接按钮|
     //
     // 为什么"连接"按钮放在抽屉而不是顶部条：
-    //   用户明确说"连接节点放在地图下面那个抽屉那里"。折叠态 96px 足够放下一行
-    //   节点名 + 速率 + 两个按钮，展开后才是详细信息。
+    //   用户明确说"连接节点放在地图下面那个抽屉那里"。折叠态 96px 足够放下
+    //   一行节点名 + 协议 + 速度 + 按钮，展开后才是详细信息。
+    //
+    // 改动前这里是 `↓ 0 B/s   ↑ 0 B/s` 一段**硬编码字符串**（README 已知
+    // 限制第 1 条），既没有协议、也没有真实速率 —— 用户说的"抽屉的消息太少"
+    // 指的就是这里只有两个假的数字。现在拆成三格：
+    //   · 节点名：连的是谁
+    //   · 协议  ：用什么连的
+    //   · 速度  ：现在跑不跑（**仍然没有真实数据源**，见 SpeedSparkline.h；
+    //             没数据时显示 "—" 并画平底纹，绝不编一条假曲线）
     m_header = new QWidget(this);
     m_header->setObjectName(QStringLiteral("sheetHeader"));
 
@@ -65,21 +78,37 @@ void BottomSheet::setupUi()
     actionLayout->setContentsMargins(0, 0, 0, 0);
     actionLayout->setSpacing(6);
 
-    m_summary = new QLabel(QStringLiteral("未连接"), m_header);
+    m_summary = new QLabel(QStringLiteral("未选择节点"), m_header);
     // 注意 objectName 用 sheetSummary 而不是 profileName：
     // 抽屉的概览页里已经有真正的 QLabel#profileName（SPEC 要求保留），
     // 两个同名控件会让 findChild<QLabel*>("profileName") 结果不确定。
     m_summary->setObjectName(QStringLiteral("sheetSummary"));
-    m_summarySub = new QLabel(QStringLiteral("↓ 0 B/s   ↑ 0 B/s"), m_header);
-    m_summarySub->setObjectName(QStringLiteral("sheetSummarySub"));
+    m_summary->setToolTip(QStringLiteral("当前选中的节点"));
+
+    m_protocol = new QLabel(QStringLiteral("—"), m_header);
+    m_protocol->setObjectName(QStringLiteral("sheetProtocol"));
+    m_protocol->setToolTip(QStringLiteral("当前节点的协议"));
+
+    m_speed = new QLabel(QStringLiteral("—"), m_header);
+    m_speed->setObjectName(QStringLiteral("sheetSpeed"));
+    m_speed->setToolTip(QStringLiteral("当前速率（尚未接入内核统计，暂无真实数据）"));
+
+    // 小折线图：固定宽度，紧跟速度文案。
+    // 它是**位置**，不是装饰 —— 数据源接好之后往里 pushSpeedSample() 即可，
+    // 界面不必再改一次布局（这也正是用户要求"速度(小折线图)"的意义）。
+    m_sparkline = new SpeedSparkline(m_header);
 
     // 标签要能"点穿"到拖动逻辑：否则在标题上按住往下拖会被 QLabel 吃掉。
     m_summary->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_summarySub->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_protocol->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_speed->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
-    headerRow->addWidget(m_summary);
-    headerRow->addStretch(1);
-    headerRow->addWidget(m_summarySub);
+    // 节点名吃掉多余空间（它最可能很长，比如 "🇭🇰_香港_HKT官网 | www.hkt.com"），
+    // 协议与速度按内容自适应 —— 它们长度稳定，不该跟着窗口宽度乱拉。
+    headerRow->addWidget(m_summary, 1);
+    headerRow->addWidget(m_protocol);
+    headerRow->addWidget(m_speed);
+    headerRow->addWidget(m_sparkline);
     headerRow->addWidget(m_actionHost);
     root->addWidget(m_header);
 
@@ -121,10 +150,50 @@ void BottomSheet::setSummaryText(const QString &text)
         m_summary->setText(text);
 }
 
-void BottomSheet::setSummarySubText(const QString &subText)
+void BottomSheet::setProtocolText(const QString &protocol)
 {
-    if (m_summarySub)
-        m_summarySub->setText(subText);
+    if (!m_protocol)
+        return;
+    // 空串按 "—" 显示：没选节点时留一片空白会让人以为界面没加载完。
+    m_protocol->setText(protocol.trimmed().isEmpty() ? QStringLiteral("—") : protocol);
+}
+
+void BottomSheet::setSpeedText(const QString &text)
+{
+    if (!m_speed)
+        return;
+    // 同 setProtocolText：空串按 "—"。**不要**在这里兜底成 "0 B/s" ——
+    // 那会把"没测过"伪装成"测出来是 0"。
+    m_speed->setText(text.trimmed().isEmpty() ? QStringLiteral("—") : text);
+}
+
+void BottomSheet::setSparklineAccent(const QColor &color)
+{
+    if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
+        spark->setAccentColor(color);
+}
+
+void BottomSheet::setSparklineRunning(bool running)
+{
+    if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
+        spark->setRunning(running);
+}
+
+void BottomSheet::pushSpeedSample(double bytesPerSecond)
+{
+    if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
+        spark->pushSample(bytesPerSecond);
+}
+
+void BottomSheet::clearSpeedSamples()
+{
+    if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
+        spark->clearSamples();
+}
+
+QWidget *BottomSheet::sparkline() const
+{
+    return m_sparkline;
 }
 
 int BottomSheet::heightForSnap(Snap snap) const

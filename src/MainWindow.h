@@ -19,6 +19,7 @@ class BottomSheet;
 class MapPane;
 class WallpaperHost;
 class ConnectionController;
+class StatsPoller;
 class SettingsPage;
 class ProfilesPage;
 class ProfileStore;
@@ -192,6 +193,15 @@ private:
     static QString iconResourceForRow(int row);
     void setRunningState(bool running);
 
+    // 抽屉「概览」四行（协议 / 地址 / 传输 / 内核）的取值。
+    //
+    // 抽成一个函数是因为有**三个**触发点：选中节点变化、连接态变化、
+    // 内核路径变化。写三遍必然漂移（"选了节点但协议还是横杠"就是这么来的）。
+    // 传 nullptr 时表示没有节点：四行一律退回中性文案。
+    void updateSheetDetail(const Profile *profile);
+    // 「内核」那一行显示什么（路径 / "未选择"）。与选中节点无关，故单独抽。
+    QString corePathDisplay() const;
+
     // 侧栏底部状态灯的**四态**（UI-STYLE.md §5.3 F3）。
     //
     // 为什么需要它：setRunningState(bool) 只能表达"运行/停止"两态，而
@@ -216,6 +226,13 @@ private:
     //   也不该知道它们存在。节点页只发"哪条被选中"，窗口决定谁跟着变 ——
     //   这样将来加第四个展示位（比如托盘提示）不需要改节点页。
     void onProfileSelected(const QString &profileId);
+
+    // 节点/订阅数据变了之后的界面自检（SPEC B10 的兜底一半）。
+    //
+    // 只做一件事：如果"当前选中的节点"已经不在 store 里了，把抽屉摘要、
+    // 顶部卡片、地图标记全部退回中性状态，并在它正是连接目标时补一次断开。
+    // 不在这里重建任何列表 —— 那是节点页自己的职责（它连了同一个 changed 信号）。
+    void onStoreChanged();
 
     // 「刷新这个订阅」：按 subscriptionId 找回保存的订阅地址，重新拉一次。
     // 为什么放在 MainWindow 而不是 ProfilesPage：
@@ -299,6 +316,13 @@ private:
     QLabel *m_statusDot = nullptr;
     QLabel *m_statusText = nullptr;
     QLabel *m_profileName = nullptr;
+    // 抽屉概览那四行的值标签（协议 / 地址 / 传输 / 内核）。
+    // 以前它们只在 makeInfoRow() 里被创建一次、字面量写死 "—"，全库再无
+    // setText —— 用户看到四个永久横杠。现在留着指针，由 updateSheetDetail() 灌。
+    QLabel *m_sheetProtocol = nullptr;
+    QLabel *m_sheetAddress = nullptr;
+    QLabel *m_sheetTransport = nullptr;
+    QLabel *m_sheetCore = nullptr;
     // 「节点」页：**独立组件**（src/ProfilesPage.*）。
     //
     // 为什么从 MainWindow 里搬走：这一页有自己的状态（分组树的展开/折叠、
@@ -364,6 +388,11 @@ private:
     ProfileStore *m_store = nullptr;
     QNetworkAccessManager *m_net = nullptr;
     ConnectionController *m_conn = nullptr;
+    // 真实速率采样器（`xray api statsquery` 子进程，见 src/xray/StatsPoller.h）。
+    // 生命周期跟着连接态走：Connected 时 start、其余态一律 stop。
+    StatsPoller *m_stats = nullptr;
+    // 上一次记录过的速率查询失败原因（去重用，避免每秒刷同一行日志）
+    QString m_statsLastError;
     // 当前订阅来源名（只用于日志与提示文案）。真实归属由 store 里的
     // Subscription.id 决定，界面不再自己维护"订阅是谁"这件事。
     QString m_subName;

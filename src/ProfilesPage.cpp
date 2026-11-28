@@ -255,6 +255,43 @@ void ProfilesPage::setStore(ProfileStore *store)
     rebuild();
 }
 
+void ProfilesPage::setConnectedProfileIdProvider(std::function<QString()> provider)
+{
+    // 只存"怎么问"，不存"答案"：连接目标随时会变，缓存一份就是第二份真相。
+    m_connectedProfileIdProvider = std::move(provider);
+}
+
+QString ProfilesPage::connectedNameAmong(const QStringList &profileIds) const
+{
+    if (!m_connectedProfileIdProvider || !m_store)
+        return QString();
+    const QString activeId = m_connectedProfileIdProvider();
+    if (activeId.isEmpty() || !profileIds.contains(activeId))
+        return QString();
+    // 名字可能在"选中之后、删除之前"被订阅刷新改掉，所以现查；
+    // 查不到（已经被删了）也要返回一个非空串 —— 那个状态下照样必须先断开。
+    if (const Profile *p = m_store->find(activeId))
+        return p->name;
+    return QStringLiteral("（已不存在的节点）");
+}
+
+QString ProfilesPage::connectedNameInSubscription(const QString &subscriptionId) const
+{
+    if (!m_store)
+        return QString();
+    QStringList ids;
+    const QVector<Profile> profiles = m_store->profilesOf(subscriptionId);
+    ids.reserve(profiles.size());
+    for (const Profile &p : profiles)
+        ids.append(p.id);
+    return connectedNameAmong(ids);
+}
+
+void ProfilesPage::requestDisconnectForDelete(const QString &reason)
+{
+    emit disconnectRequested(reason);
+}
+
 void ProfilesPage::rebuild()
 {
     if (!m_tree)
@@ -771,12 +808,35 @@ void ProfilesPage::onRemoveClicked()
     }
 
     // 二次确认：删除是不可撤销的（本项目没有回收站），且会连带写盘。
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("删除节点"),
-        QStringLiteral("确定删除选中的 %1 个节点？\n\n此操作不可撤销。").arg(ids.size()),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes)
-        return;
+    //
+    // ⚠️ SPEC B10：如果删除范围内有**正在连接**的节点，必须先断开再删。
+    //    不这么做的话：内核还在跑，而它的 Profile 已经从 store 里消失 ——
+    //    ConnectionController 的 activeProfileId 指向一个查不到的 id，
+    //    状态再也不会收敛回 Disconnected，界面永远显示"已连接"却没有节点可查。
+    //    QA 用真内核端到端实测复现过这个状态（删完 pid 仍在跑）。
+    const QString connectedName = connectedNameAmong(ids);
+    if (!connectedName.isEmpty()) {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除正在连接的节点"),
+            QStringLiteral("「%1」正在连接，删除将断开连接。\n\n"
+                           "确定删除选中的 %2 个节点吗？\n此操作不可撤销。")
+                .arg(connectedName)
+                .arg(ids.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+            return;
+        // 先断开，再删。顺序不能反：先删的话上面那个"指向不存在的 id"
+        // 的中间态就已经发生了，断开逻辑会拿不到节点信息。
+        requestDisconnectForDelete(
+            QStringLiteral("正在连接的节点「%1」被删除，已自动断开").arg(connectedName));
+    } else {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除节点"),
+            QStringLiteral("确定删除选中的 %1 个节点？\n\n此操作不可撤销。").arg(ids.size()),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+            return;
+    }
 
     const bool removed = m_store->removeProfiles(ids);
     if (!removed) {
@@ -980,12 +1040,26 @@ void ProfilesPage::removeSingleProfile(const QString &profileId)
         return;
     const QString name = p->name;
 
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("删除节点"),
-        QStringLiteral("确定删除节点「%1」？\n\n此操作不可撤销。").arg(name),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes)
-        return;
+    // 与批量删除同一条 B10 规则：正在连接的那个要先断开。
+    const QString connectedName = connectedNameAmong({profileId});
+    if (!connectedName.isEmpty()) {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除正在连接的节点"),
+            QStringLiteral("「%1」正在连接，删除将断开连接。\n\n确定删除吗？\n此操作不可撤销。")
+                .arg(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+            return;
+        requestDisconnectForDelete(
+            QStringLiteral("正在连接的节点「%1」被删除，已自动断开").arg(name));
+    } else {
+        const auto answer = QMessageBox::question(
+            this, QStringLiteral("删除节点"),
+            QStringLiteral("确定删除节点「%1」？\n\n此操作不可撤销。").arg(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes)
+            return;
+    }
 
     if (!m_store->removeProfile(profileId))
         return;
@@ -1042,12 +1116,22 @@ void ProfilesPage::removeSubscriptionWithConfirm(const QString &subscriptionId)
                           sub ? QStringLiteral("（%1）").arg(sub->displayUrl()) : QString(),
                           QString::number(nodeCount));
 
+    // B10：整组删除同样要处理"组里有节点正在连接"。
+    const QString connectedName = connectedNameInSubscription(subscriptionId);
+    if (!connectedName.isEmpty())
+        detail += QStringLiteral("\n\n⚠️「%1」正在连接，删除将断开连接。").arg(connectedName);
+
     const auto answer = QMessageBox::question(
         this, QStringLiteral("删除订阅"),
         QStringLiteral("确定删除吗？\n\n%1").arg(detail),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (answer != QMessageBox::Yes)
         return;
+
+    if (!connectedName.isEmpty())
+        requestDisconnectForDelete(
+            QStringLiteral("订阅「%1」被删除，其中正在连接的节点「%2」已自动断开")
+                .arg(name, connectedName));
 
     // removeSubscription 是**级联**删除（订阅记录 + 名下全部节点），
     // 不要在这里再补一次 removeProfiles —— 双重删除会多发一次 changed()，

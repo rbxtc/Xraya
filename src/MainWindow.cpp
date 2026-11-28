@@ -6,7 +6,9 @@
 #include "MapView.h"
 #include "ProfilesPage.h"
 #include "SettingsPage.h"
+#include "StatsPoller.h"
 #include "SubscriptionDecoder.h"
+#include "Theme.h"
 #include "WallpaperLayer.h"
 
 #include "Profile.h"
@@ -216,7 +218,8 @@ QLabel *makeLabel(const QString &text, const char *objectName, QWidget *parent)
 }
 
 // 创建一个"信息行"：左侧灰色标题、右侧值，用于抽屉里的详情展示。
-QWidget *makeInfoRow(const QString &title, const QString &value, QWidget *parent)
+QWidget *makeInfoRow(const QString &title, const QString &value, QWidget *parent,
+                     QLabel **valueOut = nullptr)
 {
     auto *row = new QWidget(parent);
     auto *layout = new QHBoxLayout(row);
@@ -233,7 +236,35 @@ QWidget *makeInfoRow(const QString &title, const QString &value, QWidget *parent
 
     layout->addWidget(titleLabel);
     layout->addWidget(valueLabel, 1);
+    // 把值标签交回调用方：抽屉概览那四行要能更新，而"创建时一个字面量
+    // 就再也不动"正是它们一直是四个横杠的原因（QA 报的缺陷 ②）。
+    if (valueOut)
+        *valueOut = valueLabel;
     return row;
+}
+
+// 字节/秒 → 人读速率（抽屉速度格用）。
+//
+// 为什么不用 QLocale 的数字格式化：这里要的是"1.2 MB/s"这种固定三位有效数字的
+// 紧凑写法，宽度稳定 —— 速度格旁边就是折线图，数字宽度剧烈变化会让整行抖动。
+// 单位用 1024 进制（KB/MB/GB）而不是 1000：用户对着 curl / 任务管理器核数时，
+// 两者口径一致才不会以为是软件算错。
+QString formatBytes(qint64 bytesPerSecond)
+{
+    if (bytesPerSecond < 0) {
+        bytesPerSecond = 0;
+    }
+    const double value = static_cast<double>(bytesPerSecond);
+    if (value < 1024.0) {
+        return QStringLiteral("%1 B").arg(bytesPerSecond);
+    }
+    if (value < 1024.0 * 1024.0) {
+        return QStringLiteral("%1 KB").arg(value / 1024.0, 0, 'f', 1);
+    }
+    if (value < 1024.0 * 1024.0 * 1024.0) {
+        return QStringLiteral("%1 MB").arg(value / (1024.0 * 1024.0), 0, 'f', 1);
+    }
+    return QStringLiteral("%1 GB").arg(value / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
 }
 
 } // namespace
@@ -255,6 +286,15 @@ MainWindow::MainWindow(QWidget *parent)
     // 抽屉折叠态的节点摘要与概览页里的 m_profileName 是"同一件事的两处展示"，
     // 这里先给初值，等节点数据接上后由同一处逻辑同时更新两者。
     m_sheet->setSummaryText(QStringLiteral("未选择节点"));
+    // 协议 / 速度两格也给初值：折线图那里现在没有真实速率，
+    // 显示 "—" 而不是 "0 B/s"（后者会被读成"测过了，真的是 0"）。
+    m_sheet->setProtocolText(QString());
+    m_sheet->setSpeedText(QStringLiteral("—"));
+    m_sheet->setSparklineAccent(m_accentColor);
+    m_sheet->setSparklineRunning(false);
+    // 概览四行同样给初值。注意这里只灌「内核」那一行有意义的值 ——
+    // 没选节点时协议/地址/传输就该是横杠，不该编造。
+    updateSheetDetail(nullptr);
 
     // ---- 业务接线（T15）----
     // 节点 / 订阅的唯一内存模型与持久化通道（T10）。
@@ -274,6 +314,15 @@ MainWindow::MainWindow(QWidget *parent)
         statusBar()->showMessage(QStringLiteral("节点保存失败（详见日志）"), 5000);
     });
 
+    // 数据一变就校验"界面还指着的东西是否还存在"。
+    //
+    // 这是 SPEC B10 的兜底那一半：ProfilesPage 会在删除前主动断开（见那边
+    // 的确认框），但**任何**让节点消失的路径（删除 / 刷新订阅后节点没了 /
+    // 导入去重把它并掉了）都必须让界面停止显示一个已经不存在的节点。
+    // 不走这条的后果实测过：删除正在连接的节点后，抽屉摘要与顶部卡片仍然
+    // 写着那个节点的名字，而 store 里已经查不到它了。
+    connect(m_store, &ProfileStore::changed, this, &MainWindow::onStoreChanged);
+
     // 连接状态机：唯一执行者，UI 只订阅它的信号，不自己管 QProcess。
     m_conn = new ConnectionController(this);
     connect(m_conn, &ConnectionController::stateChanged, this, [this](ConnectionController::State s) {
@@ -281,6 +330,42 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_conn, &ConnectionController::logLine, this, &MainWindow::onConnectionLog);
     connect(m_conn, &ConnectionController::errorOccurred, this, &MainWindow::onConnectionError);
+
+    // 真实速率采样：`xray api statsquery` 子进程（方案与实测见 StatsPoller.h）。
+    //
+    // 两条信号严格分工，这是本轮验收口径里最要紧的一条：
+    //   · sampled()     → 有真实字节数，喂给 SpeedSparkline 与速度文案；
+    //   · unavailable() → "查不到"，**必须显示 "—"**，绝不退化成 "0 B/s"。
+    // 用户看到 "0 B/s" 会以为"测过了，确实没流量"，而真相往往是"压根没测成"。
+    m_stats = new StatsPoller(this);
+    connect(m_stats, &StatsPoller::sampled, this,
+            [this](qint64 upBps, qint64 downBps, bool firstSample) {
+                if (!m_sheet) {
+                    return;
+                }
+                if (firstSample) {
+                    // 首帧只用来建立基线：速率恒 0 且不可信。
+                    // 此时显示 0 B/s 会误导（连接后立刻"速度是 0"），
+                    // 保持 "—" 直到第一个真实差值到手。
+                    return;
+                }
+                m_sheet->pushSpeedSample(static_cast<double>(downBps));
+                m_sheet->setSpeedText(QStringLiteral("%1/s").arg(formatBytes(downBps)));
+                Q_UNUSED(upBps);
+            });
+    connect(m_stats, &StatsPoller::unavailable, this, [this](const QString &reason) {
+        if (!m_sheet) {
+            return;
+        }
+        // 降级：文案回 "—"，但**不清样本** —— 清掉曲线会让用户以为连接断了，
+        // 而实际上只是这一秒没查到。曲线继续画最后一次已知的形状更诚实。
+        m_sheet->setSpeedText(QStringLiteral("—"));
+        // 只在日志里记一次原因，避免每秒刷屏把日志冲掉。
+        if (m_statsLastError != reason) {
+            m_statsLastError = reason;
+            appendLog(QStringLiteral("速率查询不可用：%1").arg(reason));
+        }
+    });
 
     // 选中节点变化 → 顶部信息条 / 抽屉摘要 / 地图标记同步：
     // 这条 connect 在 buildProfilesPage() 里（那里才知道 m_profilesPage）。
@@ -496,6 +581,8 @@ void MainWindow::buildUi()
         s.setCorePath(p);
         s.save();
         appendLog(QStringLiteral("内核路径：%1").arg(p));
+        // 抽屉概览的「内核」那一行要跟着变（否则选了内核、那一行还写着"未选择"）。
+        updateSheetDetail(currentProfile());
     });
 
     // —— 端口 / 定位方式 ——
@@ -885,11 +972,16 @@ QWidget *MainWindow::buildSheetOverview()
     titleRow->addStretch(1);
     layout->addLayout(titleRow);
 
-    // ---- 连接详情（占位内容，业务逻辑后续接）----
-    layout->addWidget(makeInfoRow(QStringLiteral("协议"), QStringLiteral("—"), page));
-    layout->addWidget(makeInfoRow(QStringLiteral("地址"), QStringLiteral("—"), page));
-    layout->addWidget(makeInfoRow(QStringLiteral("传输"), QStringLiteral("—"), page));
-    layout->addWidget(makeInfoRow(QStringLiteral("内核"), QStringLiteral("未选择"), page));
+    // ---- 连接详情（四行；由 updateSheetDetail() 在选中/连接变化时灌值）----
+    //
+    // ⚠️ 这四行曾经是**四个永久横杠**：用字面量 "—" 造出来之后全库再无任何
+    //    setText，也没有成员指针指向它们（QA 报的缺陷 ②）。用户说"抽屉的消息
+    //    太少"，看到的就是这个 —— 不是数据没加载，是压根没接线。
+    //    现在每个值标签都留了指针，统一在 updateSheetDetail() 里更新。
+    layout->addWidget(makeInfoRow(QStringLiteral("协议"), QStringLiteral("—"), page, &m_sheetProtocol));
+    layout->addWidget(makeInfoRow(QStringLiteral("地址"), QStringLiteral("—"), page, &m_sheetAddress));
+    layout->addWidget(makeInfoRow(QStringLiteral("传输"), QStringLiteral("—"), page, &m_sheetTransport));
+    layout->addWidget(makeInfoRow(QStringLiteral("内核"), QStringLiteral("未选择"), page, &m_sheetCore));
 
     auto *buttonRow = new QHBoxLayout;
     buttonRow->setSpacing(8);
@@ -987,6 +1079,35 @@ QWidget *MainWindow::buildProfilesPage()
     connect(m_profilesPage, &ProfilesPage::statusMessage, this,
             [this](const QString &text, int timeoutMs) {
                 statusBar()->showMessage(text, timeoutMs);
+            });
+
+    // ---- SPEC B10：删除"正在连接"的节点必须先断开 ----
+    //
+    // 节点页不能直接调 ConnectionController（它不持有控制器，见 ProfilesPage.h
+    // 的边界说明），所以这里给两根线：
+    //   ① 一个**回调**告诉它"现在连的是哪个 id"（传回调而不是 id 快照：
+    //      连接目标随时会变，缓存一份就是第二份真相）；
+    //   ② 一个信号接收它的"请先断开"请求。
+    m_profilesPage->setConnectedProfileIdProvider([this]() -> QString {
+        if (!m_conn)
+            return QString();
+        // 只把"真的连着"的情况算进来：Disconnecting 之后节点已经不归它管了，
+        // Failed 更是没连上 —— 这两种都不该触发"正在连接"的确认框。
+        const auto state = m_conn->state();
+        if (state != ConnectionController::State::Connected
+            && state != ConnectionController::State::Connecting) {
+            return QString();
+        }
+        return m_conn->activeProfileId();
+    });
+    connect(m_profilesPage, &ProfilesPage::disconnectRequested, this,
+            [this](const QString &reason) {
+                appendLog(reason);
+                statusBar()->showMessage(reason, 6000);
+                // 用**同步**断开：删除紧接着就要清 store，把断开丢到异步队列里
+                // 会让"删完节点"和"内核还在"重叠更久，而那正是这个 bug 的样子。
+                if (m_conn)
+                    m_conn->disconnect();
             });
 
     return m_profilesPage;
@@ -1552,6 +1673,19 @@ void MainWindow::setAccentColor(const QString &hex)
     if (m_map)
         m_map->setAccentColor(accent);
 
+    // 抽屉里的小折线图同样是自绘的，也要跟色（与地图标记同一条理由）。
+    if (m_sheet)
+        m_sheet->setSparklineAccent(accent);
+
+    // QPalette 那一份也要同步（@美术设计 在 Theme.cpp 里新增了入口）。
+    //
+    // 为什么必须有这一行：QSS 只覆盖"匹配到选择器的控件"。原生对话框
+    // （选内核用的 QFileDialog、各种 QMessageBox）走的是 QPalette，不受
+    // qApp->setStyleSheet 影响 —— 不灌这一步，用户把强调色改成翠绿之后，
+    // 主界面全绿、而"浏览内核"弹出来的文件对话框里选中项仍是旧紫罗兰。
+    // 实测过 Theme 调色板的 Base/Window 与 QSS 曾经整体漂移，这次一并归位。
+    Theme::setAccentColor(accent);
+
     // 侧栏图标是按颜色**预先染色**生成的位图，换色后必须重建，
     // 否则图标还是旧色（这是最容易被忽略的一处：样式变了图标没变）。
     refreshNavIcons();
@@ -1579,6 +1713,55 @@ void MainWindow::refreshNavIcons()
         item->setIcon(makeThemedIcon(iconRes, selected ? selectedTint : idleTint,
                                      kNavIconPixels, kNavCanvasWidth));
     }
+}
+
+void MainWindow::updateSheetDetail(const Profile *profile)
+{
+    // 抽屉概览四行。**没有节点时也照样写**（写成中性文案），
+    // 因为"上一台的名字还留在界面上"比"什么都没有"更容易误导用户。
+    constexpr const char *kDash = "—";
+
+    if (!profile) {
+        if (m_sheetProtocol)
+            m_sheetProtocol->setText(QString::fromUtf8(kDash));
+        if (m_sheetAddress)
+            m_sheetAddress->setText(QString::fromUtf8(kDash));
+        if (m_sheetTransport)
+            m_sheetTransport->setText(QString::fromUtf8(kDash));
+        if (m_sheetCore)
+            m_sheetCore->setText(corePathDisplay());
+        return;
+    }
+
+    if (m_sheetProtocol) {
+        // 协议 + 安全层：单看 "VLESS" 看不出这条节点走不走 TLS/REALITY，
+        // 而这两者决定了它能不能用 —— 合成一格比分两行省空间。
+        QString proto = protocolDisplayName(profile->protocol);
+        if (profile->security != Security::None)
+            proto += QStringLiteral(" · %1").arg(securityName(profile->security));
+        if (!isKernelSupported(profile->protocol))
+            proto += QStringLiteral("（内核不支持）");
+        m_sheetProtocol->setText(proto);
+    }
+
+    if (m_sheetAddress)
+        m_sheetAddress->setText(QStringLiteral("%1:%2").arg(profile->server).arg(profile->port));
+
+    if (m_sheetTransport)
+        m_sheetTransport->setText(transportName(profile->transport));
+
+    if (m_sheetCore)
+        m_sheetCore->setText(corePathDisplay());
+}
+
+QString MainWindow::corePathDisplay() const
+{
+    // 内核路径单独抽出来：它和"选中了哪个节点"无关，是全局事实，
+    // 所以 updateSheetDetail 在"没有选中"时也要显示它。
+    const QString path = m_corePath.isEmpty() ? Settings::instance().corePath() : m_corePath;
+    if (path.trimmed().isEmpty())
+        return QStringLiteral("未选择");
+    return path;
 }
 
 void MainWindow::setRunningState(bool running)
@@ -1621,10 +1804,43 @@ void MainWindow::setRunningState(bool running)
         m_topCardSub->style()->polish(m_topCardSub);
     }
 
-    // 抽屉折叠态的摘要行也同步（用户要求连接信息在抽屉里）。
-    if (m_sheet)
-        m_sheet->setSummarySubText(running ? QStringLiteral("↓ 0 B/s   ↑ 0 B/s · 已连接")
-                                           : QStringLiteral("↓ 0 B/s   ↑ 0 B/s"));
+    // 抽屉折叠态的状态也同步（用户要求连接信息在抽屉里）。
+    //
+    // ⚠️ 这里**不再**拼 "↓ 0 B/s ↑ 0 B/s" —— 那是硬编码假数据（README 已知
+    // 限制第 1 条），也是用户说"抽屉消息太少"的直接来源。现在速度一格交给
+    // SpeedSparkline 与 setSpeedText()：没有真实数据源时它显示 "—" 并画平底纹。
+    // 等 `xray api statsquery` 接好之后，这里只多一行 pushSpeedSample(速率)。
+    if (m_sheet) {
+        m_sheet->setSparklineRunning(running);
+        if (!running) {
+            // 断开时清掉样本：那条曲线描述的是"上一次连接期间的速率"，
+            // 留着会让人以为现在还在跑。
+            m_sheet->clearSpeedSamples();
+            m_sheet->setSpeedText(QStringLiteral("—"));
+        }
+    }
+
+    // —— 真实速率的采样生命周期，跟着这一处布尔走 ——
+    //
+    // 为什么挂在 setRunningState() 而不是各状态分支里：
+    //   Connected / Disconnected / Failed 三条路径最终都汇到这里（上面 Disconnected
+    //   与 Failed 分支都是先调它、再做自己那点事），在这里启停**一次**就覆盖了全部
+    //   出口。挂到各分支里的写法漏一个出口的症状很隐蔽 —— 例如"失败态没停轮询"，
+    //   表现是每次失败后多一个每秒 fork 的进程，用户完全看不出来。
+    if (m_stats != nullptr) {
+        if (running) {
+            // statsEnabled 必须在生成 config 时就为真，否则内核里根本没有
+            // stats/api 段，查也查不到。Settings 侧已改为默认开（见 Settings.cpp）。
+            const Settings &s = Settings::instance();
+            m_statsLastError.clear();
+            m_stats->start(s.corePath(), s.apiPort());
+        } else {
+            // stop() 内部会清基线：不清的话下次连接首帧会拿上一会话的累计值
+            // 做差，吐一个巨大的假尖峰。
+            m_stats->stop();
+            m_statsLastError.clear();
+        }
+    }
 
     if (m_statusDot) {
         // F3：bool 只能区分两态，所以这里只在"明确的运行/停止"上落色；
@@ -2015,6 +2231,43 @@ void MainWindow::onSubscriptionFetched()
     statusBar()->showMessage(QStringLiteral("已导入 %1 个节点").arg(stored.size()), 5000);
 }
 
+void MainWindow::onStoreChanged()
+{
+    // 节点/订阅变了之后，界面里所有"指着某个节点"的地方都要重新核对。
+    //
+    // 只处理"它没了"这一种情况：如果选中的节点还在，什么都不用做 ——
+    // 重建分组树由 ProfilesPage 自己负责（它连了同一个 changed 信号），
+    // 这里再刷一遍摘要会把用户正在看的信息闪一下。
+    if (m_selectedProfileId.isEmpty() || !m_store)
+        return;
+
+    if (m_store->find(m_selectedProfileId))
+        return;   // 还在：不动
+
+    // 选中的节点已经不存在了。currentProfile() 内部会清掉这条失效记忆，
+    // 但我们不能只清记忆而把界面留在旧文案上 —— 那正是"删完还显示它"的样子。
+    const QString goneId = m_selectedProfileId;
+    m_selectedProfileId.clear();
+    onProfileSelected(QString());
+
+    // 如果它正是刚被删掉的那个连接目标，链路也一起收敛干净：
+    // 内核可能还在跑（ProfilesPage 的删除前断开是异步的），而状态机已经
+    // 没有节点可指向了。主动再断一次是幂等的（ConnectionController::disconnect
+    // 在非连接态下是 no-op），所以这里可以无条件调。
+    if (m_conn && m_conn->activeProfileId() == goneId) {
+        appendLog(QStringLiteral("连接中的节点已被删除，断开连接"));
+        m_conn->disconnect();
+    }
+
+    // lastProfileId 是"上次用的节点"，它指向的节点没了就必须清掉，
+    // 否则下次启动会尝试恢复一个不存在的节点。
+    Settings &s = Settings::instance();
+    if (s.lastProfileId() == goneId) {
+        s.setLastProfileId(QString());
+        s.save();
+    }
+}
+
 void MainWindow::onProfileSelected(const QString &profileId)
 {
     // 「节点」页选中变化 → 抽屉摘要 / 顶部卡片 / 地图标记三处同步。
@@ -2030,14 +2283,40 @@ void MainWindow::onProfileSelected(const QString &profileId)
         // （那会让用户以为"还连着刚才那台"）。
         if (m_profileName)
             m_profileName->setText(QStringLiteral("未选择节点"));
-        if (m_sheet)
+        if (m_sheet) {
             m_sheet->setSummaryText(QStringLiteral("未选择节点"));
+            m_sheet->setProtocolText(QString());   // 空串 → 抽屉里显示 "—"
+        }
+        updateSheetDetail(nullptr);   // 概览四行一起退回中性
+        // 顶卡也要退回中性，否则"删完节点，卡片上还写着它的名字"。
+        if (m_topCardTitle)
+            m_topCardTitle->setText(QStringLiteral("未选择节点"));
+        if (m_topCardSub)
+            m_topCardSub->setText(QStringLiteral("未连接"));
+        if (m_topCardMeta)
+            m_topCardMeta->clear();
+        // 地图标记必须撤掉。
+        //
+        // 这条是自测抓出来的真 bug：删除正在连接的节点时，onStoreChanged()
+        // 会把选中清空并走到这里，但原来这里**没有**碰地图 —— 于是标记亮着，
+        // 指向一个已经不存在的节点。用户看到的是"地图上还标着某个国家，
+        // 而节点列表里根本没有它"。
+        m_map->clearMarker();
         return;
     }
 
     if (m_profileName)
         m_profileName->setText(p->name);
-    m_sheet->setSummaryText(QStringLiteral("%1  ·  未连接").arg(p->name));
+    // 折叠态四格里"当前节点"和"协议"两格。
+    //
+    // 节点名这里**只放名字**：原来写的是 "%1 · 未连接"，把状态塞进名字那一格，
+    // 于是窄窗口下节点名被截断成"🇭🇰_香…" —— 而"有没有连上"由按钮图标、
+    // 侧栏灯、顶卡副标题三处同时表达，不该再占最宝贵的那一格。
+    m_sheet->setSummaryText(p->name);
+    m_sheet->setProtocolText(protocolDisplayName(p->protocol));
+    // 抽屉概览四行（协议/地址/传输/内核）：这三处同步里最容易被漏的一处 ——
+    // 折叠态两格改了、展开态的详情没改，用户拉开抽屉看到的还是横杠（QA 缺陷 ②）。
+    updateSheetDetail(p);
     if (m_topCardTitle)
         m_topCardTitle->setText(p->name);
     if (m_topCardSub)

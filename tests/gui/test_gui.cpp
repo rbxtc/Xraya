@@ -49,6 +49,7 @@
 #include "MapView.h"
 #include "SettingsPage.h"
 #include "Paths.h"
+#include "ProfileStore.h"
 #include "Settings.h"
 #include "Theme.h"
 
@@ -190,6 +191,12 @@ private slots:
     void startClickDoesNotOptimisticallyReportConnected();
     // 本轮重构新增：抽屉只在主界面
     void drawerOnlyOnMainPage();
+    // 抽屉折叠态：|当前节点|协议|当前速度(小折线图)|连接按钮|
+    void drawerHeaderShowsNodeProtocolAndSpeed();
+    // 抽屉概览四行（协议/地址/传输/内核）真的会变
+    void sheetDetailRowsFollowSelection();
+    // SPEC B10：删除正在连接的节点后界面收敛
+    void removingConnectedNodeConvergesUi();
 
 private:
     // —— 断言用的控件指针（initTestCase 里一次性取好）——
@@ -524,6 +531,99 @@ void GuiWiringTest::drawerOnlyOnMainPage()
 }
 
 // ---------------------------------------------------------------------------
+// ⑨ 抽屉折叠态的四格排布
+//
+// 用户指定的形状（2026-11-28）：
+//   |当前节点 | 协议 | 当前速度(小折线图) | 连接按钮|
+//
+// 这条用例钉住三件事：
+//   ① 三格控件都存在且**按这个顺序**排在同一行（不是散在别处）；
+//   ② 选节点时"协议"那一格真的显示协议名（不是永远一个 "—"）；
+//   ③ 没有真实速率时速度格显示 "—"、折线图画平底纹，**绝不显示 "0 B/s"**
+//      或伪造曲线 —— 假数据比空着更糟，用户会把它读成真实速率。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::drawerHeaderShowsNodeProtocolAndSpeed()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(sheet != nullptr);
+    QVERIFY(nav != nullptr);
+    QVERIFY(search != nullptr);
+    QVERIFY(tree != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+
+    // ---- ① 三格都存在，且横向顺序是 节点 → 协议 → 速度 ----
+    auto *summary = sheet->findChild<QLabel *>(QStringLiteral("sheetSummary"));
+    auto *protocol = sheet->findChild<QLabel *>(QStringLiteral("sheetProtocol"));
+    auto *speed = sheet->findChild<QLabel *>(QStringLiteral("sheetSpeed"));
+    QVERIFY2(summary != nullptr, "抽屉里找不到 #sheetSummary（当前节点那一格）");
+    QVERIFY2(protocol != nullptr, "抽屉里找不到 #sheetProtocol（协议那一格）");
+    QVERIFY2(speed != nullptr, "抽屉里找不到 #sheetSpeed（速度那一格）");
+
+    // 折叠态（96px）下三格必须在同一行内 —— 用 y 中心判断，
+    // 不比较 x 的绝对值（那会变成断言具体像素排版）。
+    const int ySummary = summary->mapTo(sheet, QPoint(0, summary->height() / 2)).y();
+    const int yProtocol = protocol->mapTo(sheet, QPoint(0, protocol->height() / 2)).y();
+    const int ySpeed = speed->mapTo(sheet, QPoint(0, speed->height() / 2)).y();
+    QVERIFY2(qAbs(ySummary - yProtocol) <= 4 && qAbs(ySummary - ySpeed) <= 4,
+             qPrintable(QStringLiteral("三格不在同一行：y = %1 / %2 / %3")
+                            .arg(ySummary).arg(yProtocol).arg(ySpeed)));
+
+    const int xSummary = summary->mapTo(sheet, QPoint(0, 0)).x();
+    const int xProtocol = protocol->mapTo(sheet, QPoint(0, 0)).x();
+    const int xSpeed = speed->mapTo(sheet, QPoint(0, 0)).x();
+    QVERIFY2(xSummary < xProtocol,
+             qPrintable(QStringLiteral("节点名应在协议左边：x = %1 / %2").arg(xSummary).arg(xProtocol)));
+    QVERIFY2(xProtocol < xSpeed,
+             qPrintable(QStringLiteral("协议应在速度左边：x = %1 / %2").arg(xProtocol).arg(xSpeed)));
+
+    // ---- ② 选一个节点：协议那格要真的变成协议名 ----
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QVERIFY2(selectFirstProfileRow(tree), "东京过滤后找不到可选的节点行");
+    QApplication::processEvents();
+
+    QCOMPARE(protocol->text(), QStringLiteral("Trojan"));
+    QVERIFY2(summary->text().contains(QStringLiteral("东京")),
+             qPrintable(QStringLiteral("节点名那格没跟着选中变化：%1").arg(summary->text())));
+
+    // ---- ③ 速度：没有数据源时必须显示 "—"，不能是假的 "0 B/s" ----
+    QCOMPARE(speed->text(), QStringLiteral("—"));
+    QVERIFY2(!speed->text().contains(QStringLiteral("0 B/s")),
+             "速度格显示了 B/s 数字 —— 目前没有真实速率数据源，"
+             "任何具体数字都是编出来的");
+
+    // 折线图控件必须在（用户要求这一格有图），且此刻**没有样本**。
+    auto *spark = sheet->findChild<QWidget *>(QStringLiteral("speedSparkline"));
+    QVERIFY2(spark != nullptr, "抽屉里找不到 #speedSparkline（速度折线图那一格）");
+    // 负向：没样本时它不该画任何强调色/曲线像素，只有一条中性平底纹。
+    // 取整块控件的像素，断言"没有彩色像素"比断言具体颜色更稳。
+    {
+        const QImage img = spark->grab().toImage();
+        int colored = 0;
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
+                const QColor c = img.pixelColor(x, y);
+                if (c.alpha() > 0 && (qAbs(c.red() - c.green()) > 24
+                                      || qAbs(c.green() - c.blue()) > 24)) {
+                    ++colored;
+                }
+            }
+        }
+        QVERIFY2(colored == 0,
+                 qPrintable(QStringLiteral("没有速率数据时折线图画出了 %1 个彩色像素 —— "
+                                           "那是一条伪造的曲线").arg(colored)));
+    }
+
+    search->clear();
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
 // ⑤ 节点页搜索：N/M 计数随输入变化
 // ---------------------------------------------------------------------------
 void GuiWiringTest::profileSearchFiltersAndUpdatesCount()
@@ -649,8 +749,13 @@ void GuiWiringTest::mapMarkerOnlyAppearsWhenConnected()
     const QImage activeImg = map->grab().toImage();
     const int blueActive = countNear(activeImg, accent, 30);
     QVERIFY2(blueActive > 0,
-             qPrintable(QStringLiteral("连接态地图上找不到强调色标记点（蓝像素=%1）")
-                            .arg(blueActive)));
+             qPrintable(QStringLiteral("连接态地图上找不到强调色标记点（蓝像素=%1，"
+                                       "markerActive=%2，contentOpacity=%3，地图尺寸=%4×%5）")
+                            .arg(blueActive)
+                            .arg(map->markerActive())
+                            .arg(map->contentOpacity())
+                            .arg(activeImg.width())
+                            .arg(activeImg.height())));
 
     // —— 断开态：点必须消失（不是转灰）——
     QVERIFY(QMetaObject::invokeMethod(
@@ -741,6 +846,147 @@ void GuiWiringTest::startClickDoesNotOptimisticallyReportConnected()
     QApplication::processEvents();
 
     search->clear();
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑩ 抽屉概览四行真的会变（SPEC 缺陷 ② 的回归）
+//
+// 这四行曾经是**四个永久横杠**：`buildSheetOverview()` 里用字面量 "—"
+// 造出来，全库再无 setText，也没有成员指针指向它们。用户报"抽屉消息太少"、
+// QA 报缺陷 ②，指的都是这里。
+//
+// 断言四件事：
+//   ① 未选节点时是中性文案（不是空白、也不是上个节点的残留）；
+//   ② 选中节点后 协议 / 地址 / 传输 三行都变成真实值；
+//   ③ 地址那行必须是 host:port 的形态（不是只有 host）；
+//   ④ 换一个节点，值跟着换（防"只在第一次生效"）。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::sheetDetailRowsFollowSelection()
+{
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(sheet != nullptr);
+    QVERIFY(search != nullptr);
+    QVERIFY(tree != nullptr);
+
+    // 概览四行的值标签：objectName 都是 infoValue，靠顺序区分。
+    // 依次是 协议 / 地址 / 传输 / 内核 —— 与 buildSheetOverview() 的构造顺序一致。
+    const QList<QLabel *> values = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
+    QVERIFY2(values.size() >= 4,
+             qPrintable(QStringLiteral("抽屉概览只有 %1 个 #infoValue，预期 4 个")
+                            .arg(values.size())));
+    QLabel *protocol = values.at(0);
+    QLabel *address = values.at(1);
+    QLabel *transport = values.at(2);
+
+    // ---- ① 先选一个节点，确认它真的有值（正向）----
+    //
+    // 注意**不能**用"搜一个不可能命中的词"来制造"无选中"：按设计，过滤
+    // 不会清掉"当前节点"（用户搜别的词时不该丢掉正在连接的那台）。
+    // "无选中"只在节点被删掉之后出现 —— 那条路径在用例 ⑪ 里覆盖。
+
+    // ---- ② 选「东京 01」（夹具里是 trojan + tcp + tls）----
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QVERIFY(selectFirstProfileRow(tree));
+    QApplication::processEvents();
+
+    QVERIFY2(protocol->text().startsWith(QStringLiteral("Trojan")),
+             qPrintable(QStringLiteral("协议那行应为 Trojan，实际「%1」").arg(protocol->text())));
+    QCOMPARE(transport->text(), QStringLiteral("tcp"));
+    // ---- ③ 地址必须是 host:port ----
+    QCOMPARE(address->text(), QStringLiteral("tk1.example.com:443"));
+
+    // ---- ④ 换一个节点：值要跟着换，不能停在东京 ----
+    search->setText(QStringLiteral("洛杉矶"));
+    QApplication::processEvents();
+    QVERIFY(selectFirstProfileRow(tree));
+    QApplication::processEvents();
+    QCOMPARE(address->text(), QStringLiteral("us1.example.com:443"));
+    QVERIFY2(protocol->text() != QStringLiteral("—"),
+             "换节点后协议那行退回横杠 —— 说明灌值只在第一次生效");
+
+    search->clear();
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑪ SPEC B10：删除正在连接的节点，界面必须收敛
+//
+// QA 用真内核端到端复现过高危缺陷：连接 → 删除该节点 → 内核仍在跑、
+// 状态仍显示"已连接"、activeProfileId 指向已不存在的 id、抽屉摘要还写着
+// 那个节点的名字。
+//
+// 本用例**不起内核**（GUI 测试不该拉进程），走一条等价且更严格的路径：
+// 直接制造"store 里那个节点消失了"这个事实，断言界面自己收敛。
+// "删除前弹专用确认框并先断开"由 ProfilesPage 的代码路径覆盖 ——
+// 那要 mock 模态框，本用例不做。
+// 末段把夹具补回去，避免影响后面的用例。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::removingConnectedNodeConvergesUi()
+{
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    auto *statusText = m_window->findChild<QLabel *>(QStringLiteral("statusText"));
+    auto *summary = m_window->findChild<QLabel *>(QStringLiteral("sheetSummary"));
+    auto *map = m_window->findChild<MapView *>();
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(sheet != nullptr);
+    QVERIFY(statusText != nullptr);
+    QVERIFY(summary != nullptr);
+    QVERIFY(map != nullptr);
+    QVERIFY(search != nullptr);
+    QVERIFY(tree != nullptr);
+
+    auto *store = m_window->findChild<ProfileStore *>();
+    QVERIFY2(store != nullptr, "找不到 ProfileStore");
+
+    // 选「东京 01」并标成"已连接"
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QVERIFY(selectFirstProfileRow(tree));
+    QApplication::processEvents();
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected))));
+    QApplication::processEvents();
+
+    QCOMPARE(statusText->text(), QStringLiteral("已连接"));
+    QVERIFY2(summary->text().contains(QStringLiteral("东京")),
+             qPrintable(QStringLiteral("连接态下摘要应显示节点名，实际「%1」").arg(summary->text())));
+    QCOMPARE(map->markerActive(), true);
+
+    // 核心动作：让 store 里那个节点消失（= "删除节点"这个事实）
+    QVERIFY2(store->removeProfiles({QStringLiteral("p-tk-1")}),
+             "removeProfiles 失败 —— 夹具里没有 p-tk-1？");
+    QApplication::processEvents();
+
+    // ① 摘要必须退回中性文案，不能还写着已删除的节点名
+    QVERIFY2(summary->text() == QStringLiteral("未选择节点"),
+             qPrintable(QStringLiteral("删除后抽屉摘要仍是「%1」—— 界面没有跟着数据收敛，"
+                                       "正是 QA 报的 B10 症状").arg(summary->text())));
+    // ② 概览四行也要退回横杠
+    const QList<QLabel *> values = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
+    QVERIFY(values.size() >= 2);
+    QCOMPARE(values.at(0)->text(), QStringLiteral("—"));
+    QCOMPARE(values.at(1)->text(), QStringLiteral("—"));
+    // ③ 地图定位点必须撤掉（连着一个已删除的节点不该还标在图上）
+    QCOMPARE(map->markerActive(), false);
+
+    // 收尾：状态归位 + 清搜索词 + 把夹具补回去（后面的用例还要 8 条节点）
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+    search->clear();
+    QApplication::processEvents();
+
+    QFile::remove(Paths::dataDir() + QStringLiteral("/profiles.json"));
+    QVERIFY2(!XrayaGuiTest::writeProfilesJson(Paths::dataDir()).isEmpty(),
+             "无法恢复夹具数据，后续用例会跟着红");
+    store->load();
     QApplication::processEvents();
 }
 

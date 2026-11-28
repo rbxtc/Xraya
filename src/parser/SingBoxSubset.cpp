@@ -275,9 +275,25 @@ bool looksLikeSingBox(const QString &text)
     if (!outbounds.isArray() || outbounds.toArray().isEmpty()) {
         return false;
     }
-    return root.contains(QStringLiteral("log")) || root.contains(QStringLiteral("dns"))
-        || root.contains(QStringLiteral("inbounds"))
-        || root.contains(QStringLiteral("route"));
+
+    // 【2026-11-28 修：判据曾经过严，把合法的最小配置挡在门外】
+    //
+    // 早期版本除 `outbounds` 外还要求有 log/dns/inbounds/route 之一，理由是
+    // "只有 outbounds 可能是巧合"。实测反例（QA 报，我复核）：
+    //     {"outbounds":[{type:vless,...}]}                → 0 节点 + FMT-004
+    //     同一份 + 一个无关的 "log" 键                     → 立刻解析出 1 节点
+    // 机场只吐 outbounds 是完全合法的 sing-box 配置，用户看到的就是"导不进来"。
+    //
+    // 那"防巧合"还需要吗？需要，但**判据不该是别的骨架键**，而是 outbounds 里
+    // 的**元素本身**：至少有一个对象带 `type` 字符串。这才是"这是一份配置"
+    // 的证据 —— 巧合撞上一份 `{"outbounds": [...]}` 且元素带 type 的概率，
+    // 比撞上一个 log 键低得多。
+    for (const QJsonValue &item : outbounds.toArray()) {
+        if (item.isObject() && item.toObject().value(QStringLiteral("type")).isString()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 Result parse(const QString &jsonText)

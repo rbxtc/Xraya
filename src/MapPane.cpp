@@ -88,6 +88,20 @@ void MapPane::setMapVisible(bool visible, bool animate)
 {
     m_mapVisible = visible;
 
+    // 先停掉可能在跑的过场动画，再决定要怎么过渡。
+    //
+    // 这是本次修的一个真 bug（测试里表现为"偶发蓝像素=0"）：
+    //   切到节点页 → setMapVisible(false) 起一段 1.0 → 0.0 的淡出动画；
+    //   若用户在 180ms 内就切回主界面 → setMapVisible(true)，
+    //   此时 m_animOpacity 还是 1.0（动画第一帧还没跑），于是
+    //   from == to == 1.0 走下面的提前返回分支：直接把透明度设成 1.0，
+    //   **但那段淡出动画没有被停**，它继续一帧帧把透明度拖向 0。
+    //   结果：地图明明"可见"（isMapVisible() == true），却整块画不出来，
+    //   直到用户再切一次页才恢复 —— 用户看到的是"地图没了、一片黑"。
+    //   快速点两下侧栏就能复现，所以必须在入口处无条件 stop()。
+    if (m_opacityAnim)
+        m_opacityAnim->stop();
+
     // 用 MapView 自己的内容透明度做过渡，而不是 hide()。
     //   · 与"地图透明度"设置（m_contentOpacity）是同一个通道，
     //     所以切换页面和用户手动调透明度用的是同一套渲染路径，不会打架。
@@ -96,7 +110,10 @@ void MapPane::setMapVisible(bool visible, bool animate)
     //     实现上更直接，也不改动 MapView 的接口。
     const qreal from = m_animOpacity;
     const qreal to = visible ? 1.0 : 0.0;
-    if (from == to) {
+    if (qFuzzyCompare(from, to)) {
+        // 终点已达成：直接落到目标值，并把动画用的镜像值同步过去，
+        // 否则下一次过渡会从一个"动画自认为的位置"算起，出现跳变。
+        m_animOpacity = to;
         m_map->setContentOpacity(to);
         return;
     }
