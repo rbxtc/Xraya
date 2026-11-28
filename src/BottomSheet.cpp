@@ -62,8 +62,9 @@ void BottomSheet::setupUi()
     // 指的就是这里只有两个假的数字。现在拆成三格：
     //   · 节点名：连的是谁
     //   · 协议  ：用什么连的
-    //   · 速度  ：现在跑不跑（**仍然没有真实数据源**，见 SpeedSparkline.h；
-    //             没数据时显示 "—" 并画平底纹，绝不编一条假曲线）
+    //   · 速度  ：现在跑不跑（真实速率来自 `xray api statsquery`，见
+    //             SpeedSparkline.h 与 StatsPoller.h；**查不到时显示 "—"
+    //             并画平底纹，绝不编一条假曲线**）
     m_header = new QWidget(this);
     m_header->setObjectName(QStringLiteral("sheetHeader"));
 
@@ -91,7 +92,7 @@ void BottomSheet::setupUi()
 
     m_speed = new QLabel(QStringLiteral("—"), m_header);
     m_speed->setObjectName(QStringLiteral("sheetSpeed"));
-    m_speed->setToolTip(QStringLiteral("当前速率（尚未接入内核统计，暂无真实数据）"));
+    m_speed->setToolTip(QStringLiteral("当前下载速率（数据来自内核统计 API）"));
 
     // 小折线图：固定宽度，紧跟速度文案。
     // 它是**位置**，不是装饰 —— 数据源接好之后往里 pushSpeedSample() 即可，

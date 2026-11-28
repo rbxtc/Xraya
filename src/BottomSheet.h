@@ -29,10 +29,11 @@ class SpeedSparkline;
 //   `↓ 0 B/s   ↑ 0 B/s` 这段**硬编码假数据**（README 已知限制第 1 条），
 //   既没有协议、也没有真实速率 —— 用户看到的"消息太少"指的就是这个。
 //
-//   ⚠️ 速率仍然没有真实数据源（要走 `xray api statsquery`，需要 gRPC）。
-//   所以折线图控件 SpeedSparkline 在**没有样本**时画一条平底纹，
+//   速率（2026-11-28 起）有真实数据源：`xray api statsquery` 子进程，
+//   由 src/xray/StatsPoller 每秒采一次。但**"查不到"仍是一个必须表达的
+//   状态**：折线图控件 SpeedSparkline 在**没有样本**时画一条平底纹，
 //   绝不伪造曲线；`setSpeedText` 收到的文案由调用方决定，
-//   没数据时调用方传 "—"，不要传 "0 B/s"（那会被读成"测过了，是 0"）。
+//   查不到时调用方传 "—"，不要传 "0 B/s"（那会被读成"测过了，是 0"）。
 class BottomSheet : public QWidget
 {
     Q_OBJECT
