@@ -379,7 +379,7 @@ bash tests/fixtures/verify.sh
 这两个目录**不是产品功能**，不会被 `cmake` 编进 `xraya`，普通用户用不到；留着是因为它们能让别人复现我们的验证结论。
 
 - **`tools/`** —— 一次性的验证探针，每个都靠离屏渲染取**真实像素**来判定，而不是靠"看起来没问题"：
-  - `ui_contrast_probe.cpp` —— 面板对比度、色相统一（"抽屉浮不起来"的算术依据就出自它）
+  - `ui_contrast_probe.cpp` —— 面板与地图的 WCAG 对比度（"抽屉浮不起来"的算术依据出自它）
   - `accent_guard_probe.cpp` —— 换肤之后有没有旧色残留（`#7A6CFF` 系是否被漏改）
   - `verify_icons.cpp` —— 逐个 SVG 渲染并统计已绘制像素占比与灰度层次
 

@@ -1087,21 +1087,46 @@ QWidget *MainWindow::buildSheetOverview()
     layout->addWidget(makeInfoRow(QStringLiteral("订阅用量"), QStringLiteral("—"), page, &m_sheetQuota));
     layout->addWidget(makeInfoRow(QStringLiteral("内核"), QStringLiteral("未选择"), page, &m_sheetCore));
 
+    // ---- 日常操作行（2026-11-28 用户反馈"常用操作都分开了"）----
+    //
+    // 目标：**主界面能独立完成日常动作**，不必为了连一次节点先去别的页。
+    // 用户原话是"常用操作都分开了"——他的日常是：连、导入订阅、加一个节点。
+    // 这三件事都该在这里；批量整理（分组、多选删除、刷新订阅）才去节点页。
+    //
+    // 删掉了原来的「选择内核…」：
+    //   @qa 与 @仓库管理 各自查过代码，抽屉这个入口调 onPickCoreClicked()、
+    //   设置页那个走 SettingsPage::corePathChanged，**两条最终都落到
+    //   同一个 Settings::setCorePath() 并落盘** —— 不存在"临时切换"这回事。
+    //   同一个持久化设置开两个入口，是用户说的"分开了"的一部分。
+    //   内核路径是**配置**，归设置页；这里让位给"新增节点"这种高频动作。
     auto *buttonRow = new QHBoxLayout;
     buttonRow->setSpacing(8);
-    auto *coreButton = new QPushButton(QStringLiteral("选择内核…"), page);
-    coreButton->setToolTip(QStringLiteral("选择 xray 可执行文件"));
-    coreButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/folder.svg"),
-                                       QColor(QStringLiteral("#A2A6B2")), kButtonIconPixels));
-    coreButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
-    connect(coreButton, &QPushButton::clicked, this, &MainWindow::onPickCoreClicked);
+
     auto *importButton = new QPushButton(QStringLiteral("导入订阅…"), page);
+    importButton->setObjectName(QStringLiteral("sheetImportButton"));
+    importButton->setToolTip(QStringLiteral("粘贴机场订阅链接，或直接粘贴分享链接"));
     importButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/refresh.svg"),
                                          QColor(QStringLiteral("#A2A6B2")), kButtonIconPixels));
     importButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
     connect(importButton, &QPushButton::clicked, this, &MainWindow::onImportSubscriptionClicked);
-    buttonRow->addWidget(coreButton);
+
+    // 「新增节点」复用节点页的同一个动作（ProfilesPage::onAddClicked 走
+    // 本类已有的信号），而不是在这里再写一遍粘贴-解析-落库 —— 那会变成
+    // 第二条导入链路，两边的错误提示迟早不一致。
+    auto *addButton = new QPushButton(QStringLiteral("新增节点…"), page);
+    addButton->setObjectName(QStringLiteral("sheetAddNodeButton"));
+    addButton->setToolTip(QStringLiteral("粘贴一条（或多条）分享链接，加入「手动添加」"));
+    addButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/plus.svg"),
+                                      QColor(QStringLiteral("#A2A6B2")), kButtonIconPixels));
+    addButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
+    connect(addButton, &QPushButton::clicked, this, [this] {
+        // 转给节点页执行：它是"新增"这件事的唯一实现点。
+        if (m_profilesPage != nullptr)
+            QMetaObject::invokeMethod(m_profilesPage, "onAddClicked");
+    });
+
     buttonRow->addWidget(importButton);
+    buttonRow->addWidget(addButton);
     buttonRow->addStretch(1);
     layout->addLayout(buttonRow);
 

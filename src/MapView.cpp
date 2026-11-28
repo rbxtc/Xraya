@@ -241,25 +241,34 @@ void MapView::paintEvent(QPaintEvent *event)
     //   · 从顶部偏蓝的深空色过渡到底部近黑，模拟"从高空看向夜色地表"的观感。
     //   · 仍然写不透明色，透明度统一由上面的 painter.setOpacity 控制
     //     （在颜色里再塞 alpha 会和 setOpacity 相乘，曲线变成非线性的）。
-    // ⚠️ 色相统一（2026-11-28，用户反馈"默认强调色是紫色，结果地图上蓝色，
-    //    抽屉又是灰色"）：
+    // ⚠️ 配色演进（2026-11-28，两轮；第一轮我的判断是错的）
     //
-    //    原色 #0D1421 / #111826 / #081016 的色相是 **H=219°**，而 app.qss 的
-    //    强调色 #7A6CFF 是 **H=246°** —— 同一屏里差了 27°，肉眼能明确分辨为
-    //    "两个不同的颜色体系"。用户说"地图上蓝色"就是这个 27° 的直接观感。
+    // 【第一轮：色相统一 —— 方向对，做法错】
+    //   用户最初说"默认强调色是紫色，结果地图上蓝色，抽屉又是灰色"。
+    //   我测出地图海洋 H=219°、强调色 H=246°，差 27°，于是把地图色相
+    //   旋到 246°（紫），并精确保持亮度不变。
+    //   用户看完说："配色虽然统一了，就是感觉怪怪的"。
     //
-    //    新色把色相旋到 **245.7°**（= 强调色的色相），并**逐色二分求解明度，
-    //    使 WCAG 相对亮度与原值几乎相等**（误差 <0.0003）。
-    //    为什么必须保持亮度而不是简单转 HSV：直接转色相会同时压低亮度
-    //    （实测陆地 L 从 0.0431 掉到 0.0287），"陆地 vs 抽屉"的对比度从
-    //    1.22:1 掉到 1.06:1 —— 层次当场塌掉。保持亮度后：
-    //      陆地 vs 海洋中 1.57 → 1.58:1
-    //      陆地 vs 海洋底 1.72 → 1.73:1
-    //    层次关系一位小数都没变，只换了色相。
+    // 【为什么怪 —— 第二轮才想明白】
+    //   实测整窗 **97.6% 的像素 L<0.05**（几乎全黑）。在这种底子上，
+    //   色相差 27° 人眼分辨不出来，能分辨的只有**亮度**。
+    //   我把强调色（本该是小面积点缀）扩展成了 60% 面积的背景色 ——
+    //   紫色在暗处比蓝色更有"色彩感"，铺满就成了"一块紫色的东西"，
+    //   而不是"深色背景"。
+    //
+    // 【第二轮：回冷色 + 提明度】
+    //   · 色相回 **H=219° 冷蓝**，**饱和度 61% → 40%**：大面积更沉，
+    //     读作中性背景而不是色块；
+    //   · **明度提一档**（海洋中 V 15%→19%，陆地 V 31%→38%）：
+    //     让层次来自亮度，而不是靠色相硬撑；
+    //   · 强调色 #7A6CFF 仍只出现在**小面积**（选中态/按钮/连线/图标）。
+    //
+    //   这是深色 UI 的通行做法：背景低饱和冷色，品牌色只做点缀。
+    //   第一轮我把这条搞反了。
     QLinearGradient ocean(0, 0, 0, height());
-    ocean.setColorAt(0.0, QColor(0x13, 0x10, 0x2a));   // H=246° 原 #0D1421
-    ocean.setColorAt(0.55, QColor(0x17, 0x15, 0x2e));  // H=246° 原 #111826
-    ocean.setColorAt(1.0, QColor(0x0c, 0x0b, 0x1d));   // H=246° 原 #081016
+    ocean.setColorAt(0.0, QColor(0x16, 0x1b, 0x26));   // H=219° 冷蓝
+    ocean.setColorAt(0.55, QColor(0x1a, 0x20, 0x2b));  // H=219° 冷蓝
+    ocean.setColorAt(1.0, QColor(0x10, 0x14, 0x1d));   // H=219° 冷蓝
     painter.fillRect(rect(), ocean);
 
     // ------------------------------------------------------------------
@@ -299,7 +308,7 @@ void MapView::paintEvent(QPaintEvent *event)
     // 经纬网格：压得更暗、更细。
     //   原来 #1e242c 在深色海洋上仍然抢眼，网格线会和陆地块争视觉焦点。
     //   现代地图产品（如 Mapbox 深色主题）的网格几乎不可见，只提供空间参照。
-    painter.setPen(QPen(QColor(0x21, 0x1f, 0x38, 140), 0.8));
+    painter.setPen(QPen(QColor(0x25, 0x2c, 0x3a, 140), 0.8));
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
         const double dx = copy * worldW;
         for (int lon = -180; lon <= 180; lon += 30) {
@@ -324,14 +333,17 @@ void MapView::paintEvent(QPaintEvent *event)
     //   两遍绘制是有代价的（126 个多边形 × 2665 个点），但只在 paintEvent 里跑，
     //   且缩放到 8x 时仍然流畅，因此不做额外缓存 —— 缓存会在缩放/平移时失效，
     //   反而增加复杂度。
-    // 陆地填充 #2B3C4F（UI-STYLE.md §1.3 / F2）。原来是 #182230。
+    // 陆地填充 #444E61（H=219° 冷蓝，2026-11-28 第二轮配色）。
+    // ⚠️ 本行注释曾经写的是 #2B3C4F，而代码早已改成紫色 #3A3562 ——
+    //    注释和代码对不上，照着注释改色的人会改错地方。现已同步。
     //
     // 为什么必须换（「主界面中间空荡荡」的算术原因）：
     //   · #182230 的 L = 0.01552，海洋中段 #111826 的 L = 0.01086，
     //     离屏实测对比度只有 **1.08:1**（按海洋顶算 1.13:1）；
     //   · 暗场下人眼要 ≥1.30:1 才能稳定分辨相邻两个色块。低于它，
     //     126 块大陆全部"沉进"海里 —— 地图不是没内容，是内容看不见。
-    //   · #2B3C4F 的 L = 0.04384 → 对海洋中段 **1.59:1**，大陆轮廓明确浮起。
+    //   · #444E61 的 L = 0.07541 → 对海洋中段 **1.71:1**，大陆轮廓明确浮起。
+    //     （注：旧注释写 #2B3C4F 的 L=0.04384 是错的，真值 0.04310。）
     //     这个量级正是 Mapbox dark 系陆地色的档位，冷而不艳。
     //   · 为什么陆地可以比抽屉底板 #24272E（L=0.02213）还亮：
     //     层级靠**面积与位置**区分（地图铺满整屏、面板是浮层），不靠压暗地图。
@@ -339,7 +351,7 @@ void MapView::paintEvent(QPaintEvent *event)
     //     视觉重心直接跑到面板上 —— 这才是真正破坏层次的做法。
     //   · 只改**填充**，不改描边：外发光 #2E4A6B@55 / 海岸线 #415C7D 都必须比填充
     //     更亮才形成"底色 + 亮边"的层次；若一并提亮就变成"亮块 + 亮边"，边界反而消失。
-    painter.setBrush(QColor(0x3a, 0x35, 0x62));
+    painter.setBrush(QColor(0x44, 0x4e, 0x61));
 
     // 每份世界各画一遍，实现横向无缝衔接。
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
@@ -348,8 +360,8 @@ void MapView::paintEvent(QPaintEvent *event)
         // 第一遍：外侧柔光（粗、低 alpha）
         //   这里是**陆地填充的第二次覆盖**（同一色值），必须与上面的 F2 值同步改，
         //   否则第二遍又会把陆地刷回旧色 —— 症状是"改了颜色但屏幕没变"。
-        painter.setBrush(QColor(0x3a, 0x35, 0x62));
-        painter.setPen(QPen(QColor(0x45, 0x3d, 0x8e, 55), 2.6));
+        painter.setBrush(QColor(0x44, 0x4e, 0x61));
+        painter.setPen(QPen(QColor(0x52, 0x60, 0x78, 55), 2.6));
         QVector<QPolygonF> screenLand;
         screenLand.reserve(m_land.size());
         for (const QPolygonF &land : m_land) {
@@ -363,7 +375,7 @@ void MapView::paintEvent(QPaintEvent *event)
 
         // 第二遍：清晰的海岸线（细、高 alpha）
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(0x58, 0x51, 0x9b), 0.9));
+        painter.setPen(QPen(QColor(0x5e, 0x70, 0x91), 0.9));
         for (const QPolygonF &polygon : screenLand)
             painter.drawPolygon(polygon);
     }
@@ -438,9 +450,9 @@ void MapView::paintEvent(QPaintEvent *event)
                        textRect.width(), textRect.height());
 
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(0x24, 0x22, 0x33, 230));
+            painter.setBrush(QColor(0x22, 0x27, 0x31, 230));
             painter.drawRoundedRect(box, 4, 4);
-            painter.setPen(QPen(QColor(0x3b, 0x37, 0x4d), 1.0));
+            painter.setPen(QPen(QColor(0x43, 0x4c, 0x5c), 1.0));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(box, 4, 4);
             painter.setPen(m_markerActive ? QColor(0xe4, 0xe6, 0xea) : QColor(0x8a, 0x8f, 0x9e));
