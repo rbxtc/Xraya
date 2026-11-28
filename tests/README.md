@@ -183,8 +183,12 @@ tests/
 | `statusDotFollowsConnectionState` | `Connected` → `running=true` + `statusText=已连接` + 灯中心像素 ≈ `#3DDC97`；`Disconnected` → `running=false` + `已停止` + 灯中心 ≈ `#24262E`；负向：断开后不得仍是绿 | 属性 + 像素 |
 | `mapVisibilityFollowsPageSwitch` | `navList.setCurrentRow(0)` → `MapPane::isMapVisible()==true`；1/2/3 → `false`；切回 0 → 恢复 `true` | 状态 |
 | `profileSearchFiltersAndUpdatesCount` | `8/8` → 搜「香港」`4/8` 且列表 4 行 → 无命中 `0/8` → 清空恢复 `8/8`；另加按 server 搜（`hk1.example.com` → 1 行） | 状态 |
-| `mapMarkerTurnsGrayInsteadOfDisappearing` | `setAccentColor("#5A9DF5")` 后 `map->accentColor()` 同步（F7 换色灌到自绘控件）；`Connected` → 蓝像素 > 0；`Disconnected` → **灰像素 > 0 且蓝像素 == 0**（转灰而非消失） | 像素 |
+| `drawerOnlyOnMainPage` | 抽屉的祖先链上 `MapPane` 必须是 `pageStack` 的页 0；页 1/2/3 的子树里找不到 `BottomSheet`；逐页切换看 `isVisible()`；`sheet->x()` 必须等于侧栏让位量 | 结构 + 可见性 |
+| `drawerHeaderShowsNodeProtocolAndSpeed` | 折叠态三格 `#sheetSummary` / `#sheetProtocol` / `#sheetSpeed` 都存在且 y 中心在同一行（横向顺序 节点 → 协议 → 速度）；无真实速率数据时速度格必须是 `—`，**不许**伪造 `0 B/s` 或曲线 | 布局 + 文案 |
+| `mapMarkerOnlyAppearsWhenConnected` | `setAccentColor("#5A9DF5")` 后 `map->accentColor()` 同步（F7 换色灌到自绘控件）；**未连接时强调色与灰色像素都必须为 0**（用户报的"没连接却有个定位点"）；`Connected` → 强调色像素 > 0；`Disconnected` / `Failed` → 又回到 0 | 像素 |
 | `startClickDoesNotOptimisticallyReportConnected` | 点「连接」**返回那一刻**（不跑事件循环）文案必须是 `连接中…`、**不是** `已连接`，且 `running=false`；无 `/usr/bin/xray` 时 `QSKIP` | 状态（防乐观置位） |
+| `sheetDetailRowsFollowSelection` | 概览四行 `#infoValue`（协议 / 地址 / 传输 / 内核）在选中节点后必须是真实值，地址形如 `host:port`；换一个节点值要跟着换（防"只在第一次生效"）；选中前不得停留在上一台 | 文案 |
+| `removingConnectedNodeConvergesUi` | **SPEC B10**：连接态下让 store 里那个节点消失 → 抽屉摘要退回 `未选择节点`、概览四行退回 `—`、地图定位点撤掉；收尾把夹具写回，避免污染后续用例 | 状态（数据→界面收敛） |
 
 **为什么这些用例真的能跑在 offscreen 下**（实测，不是推测）：
 `offscreen` 平台插件实现了完整的光栅绘制路径，`QWidget::grab()` 能把控件渲染进 `QImage`。
@@ -339,4 +343,4 @@ void GuiWiringTest::myNewGuiCase()
 |---|---|---|
 | `startClickDoesNotOptimisticallyReportConnected` | 环境里没有 `/usr/bin/xray`（`QSKIP`） | 装好 xray 后重跑 `ctest -R xraya_gui_tests`；本机已有该二进制，实测此项**通过**而非跳过 |
 
-其余 8 个 GUI 用例**不依赖任何外部环境**（内核 / 网络 / 显示器），因此在 CI 上恒定执行。
+其余 12 个 GUI 用例**不依赖任何外部环境**（内核 / 网络 / 显示器），因此在 CI 上恒定执行。
