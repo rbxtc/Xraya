@@ -1,8 +1,0 @@
-<!-- 抽屉把手方向：上箭头（折叠态提示「上拉展开」；展开态由代码旋转 180° 复用）
-     两条 45° 斜线在顶点 (12,9) 交汇，底端 (6,15) / (18,15)。
-     24×24 viewBox；数字写全。 -->
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
-     fill="none" stroke="currentColor" stroke-width="2"
-     stroke-linecap="round" stroke-linejoin="round">
-  <path d="M 6 15 L 12 9 L 18 15"/>
-</svg>

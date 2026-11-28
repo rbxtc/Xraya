@@ -352,7 +352,7 @@ src/**/*.cpp,h  ──GLOB_RECURSE CONFIGURE_DEPENDS──▶  xraya_core (STATI
 | 能构造 `QWidget` | ❌ Qt 直接 abort | ✅ |
 | 平台插件 | 不需要 | 必须 `offscreen`（ctest 已注入） |
 | 链接 UI 资源 | 不需要 | **必须**（theme + mapdata + icons） |
-| 跑什么 | 解析 / 配置生成 / 存储 / 进程生命周期 | 状态灯颜色、地图显隐、搜索计数、标记转灰 |
+| 跑什么 | 解析 / 配置生成 / 存储 / 进程生命周期 | 状态灯颜色、地图显隐、搜索计数、定位点只在连接时出现 |
 | 入口 | `tests/unit/test_main.cpp` 的 `main` | `QTEST_MAIN` 生成 |
 
 **不能合成一个**：把 `xraya_tests` 改成 `QApplication` 是最省事但最糟的做法 —— 所有纯逻辑单测都会被拖进 GUI 依赖，无头 CI 上任何显示环境问题都会让整条测试线一起红，而这些问题与"解析器对不对"毫无关系。两条线各自独立，失败信号才可归因。
@@ -373,7 +373,7 @@ src/**/*.cpp,h  ──GLOB_RECURSE CONFIGURE_DEPENDS──▶  xraya_core (STATI
 
 用假内核算子（`tests/fixtures/fake_core_*.sh`：`ok` / `bad` / `portbusy` / `die`）覆盖内核行为，不需要真的 xray 也能跑大部分进程用例。
 
-**`xraya_gui_tests`**（`tests/gui/test_gui.cpp`，1 个用例组 `GuiWiringTest`）：资源挂载自检、窗口构造 + `grab()` 像素、状态灯跟随连接态、切页地图显隐、搜索过滤计数、标记转灰而非消失、点连接不会乐观置位成"已连接"。
+**`xraya_gui_tests`**（`tests/gui/test_gui.cpp`，1 个用例组 `GuiWiringTest`）：资源挂载自检、窗口构造 + `grab()` 像素、状态灯跟随连接态、切页地图显隐、搜索过滤计数、定位点只在连接时出现（未连接时强调色与灰色像素都必须为 0）、点连接不会乐观置位成"已连接"。
 
 **为什么 `offscreen` 够用**（实测，不是推测）：`offscreen` 平台插件实现了完整的光栅绘制路径，`QWidget::grab()` 能把控件渲染进 `QImage` —— 状态灯中心像素、地图标记颜色、整窗颜色种类都取得到真值。它缺的只是"窗口真的显示在物理屏幕上"，而测试不需要那个。
 

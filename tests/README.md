@@ -170,10 +170,10 @@ tests/
 > （无论带不带 padding，`Base64::decode` 都必须成功）——断言行为，不断言实现细节。
 > 仍建议实现者自己补 padding：这是可移植性保险，且 `Base64.h` 是唯一入口，改一处即可。
 
-### 3.4 `gui/test_gui.cpp`（9 个用例，1 个用例组 `GuiWiringTest`）
+### 3.4 `gui/test_gui.cpp`（11 个用例 + init/cleanup，1 个用例组 `GuiWiringTest`）
 
 这个目标存在的**唯一理由**：`tests/unit/` 用 `QCoreApplication`，创建不出 `QWidget`。
-所以"状态灯是不是真的绿了""切页后地图有没有淡出""断开后标记是不是转灰而不是消失"
+所以"状态灯是不是真的绿了""切页后地图有没有淡出""断开后定位点是不是真的不画了"
 这类断言过去只能写进 `temp/verify_wiring.cpp` 手工跑 —— **不在 ctest 里，等于没有自动回归**。
 
 | 用例 | 覆盖内容 | 断言类型 |
