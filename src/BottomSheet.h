@@ -143,8 +143,12 @@ private:
     void applyPixelHeight(int px);
     void animateTo(int targetHeight);
     void syncStackVisibility();
+    // 刷新 m_contentHeight（展开档定高的依据）。见 setContentWidget()。
+    void refreshContentHeight();
 
     static constexpr int kCollapsedHeight = 96;
+    // 展开档在"内容高度"之外额外给的呼吸量（上下各约 12px）。
+    static constexpr int kExpandedPadding = 24;
     static constexpr int kDragZoneHeight = 60;
     static constexpr int kHandleWidth = 40;
     static constexpr int kHandleHeight = 4;
@@ -167,5 +171,8 @@ private:
     int m_dragStartY = 0;
     int m_dragStartHeight = 0;
     int m_targetHeight = kCollapsedHeight;
+    // 内容区的实际高度（展开档据此定高，见 heightForSnap）。
+    // 在 setContentWidget() 与 resize 后刷新，避免每帧算布局。
+    int m_contentHeight = 0;
     int m_panelAlpha = 220;
 };

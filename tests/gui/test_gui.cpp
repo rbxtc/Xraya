@@ -940,6 +940,27 @@ void GuiWiringTest::sheetDetailRowsFollowSelection()
     // ---- ③ 地址必须是 host:port ----
     QCOMPARE(address->text(), QStringLiteral("tk1.example.com:443"));
 
+    // ---- ③c 抽屉内容区不再重复显示节点名（用户反馈"抽屉里没什么东西"）----
+    //
+    // 根因不是内容少，是"一拉开先看到一半是重复的"：折叠态头行已有节点名，
+    // 内容区又写一遍。现在 #profileName 隐藏（指针保留，SPEC 要求它存在），
+    // 内容区只写折叠态没有的信息。
+    auto *profileName = sheet->findChild<QLabel *>(QStringLiteral("profileName"));
+    QVERIFY2(profileName != nullptr, "SPEC 要求 #profileName 存在，不能删");
+    QVERIFY2(!profileName->isVisible(),
+             "抽屉内容区又重复显示节点名了 —— 折叠头行已经有它，重复会让人觉得"
+             "抽屉里没东西");
+
+    // ---- ③d 新增的两行必须是真信息，不能是新的永久横杠 ----
+    // 本地端口：未连接时显示设置值并注明，不能让用户拿它去配浏览器还不知道真假。
+    const QList<QLabel *> vals = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
+    QVERIFY2(vals.size() >= 6,
+             qPrintable(QStringLiteral("抽屉只有 %1 行 infoValue，应为 6 行").arg(vals.size())));
+    QVERIFY2(vals.at(3)->text().contains(QStringLiteral("socks")),
+             qPrintable(QStringLiteral("「本地端口」那行没灌值：「%1」").arg(vals.at(3)->text())));
+    QVERIFY2(vals.at(3)->text() != QStringLiteral("—"),
+             "「本地端口」还是横杠 —— 那是新增的空位，不是真信息");
+
     // ---- ④ 换一个节点：值要跟着换，不能停在东京 ----
     search->setText(QStringLiteral("洛杉矶"));
     QApplication::processEvents();

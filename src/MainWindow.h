@@ -202,6 +202,11 @@ private:
     void updateSheetDetail(const Profile *profile);
     // 「内核」那一行显示什么（路径 / "未选择"）。与选中节点无关，故单独抽。
     QString corePathDisplay() const;
+    // 本地端口那一行：优先显示**连接后实际用的**端口（可能与设置值不同，
+    // 设置值被占用时内核会向后顺延），未连接时显示设置值。
+    QString localPortsDisplay() const;
+    // 订阅用量那一行（手工节点无订阅 → "—"）。
+    QString quotaDisplayFor(const Profile *profile) const;
 
     // 侧栏底部状态灯的**四态**（UI-STYLE.md §5.3 F3）。
     //
@@ -331,6 +336,12 @@ private:
     QLabel *m_sheetAddress = nullptr;
     QLabel *m_sheetTransport = nullptr;
     QLabel *m_sheetCore = nullptr;
+    // 抽屉展开后补的两行（2026-11-28 用户反馈"那么大抽屉只有一点东西"）：
+    //   · 本地代理端口 —— 配浏览器时天天要查，之前只在设置页和日志里；
+    //   · 订阅流量/到期 —— 数据早就在库里（节点页顶部用了），抽屉里居然没有。
+    // 这两行是"把空白填成用户真会看的东西"，不是凑数。
+    QLabel *m_sheetPorts = nullptr;
+    QLabel *m_sheetQuota = nullptr;
     // 「节点」页：**独立组件**（src/ProfilesPage.*）。
     //
     // 为什么从 MainWindow 里搬走：这一页有自己的状态（分组树的展开/折叠、

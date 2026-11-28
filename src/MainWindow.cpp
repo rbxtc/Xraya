@@ -1052,14 +1052,24 @@ QWidget *MainWindow::buildSheetOverview()
     layout->setContentsMargins(0, 4, 0, 0);
     layout->setSpacing(8);
 
-    // 节点名 + 状态：objectName 沿用 SPEC 的 profileName / statusText，
-    // 只是从"顶部条"搬到了抽屉里（用户要求连接信息放抽屉）。
+    // 状态行。
+    //
+    // ⚠️ 这里**不再重复显示节点名**（2026-11-28 用户反馈"抽屉里没什么东西"）：
+    //   折叠态那一条摘要（#sheetSummary）已经写了节点名与协议；展开后内容区
+    //   又把同样两行写一遍，等于"一拉开先看到一半是重复的"。
+    //   用户感受到的是"内容少"，实际原因是"重复 + 空白"。
+    //   所以内容区只保留**折叠态没有的信息**：状态、地址、传输、内核。
+    //
+    //   m_profileName 指针仍然保留（SPEC 要求 #profileName 存在，且测试按它找），
+    //   但改成**不显示**的隐藏标签 —— 直接删掉指针会让 findChild 返回空，
+    //   那是别的成员按 SPEC 写的断言会依赖的东西，不能悄悄移除。
     m_profileName = makeLabel(QStringLiteral("未选择节点"), "profileName", page);
+    m_profileName->setVisible(false);
     m_statusText = makeLabel(QStringLiteral("已停止"), "statusText", page);
 
     auto *titleRow = new QHBoxLayout;
     titleRow->setSpacing(10);
-    titleRow->addWidget(m_profileName);
+    // 状态放最左：它是展开后这一屏唯一"会变"的东西，占最显眼的位置。
     titleRow->addWidget(m_statusText);
     titleRow->addStretch(1);
     layout->addLayout(titleRow);
@@ -1073,6 +1083,8 @@ QWidget *MainWindow::buildSheetOverview()
     layout->addWidget(makeInfoRow(QStringLiteral("协议"), QStringLiteral("—"), page, &m_sheetProtocol));
     layout->addWidget(makeInfoRow(QStringLiteral("地址"), QStringLiteral("—"), page, &m_sheetAddress));
     layout->addWidget(makeInfoRow(QStringLiteral("传输"), QStringLiteral("—"), page, &m_sheetTransport));
+    layout->addWidget(makeInfoRow(QStringLiteral("本地端口"), QStringLiteral("—"), page, &m_sheetPorts));
+    layout->addWidget(makeInfoRow(QStringLiteral("订阅用量"), QStringLiteral("—"), page, &m_sheetQuota));
     layout->addWidget(makeInfoRow(QStringLiteral("内核"), QStringLiteral("未选择"), page, &m_sheetCore));
 
     auto *buttonRow = new QHBoxLayout;
@@ -1844,6 +1856,39 @@ void MainWindow::updateSheetDetail(const Profile *profile)
 
     if (m_sheetCore)
         m_sheetCore->setText(corePathDisplay());
+
+    if (m_sheetPorts)
+        m_sheetPorts->setText(localPortsDisplay());
+    if (m_sheetQuota)
+        m_sheetQuota->setText(quotaDisplayFor(profile));
+}
+
+QString MainWindow::localPortsDisplay() const
+{
+    // 已连接时用**实际端口**：设置值被占用时内核会顺延，日志里那行
+    // "本地端口：socks=… http=…" 才是真值。用户照着设置值去配浏览器
+    // 就会连不上 —— 这是本项目"两份真相"问题里最容易踩的一个。
+    if (m_conn != nullptr
+        && m_conn->state() == ConnectionController::State::Connected
+        && m_conn->socksPort() > 0) {
+        return QStringLiteral("socks %1 / http %2").arg(m_conn->socksPort()).arg(m_conn->httpPort());
+    }
+    const Settings &s = Settings::instance();
+    return QStringLiteral("socks %1 / http %2（未连接，为设置值）")
+        .arg(s.socksPort())
+        .arg(s.httpPort());
+}
+
+QString MainWindow::quotaDisplayFor(const Profile *profile) const
+{
+    // 订阅流量来自订阅正文的 `#subscription-userinfo`（机场才写）。
+    // 手工添加的节点没有订阅，所以没有这一项 —— 显示 "—" 而不是 0/0。
+    if (profile == nullptr || m_store == nullptr)
+        return QStringLiteral("—");
+    const Subscription *sub = m_store->findSubscription(profile->subscriptionId);
+    if (sub == nullptr || !sub->userInfo.hasUserInfo)
+        return QStringLiteral("—");
+    return sub->userInfo.summaryText();
 }
 
 QString MainWindow::corePathDisplay() const

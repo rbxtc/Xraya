@@ -132,6 +132,34 @@ void BottomSheet::setContentWidget(QWidget *widget)
     if (!widget)
         return;
     m_stack->addWidget(widget);
+
+    // 记下内容区的真实高度：展开档据此定高（见 heightForSnap 的说明）。
+    //
+    // 为什么用 QueuedConnection 而不是直接读 sizeHint：
+    //   刚 addWidget 时布局还没跑，sizeHint 是 0 或极小值。排队到事件循环
+    //   第一轮之后读才是真值（与 MapPane::setTopCard 处理同一类时序问题的
+    //   做法一致）。
+    QMetaObject::invokeMethod(this, [this] {
+        refreshContentHeight();
+    }, Qt::QueuedConnection);
+}
+
+void BottomSheet::refreshContentHeight()
+{
+    if (m_stack == nullptr)
+        return;
+    // 用 sizeHint 而不是 geometry().height()：后者要求控件当前可见且已布局，
+    // 而展开档定高恰恰发生在它可见之前（heightForSnap 是"打算长多高"）。
+    const int h = m_stack->sizeHint().height();
+    if (h <= 0 || h == m_contentHeight)
+        return;
+    m_contentHeight = h;
+    // 内容高度变了 → 展开档的目标高度也变 → 若当前正停在展开档，跟着调。
+    // 不打断半开/收起档（那两档与内容高度无关）。
+    if (m_snap == Snap::Expanded && !m_dragging
+        && m_animation->state() != QAbstractAnimation::Running) {
+        applyPixelHeight(heightForSnap(Snap::Expanded));
+    }
 }
 
 void BottomSheet::setContentIndex(int index)
@@ -207,7 +235,29 @@ int BottomSheet::heightForSnap(Snap snap) const
     case Snap::Half:
         return qMax(kCollapsedHeight, qRound(host * 0.40));
     case Snap::Expanded:
-        return qMax(kCollapsedHeight, qRound(host * 0.88));
+        // 展开档按**内容实际高度**定，而不是按宿主比例。
+        //
+        // 2026-11-28 用户反馈"那么大一个抽屉只有那么一点东西"。实测原因
+        // （@仓库管理 用真实控件 sizeHint 量，不是估算）：
+        //   展开档 685px，真实内容 224px ⇒ **空白 64%**。
+        // 原来写 host * 0.88 是"抽屉里装四页"时代的遗留（那时要占满整个
+        // 下半屏），现在抽屉只装一页详情，留 64% 空白就是纯粹的视觉噪音。
+        //
+        // 新算法：内容高度 + 呼吸余量，并夹在合理区间内。
+        //   · 不直接用 sizeHint().height() 而不加上下边距：内容区的 layout
+        //     已经含 margins，这里再加 24px 是抽屉自身顶部把手区（26px 中
+        //     的可见部分）与底部留白；
+        //   · 用 contentSizeHint 缓存值，避免每次算高度都触发一次布局
+        //     （heightForSnap 在动画每帧都会被调）。
+        //   · 上界仍受 88% 约束：内容再多也不该盖住整屏地图。
+        {
+            const int contentH = m_contentHeight > 0 ? m_contentHeight : qRound(host * 0.40);
+            const int wanted = contentH + kExpandedPadding;
+            const int cap = qMax(kCollapsedHeight, qRound(host * 0.88));
+            // 下界给 300：即使内容很少，也别让"展开"比"半开"还矮 ——
+            // 那会让"往上拉"变成"变小"，违反直觉。
+            return qBound(qMin(300, cap), wanted, cap);
+        }
     }
     return kCollapsedHeight;
 }
