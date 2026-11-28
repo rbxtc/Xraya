@@ -142,6 +142,10 @@ private:
     QString connectedNameInSubscription(const QString &subscriptionId) const;
     // 真的去断开（由 MainWindow 的 ConnectionController 执行）。
     void requestDisconnectForDelete(const QString &reason);
+    // SPEC B10 的确认框：文案与按钮文字都是 SPEC 逐字规定的，
+    // 所以单独抽一个函数（两处删除路径共用，避免文案漂移）。
+    // 返回 true = 用户点了「断开并删除」。
+    bool confirmDisconnectAndDelete(const QString &connectedName, int count);
 
     ProfileStore *m_store = nullptr;
 

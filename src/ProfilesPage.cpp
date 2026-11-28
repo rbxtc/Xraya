@@ -780,6 +780,39 @@ void ProfilesPage::updateSubscriptionInfoLabel()
     m_subscriptionInfoLabel->setVisible(true);
 }
 
+bool ProfilesPage::confirmDisconnectAndDelete(const QString &connectedName, int count)
+{
+    // SPEC B10 逐字要求的确认框：
+    //   文案 `该节点正在连接，删除将断开连接。是否继续？`
+    //   按钮 `[断开并删除]` / `[取消]`
+    //
+    // 为什么不用 QMessageBox::question(Yes|No)：SPEC 点名了按钮文字。
+    // Yes/No 在中文界面下面板会显示"是/否"，用户读不出"这会断开我的连接"
+    // 这个关键信息 —— 而这正是本缺陷最容易让用户误触的地方。
+    // 所以自定义按钮，并把 YesButton 的文本改掉（保留 Yes 角色，
+    // 这样默认按钮/回车语义仍然正常）。
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(QStringLiteral("删除正在连接的节点"));
+    box.setText(QStringLiteral("该节点正在连接，删除将断开连接。是否继续？"));
+    // 多选时补充规模信息：SPEC 的单数文案针对一个节点，
+    // 一次删多个时用户更需要知道"要删几个"。
+    if (count > 1) {
+        box.setInformativeText(QStringLiteral("本次将删除 %1 个节点，其中「%2」正在连接。"
+                                              "\n此操作不可撤销。")
+                                   .arg(count)
+                                   .arg(connectedName));
+    } else {
+        box.setInformativeText(QStringLiteral("节点「%1」\n此操作不可撤销。").arg(connectedName));
+    }
+    QPushButton *disconnectBtn = box.addButton(QStringLiteral("断开并删除"),
+                                               QMessageBox::YesRole);
+    QPushButton *cancelBtn = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box.setDefaultButton(cancelBtn);   // 默认落在"取消"：这是破坏性操作
+    box.exec();
+    return box.clickedButton() == disconnectBtn;
+}
+
 void ProfilesPage::persist()
 {
     // ⚠️ 这一步是"删除"这个功能里最容易漏、也最难被发现的一环。
@@ -816,14 +849,8 @@ void ProfilesPage::onRemoveClicked()
     //    QA 用真内核端到端实测复现过这个状态（删完 pid 仍在跑）。
     const QString connectedName = connectedNameAmong(ids);
     if (!connectedName.isEmpty()) {
-        const auto answer = QMessageBox::question(
-            this, QStringLiteral("删除正在连接的节点"),
-            QStringLiteral("「%1」正在连接，删除将断开连接。\n\n"
-                           "确定删除选中的 %2 个节点吗？\n此操作不可撤销。")
-                .arg(connectedName)
-                .arg(ids.size()),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        const bool ok = confirmDisconnectAndDelete(connectedName, ids.size());
+        if (!ok)
             return;
         // 先断开，再删。顺序不能反：先删的话上面那个"指向不存在的 id"
         // 的中间态就已经发生了，断开逻辑会拿不到节点信息。
@@ -1043,12 +1070,8 @@ void ProfilesPage::removeSingleProfile(const QString &profileId)
     // 与批量删除同一条 B10 规则：正在连接的那个要先断开。
     const QString connectedName = connectedNameAmong({profileId});
     if (!connectedName.isEmpty()) {
-        const auto answer = QMessageBox::question(
-            this, QStringLiteral("删除正在连接的节点"),
-            QStringLiteral("「%1」正在连接，删除将断开连接。\n\n确定删除吗？\n此操作不可撤销。")
-                .arg(name),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        const bool ok = confirmDisconnectAndDelete(connectedName, 1);
+        if (!ok)
             return;
         requestDisconnectForDelete(
             QStringLiteral("正在连接的节点「%1」被删除，已自动断开").arg(name));

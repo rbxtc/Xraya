@@ -2259,13 +2259,10 @@ void MainWindow::onStoreChanged()
         m_conn->disconnect();
     }
 
-    // lastProfileId 是"上次用的节点"，它指向的节点没了就必须清掉，
-    // 否则下次启动会尝试恢复一个不存在的节点。
-    Settings &s = Settings::instance();
-    if (s.lastProfileId() == goneId) {
-        s.setLastProfileId(QString());
-        s.save();
-    }
+    // lastProfileId 不需要在这里单独清：上面 onProfileSelected(QString())
+    // 会把它一起写成空串（那是"上次用的节点"的唯一写入点，见那里的注释）。
+    // 保留这段会让同一件事有两个实现点 —— 将来只要有一处改条件，
+    // "删完 lastProfileId 还指着不存在的节点"就会静默回来。
 }
 
 void MainWindow::onProfileSelected(const QString &profileId)
@@ -2276,6 +2273,25 @@ void MainWindow::onProfileSelected(const QString &profileId)
     // lambda。现在节点页是独立组件，选中语义由 ProfilesPage 负责（它按 id 记忆，
     // 不按行号 —— 过滤时行号会平移），窗口只接收"哪条被选中"这一个事实。
     m_selectedProfileId = profileId;
+
+    // 「上次用的节点」落盘（SPEC settings.json 含 lastProfileId；
+    // CONTRACT §schema 也定义了它）。
+    //
+    // 之前这个字段是**死的**：`Settings::setLastProfileId()` 全库零调用，
+    // 只有定义。于是 B10 要求"删除后清空 lastProfileId"变成了一句空话 ——
+    // 它从来没被写过，也就无所谓清空。QA 把它当缺陷报了上来。
+    //
+    // 现在在这里写：选中变化本就是"上次用的节点"这个语义的产生点。
+    // 注意**空串不写**：onStoreChanged() 会因为节点被删而用空串回调这里，
+    // 那时应该清空（下面这个分支处理），而"用户取消选中"同样是清空 ——
+    // 两者语义一致，都是"当前没有在用的节点"。
+    {
+        Settings &s = Settings::instance();
+        if (s.lastProfileId() != profileId) {
+            s.setLastProfileId(profileId);
+            s.save();
+        }
+    }
 
     const Profile *p = currentProfile();
     if (!p) {
