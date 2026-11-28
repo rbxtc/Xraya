@@ -170,6 +170,13 @@ void MapView::clearMarker()
 {
     m_marker = QPointF(-1.0, -1.0);
     m_markerLabel.clear();
+    // 同时清掉"活跃"状态位。
+    //
+    // 这是自测抓出来的真 bug：原来只清坐标、不动 m_markerActive，于是
+    // "清掉标记"之后 markerActive() 仍然返回 true。绘制侧因为坐标是 (-1,-1)
+    // 不会画东西，所以肉眼看不出来 —— 但状态位在说谎，任何依赖它做判断的
+    // 地方（以及测试里的断言）都会被带偏。没有标记就不该有"标记是活跃的"。
+    m_markerActive = false;
     update();
 }
 
