@@ -5,6 +5,7 @@
 #include "MapPane.h"
 #include "MapView.h"
 #include "ProfilesPage.h"
+#include "LatencyProbe.h"
 #include "SettingsPage.h"
 #include "StatsPoller.h"
 #include "SubscriptionDecoder.h"
@@ -337,6 +338,36 @@ MainWindow::MainWindow(QWidget *parent)
     //   · sampled()     → 有真实字节数，喂给 SpeedSparkline 与速度文案；
     //   · unavailable() → "查不到"，**必须显示 "—"**，绝不退化成 "0 B/s"。
     // 用户看到 "0 B/s" 会以为"测过了，确实没流量"，而真相往往是"压根没测成"。
+    // —— 测延迟（用户要求"点一下右上角那个"）——
+    // 与 StatsPoller 分开：一个查速率、一个测握手，语义不同，失败口径也不同。
+    m_latency = new LatencyProbe(this);
+    connect(m_latency, &LatencyProbe::finished, this,
+            [this](int rttMs, LatencyProbe::Family family) {
+                // 口径三件事都写在这里，改文案前先读：
+                //   ① 含 DNS 解析 —— 所以说"连接耗时"不说"延迟"，否则会被
+                //      读成纯网络 RTT（换个 DNS 数字就变，用户以为节点时好时坏）；
+                //   ② 标注地址族 —— 双栈域名按 IPv6 优先连，测出的是**实际会
+                //      走的那条路**的耗时；不标的话用户无法解释"为什么同一个
+                //      节点在家里和在公司数字差很多"；
+                //   ③ 只在真测到时才显示数字，失败路径绝不写 0。
+                const QString fam = LatencyProbe::familyLabel(family);
+                const QString suffix = fam.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(fam);
+                if (m_topCardMeta != nullptr) {
+                    m_topCardMeta->setText(
+                        QStringLiteral("%1 ms%2 · 含解析").arg(rttMs).arg(suffix));
+                }
+                appendLog(QStringLiteral("连接耗时：%1 ms%2（含域名解析）")
+                              .arg(rttMs)
+                              .arg(suffix));
+            });
+    connect(m_latency, &LatencyProbe::failed, this, [this](const QString &reason) {
+        if (m_topCardMeta != nullptr) {
+            // 失败**不写 0 ms**：0 会被读成"零延迟"。写原因，且保持可读。
+            m_topCardMeta->setText(QStringLiteral("测延迟失败：%1").arg(reason));
+        }
+        appendLog(QStringLiteral("测延迟失败：%1").arg(reason));
+    });
+
     m_stats = new StatsPoller(this);
     connect(m_stats, &StatsPoller::sampled, this,
             [this](qint64 upBps, qint64 downBps, bool firstSample) {
@@ -692,6 +723,30 @@ void MainWindow::buildUi()
     cardLayout->addWidget(m_topCardSub);
     cardLayout->addWidget(m_topCardMeta);
 
+    // ---- 顶卡可点 → 测当前节点的 TCP 握手延迟（用户要求"点右上角那个"）----
+    //
+    // 为什么把整个卡片做成热区，而不是加一个小按钮：
+    //   用户原话是"点一下右上角的那个" —— 他指的就是这张卡本身。在卡里再塞
+    //   一个按钮会让 84px 高的卡片更挤，而且用户还得瞄准更小的目标。
+    //   整卡可点 = 点击目标最大化，符合他描述的动作。
+    //
+    // 两个必须处理的细节：
+    //   ① 卡片里的 QLabel 默认不吃鼠标事件，但父控件的 mousePress 也会被
+    //      QLabel 截住（QLabel 不 propagate）。所以给每个 label 置
+    //      WA_TransparentForMouseEvents，让点击落到顶卡自己身上；
+    //   ② 光标改成 PointingHand，否则用户根本不知道这里能点。
+    m_topCardTitle->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_topCardSub->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_topCardMeta->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    topCard->setCursor(Qt::PointingHandCursor);
+    topCard->setToolTip(QStringLiteral("点一下测这个节点的延迟"));
+
+    // 用一个 installEventFilter + 复写 eventFilter 太重；顶卡是普通 QWidget，
+    // 直接给它装一个 mousePressEvent 的替代：用 QPushButton 的语义不合适
+    // （会带按钮样式），所以走 eventFilter —— 见 MainWindow::eventFilter。
+    topCard->installEventFilter(this);
+    m_topCard = topCard;
+
     m_pane->setTopCard(topCard);
 
     // 抽屉状态变化 → 同步摘要区显示（展开时摘要仍可见，只是内容多了）。
@@ -931,6 +986,19 @@ QRegion MainWindow::roundedRegion(const QRect &rect, int radius, unsigned corner
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
+    // 顶卡：整卡可点 → 测当前节点的 TCP 握手延迟。
+    //
+    // 为什么用 eventFilter 而不是给顶卡写一个子类：
+    //   只在**一个**地方需要"点击"这一种行为，为它开一个 .h/.cpp 是过度设计；
+    //   而顶卡本身由 MainWindow 创建、生命周期也归它，过滤器就在同一处。
+    if (watched == m_topCard && event->type() == QEvent::MouseButtonRelease) {
+        auto *me = static_cast<QMouseEvent *>(event);
+        if (me->button() == Qt::LeftButton) {
+            onMeasureLatencyClicked();
+            return true;   // 吃掉：避免继续传播到地图（那会开始拖动）
+        }
+    }
+
     // 只看宿主的尺寸变化：侧栏的 overlay 几何完全由宿主 rect 决定。
     // 不监听 QEvent::Move —— 宿主是 central widget，位置恒为 (0,0)，
     // 监听它只会让这个过滤器多一条永远不会走到的分支。
@@ -2289,6 +2357,37 @@ void MainWindow::onStoreChanged()
     // "删完 lastProfileId 还指着不存在的节点"就会静默回来。
 }
 
+void MainWindow::onMeasureLatencyClicked()
+{
+    if (m_latency == nullptr)
+        return;
+
+    const Profile *p = currentProfile();
+    if (p == nullptr) {
+        // 明确告诉用户"要先选节点"，而不是点了没反应。
+        // 这一条和删除按钮未选中时的处理同源：静默失败是"点了没反应"的根源。
+        if (m_topCardMeta != nullptr)
+            m_topCardMeta->setText(QStringLiteral("请先选择一个节点"));
+        statusBar()->showMessage(QStringLiteral("请先在「节点」页选择一个节点"), 4000);
+        return;
+    }
+
+    // 正在探测时再点：不排队、不并发，直接忽略并提示。
+    // 理由：并发探测会让两次结果互相覆盖，最终显示哪个取决于竞速，不可复现。
+    if (m_latency->isBusy()) {
+        statusBar()->showMessage(QStringLiteral("正在测延迟，请稍候…"), 2000);
+        return;
+    }
+
+    if (m_topCardMeta != nullptr)
+        m_topCardMeta->setText(QStringLiteral("正在测…"));
+    appendLog(QStringLiteral("测延迟：%1:%2").arg(p->server).arg(p->port));
+
+    // 用 server 原样（域名）传入 —— 见 LatencyProbe.cpp 里的口径说明：
+    // 数字含 DNS 解析，这是有意的（用户实际等待的就是这个）。
+    m_latency->probe(p->server, p->port);
+}
+
 void MainWindow::onProfileSelected(const QString &profileId)
 {
     // 「节点」页选中变化 → 抽屉摘要 / 顶部卡片 / 地图标记三处同步。
@@ -2297,6 +2396,10 @@ void MainWindow::onProfileSelected(const QString &profileId)
     // lambda。现在节点页是独立组件，选中语义由 ProfilesPage 负责（它按 id 记忆，
     // 不按行号 —— 过滤时行号会平移），窗口只接收"哪条被选中"这一个事实。
     m_selectedProfileId = profileId;
+
+    // 换了节点就把进行中的探测取消：否则上一次的结果会落在新节点的卡片上。
+    if (m_latency != nullptr)
+        m_latency->cancel();
 
     // 「上次用的节点」落盘（SPEC settings.json 含 lastProfileId；
     // CONTRACT §schema 也定义了它）。

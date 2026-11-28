@@ -20,6 +20,7 @@ class MapPane;
 class WallpaperHost;
 class ConnectionController;
 class StatsPoller;
+class LatencyProbe;
 class SettingsPage;
 class ProfilesPage;
 class ProfileStore;
@@ -216,6 +217,13 @@ private:
     void setStatusDotPhase(DotPhase phase);
     void appendLog(const QString &text);
 
+    // 点顶卡 → 测当前节点的 TCP 握手延迟。
+    //
+    // 为什么是**当前选中的节点**而不是"正在连接的节点"：
+    //   用户点这个的动机通常是"连之前先看看这条快不快"，所以未连接时也该能用。
+    //   只有"没选任何节点"时才什么都不做（并给出提示，不静默）。
+    void onMeasureLatencyClicked();
+
     // —— 业务接线 ——
     const Profile *currentProfile() const;
 
@@ -393,6 +401,13 @@ private:
     StatsPoller *m_stats = nullptr;
     // 上一次记录过的速率查询失败原因（去重用，避免每秒刷同一行日志）
     QString m_statsLastError;
+
+    // —— 测延迟（用户要求"点一下右上角那个"）——
+    //
+    // 顶卡指针：整卡是点击热区，见 buildMapPane() 与 eventFilter()。
+    QWidget *m_topCard = nullptr;
+    // TCP 握手探测器：唯一执行者，MainWindow 只发指令、收结果。
+    LatencyProbe *m_latency = nullptr;
     // 当前订阅来源名（只用于日志与提示文案）。真实归属由 store 里的
     // Subscription.id 决定，界面不再自己维护"订阅是谁"这件事。
     QString m_subName;
