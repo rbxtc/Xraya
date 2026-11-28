@@ -335,8 +335,14 @@ void GuiWiringTest::mainWindowConstructsShowsAndGrabs()
              qPrintable(QStringLiteral("整窗只有 %1 种颜色，说明界面没有真正渲染")
                             .arg(distinct.size())));
 
-    // 陆地填充色 #2B3C4F：证明 :/map/world.json 被解析并画了出来。
-    const int landPixels = countNear(img, QColor(0x2b, 0x3c, 0x4f), 10);
+    // 陆地填充色：证明 :/map/world.json 被解析并画了出来。
+    //
+    // ⚠️ 这个色值来自 src/MapView.cpp 的陆地填充，是**样式层**的数据。
+    //    2026-11-28 用户反馈"默认强调色是紫色，结果地图上蓝色"，地图配色整体
+    //    旋到强调色相（H≈246°），陆地填充从 #2B3C4F 改为 #3A3562。
+    //    这里跟着改是**事实同步**，不是放宽断言：判据仍是"按陆地色取到足够多像素"，
+    //    漏改的表现是这条测试变红（正确的失败），而不是静默通过。
+    const int landPixels = countNear(img, QColor(0x3a, 0x35, 0x62), 10);
     QVERIFY2(landPixels > 500,
              qPrintable(QStringLiteral("陆地色像素只有 %1 个（预期 >500），地图数据可能没画上")
                             .arg(landPixels)));

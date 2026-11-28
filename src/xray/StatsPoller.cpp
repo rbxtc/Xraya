@@ -79,17 +79,39 @@ void StatsPoller::stop()
     if (m_watchdog != nullptr) {
         m_watchdog->stop();
     }
-    if (m_process != nullptr) {
-        // 断开与销毁两条路径都会走到这里，都要确保进程真的没了。
-        if (m_process->state() != QProcess::NotRunning) {
-            m_process->kill();
-            m_process->waitForFinished(200);
+
+    // —— 先摘下指针，再碰进程：让重入在**结构上**不可能发生 ——
+    //
+    // 【为什么必须先摘指针，而不是"等 waitForFinished 回来再判空"】
+    //   QProcess::waitForFinished() 不是"等一等"：它会在当前栈里就地跑一遍事件
+    //   循环，于是 finished() 被**同步**派发，重入 onProcessFinished()，
+    //   而那里会把 m_process 置成 nullptr。回到这里时再调 m_process->deleteLater()
+    //   就是空指针解引用 —— 实测报错 `accessing address 0x0000000000000008`。
+    //
+    //   上一版写的是"waitForFinished 之后 if (m_process == nullptr) return;"。
+    //   它能修掉这次崩溃，但依赖一个**很脆的假设**：重入路径恰好会把指针置空。
+    //   onProcessFinished() 里将来任何一处改动（比如提前 return、或改成条件置空）
+    //   都会让这个假设失效，崩溃就静默回来，而且仍然只在"查询中恰好断开"时出现
+    //   （约 1/5 概率），极难复现。
+    //
+    //   所以这里改成：**进函数就把 m_process 摘到局部变量并置空**。
+    //   onProcessFinished() 开头有 `if (m_process == nullptr || !m_inFlight) return;`，
+    //   于是重入天然是空操作 —— 不依赖重入路径做任何特定的事。
+    //   进程对象的清理责任归本函数独占，不存在两个所有者。
+    QProcess *proc = m_process;
+    m_process = nullptr;
+    m_inFlight = false;      // 同步置 false：重入守卫的第二道闸
+    m_hasBaseline = false;   // 清基线（否则下次连接首帧会拿旧会话累计值做差）
+
+    if (proc != nullptr) {
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            // 这里可能同步重入 onProcessFinished()，但上面已把两个守卫都置了，
+            // 它会立刻返回，不会碰 proc、也不会再 deleteLater。
+            proc->waitForFinished(200);
         }
-        m_process->deleteLater();
-        m_process = nullptr;
+        proc->deleteLater();
     }
-    m_inFlight = false;
-    m_hasBaseline = false;
 }
 
 void StatsPoller::tick()

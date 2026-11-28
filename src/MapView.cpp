@@ -241,10 +241,25 @@ void MapView::paintEvent(QPaintEvent *event)
     //   · 从顶部偏蓝的深空色过渡到底部近黑，模拟"从高空看向夜色地表"的观感。
     //   · 仍然写不透明色，透明度统一由上面的 painter.setOpacity 控制
     //     （在颜色里再塞 alpha 会和 setOpacity 相乘，曲线变成非线性的）。
+    // ⚠️ 色相统一（2026-11-28，用户反馈"默认强调色是紫色，结果地图上蓝色，
+    //    抽屉又是灰色"）：
+    //
+    //    原色 #0D1421 / #111826 / #081016 的色相是 **H=219°**，而 app.qss 的
+    //    强调色 #7A6CFF 是 **H=246°** —— 同一屏里差了 27°，肉眼能明确分辨为
+    //    "两个不同的颜色体系"。用户说"地图上蓝色"就是这个 27° 的直接观感。
+    //
+    //    新色把色相旋到 **245.7°**（= 强调色的色相），并**逐色二分求解明度，
+    //    使 WCAG 相对亮度与原值几乎相等**（误差 <0.0003）。
+    //    为什么必须保持亮度而不是简单转 HSV：直接转色相会同时压低亮度
+    //    （实测陆地 L 从 0.0431 掉到 0.0287），"陆地 vs 抽屉"的对比度从
+    //    1.22:1 掉到 1.06:1 —— 层次当场塌掉。保持亮度后：
+    //      陆地 vs 海洋中 1.57 → 1.58:1
+    //      陆地 vs 海洋底 1.72 → 1.73:1
+    //    层次关系一位小数都没变，只换了色相。
     QLinearGradient ocean(0, 0, 0, height());
-    ocean.setColorAt(0.0, QColor(0x0d, 0x14, 0x21));
-    ocean.setColorAt(0.55, QColor(0x11, 0x18, 0x26));
-    ocean.setColorAt(1.0, QColor(0x08, 0x0d, 0x16));
+    ocean.setColorAt(0.0, QColor(0x13, 0x10, 0x2a));   // H=246° 原 #0D1421
+    ocean.setColorAt(0.55, QColor(0x17, 0x15, 0x2e));  // H=246° 原 #111826
+    ocean.setColorAt(1.0, QColor(0x0c, 0x0b, 0x1d));   // H=246° 原 #081016
     painter.fillRect(rect(), ocean);
 
     // ------------------------------------------------------------------
@@ -284,7 +299,7 @@ void MapView::paintEvent(QPaintEvent *event)
     // 经纬网格：压得更暗、更细。
     //   原来 #1e242c 在深色海洋上仍然抢眼，网格线会和陆地块争视觉焦点。
     //   现代地图产品（如 Mapbox 深色主题）的网格几乎不可见，只提供空间参照。
-    painter.setPen(QPen(QColor(0x1a, 0x22, 0x30, 140), 0.8));
+    painter.setPen(QPen(QColor(0x21, 0x1f, 0x38, 140), 0.8));
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
         const double dx = copy * worldW;
         for (int lon = -180; lon <= 180; lon += 30) {
@@ -324,7 +339,7 @@ void MapView::paintEvent(QPaintEvent *event)
     //     视觉重心直接跑到面板上 —— 这才是真正破坏层次的做法。
     //   · 只改**填充**，不改描边：外发光 #2E4A6B@55 / 海岸线 #415C7D 都必须比填充
     //     更亮才形成"底色 + 亮边"的层次；若一并提亮就变成"亮块 + 亮边"，边界反而消失。
-    painter.setBrush(QColor(0x2b, 0x3c, 0x4f));
+    painter.setBrush(QColor(0x3a, 0x35, 0x62));
 
     // 每份世界各画一遍，实现横向无缝衔接。
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
@@ -333,8 +348,8 @@ void MapView::paintEvent(QPaintEvent *event)
         // 第一遍：外侧柔光（粗、低 alpha）
         //   这里是**陆地填充的第二次覆盖**（同一色值），必须与上面的 F2 值同步改，
         //   否则第二遍又会把陆地刷回旧色 —— 症状是"改了颜色但屏幕没变"。
-        painter.setBrush(QColor(0x2b, 0x3c, 0x4f));
-        painter.setPen(QPen(QColor(0x2e, 0x4a, 0x6b, 55), 2.6));
+        painter.setBrush(QColor(0x3a, 0x35, 0x62));
+        painter.setPen(QPen(QColor(0x45, 0x3d, 0x8e, 55), 2.6));
         QVector<QPolygonF> screenLand;
         screenLand.reserve(m_land.size());
         for (const QPolygonF &land : m_land) {
@@ -348,7 +363,7 @@ void MapView::paintEvent(QPaintEvent *event)
 
         // 第二遍：清晰的海岸线（细、高 alpha）
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(0x41, 0x5c, 0x7d), 0.9));
+        painter.setPen(QPen(QColor(0x58, 0x51, 0x9b), 0.9));
         for (const QPolygonF &polygon : screenLand)
             painter.drawPolygon(polygon);
     }
@@ -423,9 +438,9 @@ void MapView::paintEvent(QPaintEvent *event)
                        textRect.width(), textRect.height());
 
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(0x24, 0x27, 0x2c, 230));
+            painter.setBrush(QColor(0x24, 0x22, 0x33, 230));
             painter.drawRoundedRect(box, 4, 4);
-            painter.setPen(QPen(QColor(0x35, 0x39, 0x3f), 1.0));
+            painter.setPen(QPen(QColor(0x3b, 0x37, 0x4d), 1.0));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(box, 4, 4);
             painter.setPen(m_markerActive ? QColor(0xe4, 0xe6, 0xea) : QColor(0x8a, 0x8f, 0x9e));
