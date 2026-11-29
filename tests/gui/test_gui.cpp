@@ -48,6 +48,7 @@
 #include "MapPane.h"
 #include "MapView.h"
 #include "SettingsPage.h"
+#include "SpeedSparkline.h"
 #include "StatsPoller.h"
 #include "Paths.h"
 #include "ProfileStore.h"
@@ -58,12 +59,14 @@
 #include <QColor>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFontDatabase>
 #include <QIcon>
 #include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPixmap>
+#include <QPushButton>
 #include <QSet>
 #include <QSettings>
 #include <QStackedWidget>
@@ -194,10 +197,26 @@ private slots:
     void drawerOnlyOnMainPage();
     // 抽屉折叠态：|当前节点|协议|当前速度(小折线图)|连接按钮|
     void drawerHeaderShowsNodeProtocolAndSpeed();
-    // 抽屉概览四行（协议/地址/传输/内核）真的会变
+    // 2026-11-29 布局重构：一行四块 + 单按钮三态
+    void summaryRowHasFourBlocksInFixedOrder();
+    void connectButtonFollowsThreeStates();
+    void nodeBlockOpensQuickSwitchAndSwitchingUpdatesSummary();
+    // 设置页必须严格单列纵向排列
+    void settingsGroupsStayInSingleColumn();
+    // 选中节点后：折叠态摘要 + 展开态卡片同步
     void sheetDetailRowsFollowSelection();
+    // 2026-11-29 展开态：大型 IP 栏 + 双列三卡片
+    void expandedShowsIpBarAndTwoColumnCards();
+    // 点击大型 IP 栏 → IP 详情页；返回 → 概览
+    void ipBarOpensDetailAndBackReturns();
     // SPEC B10：删除正在连接的节点后界面收敛
     void removingConnectedNodeConvergesUi();
+    // 断开连接：连接洞察（IP / 延迟 / 详情 / 线路）全部清空
+    void disconnectClearsConnectionInsight();
+    // 折叠态延迟文案 + 展开态速度卡片（真实信号驱动）
+    void collapsedLatencyAndCardSpeed();
+    // MapView 线路 API（不触网）
+    void mapRouteApi();
 
 private:
     // —— 断言用的控件指针（initTestCase 里一次性取好）——
@@ -302,6 +321,36 @@ void GuiWiringTest::resourcesAreMounted()
         QVERIFY2(!QIcon(path).isNull(),
                  qPrintable(QStringLiteral("图标资源缺失：%1").arg(path)));
     }
+
+    // 2026-11-29 新增图标（IP 详情返回 / 导入 / 打开目录 / 壁纸）。
+    const QStringList newIcons = {
+        QStringLiteral(":/icons/arrow-back.svg"),   QStringLiteral(":/icons/download.svg"),
+        QStringLiteral(":/icons/folder-open.svg"),  QStringLiteral(":/icons/image.svg"),
+    };
+    for (const QString &path : newIcons) {
+        QVERIFY2(!QIcon(path).isNull(),
+                 qPrintable(QStringLiteral("新增图标资源缺失：%1").arg(path)));
+    }
+
+    // 自带字体：资源缺失时 Theme::apply() 会静默回退到系统字体，
+    // 只有这里钉住"字体文件真的挂上了且被注册"。
+    const QStringList fonts = {
+        QStringLiteral(":/fonts/NotoSansSC-Regular.otf"),
+        QStringLiteral(":/fonts/JetBrainsMono-Regular.ttf"),
+    };
+    for (const QString &path : fonts) {
+        QFile font(path);
+        QVERIFY2(font.open(QIODevice::ReadOnly),
+                 qPrintable(QStringLiteral("字体资源打不开：%1").arg(path)));
+        QVERIFY2(font.size() > 1000,
+                 qPrintable(QStringLiteral("字体资源过小（%1 字节）：%2")
+                                .arg(font.size()).arg(path)));
+    }
+    const QString appFont = qApp->font().family();
+    QVERIFY2(appFont == QStringLiteral("Noto Sans SC")
+                 || QFontDatabase::families().contains(QStringLiteral("Noto Sans SC")),
+             qPrintable(QStringLiteral("应用字体不是 Noto Sans SC（实际「%1」），"
+                                       "自带字体可能没有注册成功").arg(appFont)));
 
     // Theme::apply() 的 QSS 必须已经落在 qApp 上（否则 QSS 一条都没生效）。
     QVERIFY(!qApp->styleSheet().isEmpty());
@@ -669,6 +718,247 @@ void GuiWiringTest::drawerHeaderShowsNodeProtocolAndSpeed()
 }
 
 // ---------------------------------------------------------------------------
+// ⑨b 折叠态一行四块：顺序固定、同一行、有清晰分区
+//
+// 用户布局约束（2026-11-29）：
+//   收起状态必须是「节点+协议 | 连接 IP+地区 | 速度+折线图 | 连接按钮」
+//   一行四块，不允许换行 / 拆成两行或多列网格，也不允许改顺序。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::summaryRowHasFourBlocksInFixedOrder()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+
+    auto *nodeBlock = sheet->findChild<QWidget *>(QStringLiteral("summaryNodeBlock"));
+    auto *ipBlock = sheet->findChild<QWidget *>(QStringLiteral("summaryIpBlock"));
+    auto *speedBlock = sheet->findChild<QWidget *>(QStringLiteral("summarySpeedBlock"));
+    auto *actionBlock = sheet->findChild<QWidget *>(QStringLiteral("sheetActions"));
+    QVERIFY2(nodeBlock != nullptr, "找不到 #summaryNodeBlock（节点/协议块）");
+    QVERIFY2(ipBlock != nullptr, "找不到 #summaryIpBlock（连接 IP/地区块）");
+    QVERIFY2(speedBlock != nullptr, "找不到 #summarySpeedBlock（速度块）");
+    QVERIFY2(actionBlock != nullptr, "找不到 #sheetActions（连接控制块）");
+
+    const QPoint nodeCenter = nodeBlock->mapTo(sheet, nodeBlock->rect().center());
+    const QPoint ipCenter = ipBlock->mapTo(sheet, ipBlock->rect().center());
+    const QPoint speedCenter = speedBlock->mapTo(sheet, speedBlock->rect().center());
+    const QPoint actionCenter = actionBlock->mapTo(sheet, actionBlock->rect().center());
+
+    // ① 同一行：四块中心 y 必须一致（容差 4px 吸收描边/抗锯齿差异）
+    QVERIFY2(qAbs(nodeCenter.y() - ipCenter.y()) <= 4
+                 && qAbs(nodeCenter.y() - speedCenter.y()) <= 4
+                 && qAbs(nodeCenter.y() - actionCenter.y()) <= 4,
+             qPrintable(QStringLiteral("四块不在同一行：y = %1 / %2 / %3 / %4")
+                            .arg(nodeCenter.y()).arg(ipCenter.y())
+                            .arg(speedCenter.y()).arg(actionCenter.y())));
+
+    // ② 顺序固定：节点 → IP → 速度 → 按钮
+    QVERIFY2(nodeCenter.x() < ipCenter.x(), "节点块必须在 IP 块左边");
+    QVERIFY2(ipCenter.x() < speedCenter.x(), "IP 块必须在速度块左边");
+    QVERIFY2(speedCenter.x() < actionCenter.x(), "速度块必须在连接按钮左边");
+
+    // ③ 视觉分区：四块都有可观的宽度，且不越过抽屉右边界
+    for (QWidget *block : {nodeBlock, ipBlock, speedBlock, actionBlock})
+        QVERIFY2(block->width() >= 100,
+                 qPrintable(QStringLiteral("块 %1 只有 %2px 宽，四块相互挤压")
+                                .arg(block->objectName()).arg(block->width())));
+    QVERIFY(actionBlock->mapTo(sheet, QPoint(actionBlock->width(), 0)).x() <= sheet->width());
+
+    // ④ 窗口变窄后仍然必须是一行四块（不允许自动换行 / 变网格）
+    m_window->resize(900, 800);
+    QApplication::processEvents();
+    const QPoint nodeNarrow = nodeBlock->mapTo(sheet, nodeBlock->rect().center());
+    const QPoint ipNarrow = ipBlock->mapTo(sheet, ipBlock->rect().center());
+    const QPoint speedNarrow = speedBlock->mapTo(sheet, speedBlock->rect().center());
+    const QPoint actionNarrow = actionBlock->mapTo(sheet, actionBlock->rect().center());
+    QVERIFY2(qAbs(nodeNarrow.y() - ipNarrow.y()) <= 4
+                 && qAbs(nodeNarrow.y() - speedNarrow.y()) <= 4
+                 && qAbs(nodeNarrow.y() - actionNarrow.y()) <= 4,
+             "窗口变窄后四块换行了 —— 收起态必须始终是一行");
+    QVERIFY(nodeNarrow.x() < ipNarrow.x() && ipNarrow.x() < speedNarrow.x()
+            && speedNarrow.x() < actionNarrow.x());
+    m_window->resize(1280, 800);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑨c 同一个连接按钮的三种状态
+//
+//   · 未连接 → 「连接」，可点击；
+//   · 连接中 → 「连接中…」，置灰（防重复点击）；
+//   · 已连接 → 「断开连接」，可点击。
+// 开始 / 断开必须共用这一颗按钮（不存在第二个可见的停止按钮）。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::connectButtonFollowsThreeStates()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    auto *button = sheet->findChild<QPushButton *>(QStringLiteral("primaryButton"));
+    QVERIFY2(button != nullptr, "抽屉的第四块里找不到连接按钮");
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+    QCOMPARE(button->text(), QStringLiteral("连接"));
+    QVERIFY2(button->isEnabled(), "未连接时连接按钮必须可点");
+
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connecting))));
+    QApplication::processEvents();
+    QCOMPARE(button->text(), QStringLiteral("连接中…"));
+    QVERIFY2(!button->isEnabled(), "连接中按钮必须置灰，避免重复触发");
+
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected))));
+    QApplication::processEvents();
+    QCOMPARE(button->text(), QStringLiteral("断开连接"));
+    QVERIFY2(button->isEnabled(), "已连接时同一个按钮必须可点（点击即断开）");
+
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+    QCOMPARE(button->text(), QStringLiteral("连接"));
+    QVERIFY(button->isEnabled());
+}
+
+// ---------------------------------------------------------------------------
+// ⑨d 点「节点 + 协议」块 → 展开快捷切换；点一条节点 → 主界面立即更新
+// ---------------------------------------------------------------------------
+void GuiWiringTest::nodeBlockOpensQuickSwitchAndSwitchingUpdatesSummary()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+
+    // 先回到折叠态：点击节点块必须能把它展开
+    sheet->setSnap(BottomSheet::Snap::Collapsed, /*animate=*/false);
+    QApplication::processEvents();
+
+    auto *nodeBlock = sheet->findChild<QWidget *>(QStringLiteral("summaryNodeBlock"));
+    QVERIFY(nodeBlock != nullptr);
+    QTest::mouseClick(nodeBlock, Qt::LeftButton, Qt::NoModifier, nodeBlock->rect().center());
+    QApplication::processEvents();
+
+    QVERIFY2(sheet->snap() != BottomSheet::Snap::Collapsed,
+             "点击节点块后抽屉没有展开");
+    QVERIFY2(sheet->contentStack()->currentIndex() == 1,
+             "点击节点块后没有切到节点快捷切换页");
+
+    auto *list = sheet->findChild<QListWidget *>(QStringLiteral("quickSwitchList"));
+    QVERIFY2(list != nullptr, "快捷切换页里找不到节点列表");
+    QVERIFY2(list->count() > 0, "快捷切换列表是空的（夹具里应有节点）");
+
+    QListWidgetItem *target = nullptr;
+    for (int i = 0; i < list->count(); ++i) {
+        if (list->item(i)->flags() & Qt::ItemIsEnabled) {
+            target = list->item(i);
+            break;
+        }
+    }
+    QVERIFY2(target != nullptr, "快捷切换列表里没有可点击的节点");
+
+    const QRect rect = list->visualItemRect(target);
+    QVERIFY(rect.isValid());
+    QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, rect.center());
+    QApplication::processEvents();
+
+    auto *summary = sheet->findChild<QLabel *>(QStringLiteral("sheetSummary"));
+    auto *protocol = sheet->findChild<QLabel *>(QStringLiteral("sheetProtocol"));
+    QVERIFY(summary != nullptr);
+    QVERIFY(protocol != nullptr);
+    QVERIFY2(summary->text() != QStringLiteral("未选择节点"),
+             "在快捷切换里点了节点，折叠态节点块没有更新");
+    QVERIFY2(protocol->text() != QStringLiteral("—"),
+             "切换节点后协议没有更新");
+
+    // 收尾：回到概览页 + 默认半开，避免影响后续用例
+    sheet->setContentIndex(0);
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑨e 设置页严格单列：所有分组共用同一 x，y 依次向下递增
+// ---------------------------------------------------------------------------
+void GuiWiringTest::settingsGroupsStayInSingleColumn()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *stack = m_window->findChild<QStackedWidget *>(QStringLiteral("pageStack"));
+    QVERIFY(nav != nullptr);
+    QVERIFY(stack != nullptr);
+
+    nav->setCurrentRow(3);
+    QApplication::processEvents();
+    auto *settingsPage = stack->widget(3)->findChild<SettingsPage *>();
+    QVERIFY2(settingsPage != nullptr, "页 3 里找不到 SettingsPage");
+
+    const QList<QWidget *> groups =
+        settingsPage->findChildren<QWidget *>(QStringLiteral("settingsGroup"));
+    QVERIFY2(groups.size() >= 4,
+             qPrintable(QStringLiteral("设置分组只有 %1 个，预期至少 4 个")
+                            .arg(groups.size())));
+
+    int firstX = -1;
+    int previousBottom = -1;
+    for (QWidget *group : groups) {
+        const QPoint pos = group->mapTo(settingsPage, QPoint(0, 0));
+        if (firstX < 0) {
+            firstX = pos.x();
+        } else {
+            QVERIFY2(qAbs(pos.x() - firstX) <= 1,
+                     qPrintable(QStringLiteral("设置分组没有对齐到同一列：x = %1 vs %2")
+                                    .arg(pos.x()).arg(firstX)));
+        }
+        QVERIFY2(pos.y() > previousBottom,
+                 qPrintable(QStringLiteral("设置分组没有纵向依次排列：y = %1，上一组底部 = %2")
+                                .arg(pos.y()).arg(previousBottom)));
+        previousBottom = pos.y() + group->height();
+    }
+
+    // 宽 / 窄两种窗口尺寸下都必须是同一列（不允许宽屏自动并排两列）
+    for (int width : {900, 1500}) {
+        m_window->resize(width, 800);
+        QApplication::processEvents();
+        int columnX = -1;
+        for (QWidget *group : groups) {
+            const int x = group->mapTo(settingsPage, QPoint(0, 0)).x();
+            if (columnX < 0)
+                columnX = x;
+            QVERIFY2(qAbs(x - columnX) <= 1,
+                     qPrintable(QStringLiteral("窗口宽 %1 时设置分组变成了多列：x = %2 vs %3")
+                                    .arg(width).arg(x).arg(columnX)));
+        }
+        QVERIFY2(groups.first()->width() <= 720,
+                 qPrintable(QStringLiteral("窗口宽 %1 时设置列宽 %2 超过 720")
+                                .arg(width).arg(groups.first()->width())));
+    }
+
+    m_window->resize(1280, 800);
+    QApplication::processEvents();
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
 // ⑤ 节点页搜索：N/M 计数随输入变化
 // ---------------------------------------------------------------------------
 void GuiWiringTest::profileSearchFiltersAndUpdatesCount()
@@ -910,84 +1200,78 @@ void GuiWiringTest::startClickDoesNotOptimisticallyReportConnected()
 }
 
 // ---------------------------------------------------------------------------
-// ⑩ 抽屉概览四行真的会变（SPEC 缺陷 ② 的回归）
+// ⑩ 选中节点后：折叠态摘要与展开态卡片同步（2026-11-29 版式）
 //
-// 这四行曾经是**四个永久横杠**：`buildSheetOverview()` 里用字面量 "—"
-// 造出来，全库再无 setText，也没有成员指针指向它们。用户报"抽屉消息太少"、
-// QA 报缺陷 ②，指的都是这里。
-//
-// 断言四件事：
-//   ① 未选节点时是中性文案（不是空白、也不是上个节点的残留）；
-//   ② 选中节点后 协议 / 地址 / 传输 三行都变成真实值；
-//   ③ 地址那行必须是 host:port 的形态（不是只有 host）；
-//   ④ 换一个节点，值跟着换（防"只在第一次生效"）。
+// 旧的六格 infoValue（协议 / 地址 / 传输 / 本地端口 / 订阅用量 / 内核）
+// 已按规格删除：地址与归属地改由大型 IP 栏与 IP 详情页承担。
+// 本用例改钉"同一份选中事实"在两个展示位上同步：
+//   ① 折叠态：#sheetSummary / #sheetProtocol；
+//   ② 展开态双列卡片：#cardNodeValue / #cardProtocolValue / #cardProtocolSub；
+//   ③ 换节点后两处都跟着换，不能停在第一次的值。
 // ---------------------------------------------------------------------------
 void GuiWiringTest::sheetDetailRowsFollowSelection()
 {
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
     auto *sheet = m_window->findChild<BottomSheet *>();
     auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
     auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
     QVERIFY(sheet != nullptr);
+    QVERIFY(nav != nullptr);
     QVERIFY(search != nullptr);
     QVERIFY(tree != nullptr);
 
-    // 概览四行的值标签：objectName 都是 infoValue，靠顺序区分。
-    // 依次是 协议 / 地址 / 传输 / 内核 —— 与 buildSheetOverview() 的构造顺序一致。
-    const QList<QLabel *> values = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
-    QVERIFY2(values.size() >= 4,
-             qPrintable(QStringLiteral("抽屉概览只有 %1 个 #infoValue，预期 4 个")
-                            .arg(values.size())));
-    QLabel *protocol = values.at(0);
-    QLabel *address = values.at(1);
-    QLabel *transport = values.at(2);
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
 
-    // ---- ① 先选一个节点，确认它真的有值（正向）----
-    //
-    // 注意**不能**用"搜一个不可能命中的词"来制造"无选中"：按设计，过滤
-    // 不会清掉"当前节点"（用户搜别的词时不该丢掉正在连接的那台）。
-    // "无选中"只在节点被删掉之后出现 —— 那条路径在用例 ⑪ 里覆盖。
+    auto *summary = sheet->findChild<QLabel *>(QStringLiteral("sheetSummary"));
+    auto *protocol = sheet->findChild<QLabel *>(QStringLiteral("sheetProtocol"));
+    auto *cardNode = sheet->findChild<QLabel *>(QStringLiteral("cardNodeValue"));
+    auto *cardProtocol = sheet->findChild<QLabel *>(QStringLiteral("cardProtocolValue"));
+    auto *cardProtocolSub = sheet->findChild<QLabel *>(QStringLiteral("cardProtocolSub"));
+    QVERIFY2(summary != nullptr, "抽屉里找不到 #sheetSummary");
+    QVERIFY2(protocol != nullptr, "抽屉里找不到 #sheetProtocol");
+    QVERIFY2(cardNode != nullptr, "展开态找不到节点卡 #cardNodeValue");
+    QVERIFY2(cardProtocol != nullptr, "展开态找不到协议卡 #cardProtocolValue");
+    QVERIFY2(cardProtocolSub != nullptr, "展开态找不到协议卡副标题 #cardProtocolSub");
 
-    // ---- ② 选「东京 01」（夹具里是 trojan + tcp + tls）----
+    // ---- 选「东京 01」（夹具里是 trojan + tcp + tls）----
     search->setText(QStringLiteral("东京"));
     QApplication::processEvents();
-    QVERIFY(selectFirstProfileRow(tree));
+    QVERIFY2(selectFirstProfileRow(tree), "东京过滤后找不到可选的节点行");
     QApplication::processEvents();
 
-    QVERIFY2(protocol->text().startsWith(QStringLiteral("Trojan")),
-             qPrintable(QStringLiteral("协议那行应为 Trojan，实际「%1」").arg(protocol->text())));
-    QCOMPARE(transport->text(), QStringLiteral("tcp"));
-    // ---- ③ 地址必须是 host:port ----
-    QCOMPARE(address->text(), QStringLiteral("tk1.example.com:443"));
+    QVERIFY2(summary->text().contains(QStringLiteral("东京")),
+             qPrintable(QStringLiteral("折叠态摘要没同步东京：「%1」").arg(summary->text())));
+    QCOMPARE(protocol->text(), QStringLiteral("Trojan"));
+    QVERIFY2(cardNode->text().contains(QStringLiteral("东京")),
+             qPrintable(QStringLiteral("节点卡没同步东京：「%1」").arg(cardNode->text())));
+    QCOMPARE(cardProtocol->text(), QStringLiteral("Trojan"));
+    QVERIFY2(!cardProtocolSub->text().isEmpty()
+                 && cardProtocolSub->text() != QStringLiteral("—"),
+             "协议卡副标题是空的 —— 传输层 / 安全层信息不该缺席");
+    const QString sub = cardProtocolSub->text().toLower();
+    QVERIFY2(sub.contains(QStringLiteral("tcp")),
+             qPrintable(QStringLiteral("协议卡副标题没写传输层 tcp：「%1」")
+                            .arg(cardProtocolSub->text())));
+    QVERIFY2(sub.contains(QStringLiteral("tls")),
+             qPrintable(QStringLiteral("协议卡副标题没写安全层 tls：「%1」")
+                            .arg(cardProtocolSub->text())));
 
-    // ---- ③c 抽屉内容区不再重复显示节点名（用户反馈"抽屉里没什么东西"）----
-    //
-    // 根因不是内容少，是"一拉开先看到一半是重复的"：折叠态头行已有节点名，
-    // 内容区又写一遍。现在 #profileName 隐藏（指针保留，SPEC 要求它存在），
-    // 内容区只写折叠态没有的信息。
-    auto *profileName = sheet->findChild<QLabel *>(QStringLiteral("profileName"));
-    QVERIFY2(profileName != nullptr, "SPEC 要求 #profileName 存在，不能删");
-    QVERIFY2(!profileName->isVisible(),
-             "抽屉内容区又重复显示节点名了 —— 折叠头行已经有它，重复会让人觉得"
-             "抽屉里没东西");
-
-    // ---- ③d 新增的两行必须是真信息，不能是新的永久横杠 ----
-    // 本地端口：未连接时显示设置值并注明，不能让用户拿它去配浏览器还不知道真假。
-    const QList<QLabel *> vals = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
-    QVERIFY2(vals.size() >= 6,
-             qPrintable(QStringLiteral("抽屉只有 %1 行 infoValue，应为 6 行").arg(vals.size())));
-    QVERIFY2(vals.at(3)->text().contains(QStringLiteral("socks")),
-             qPrintable(QStringLiteral("「本地端口」那行没灌值：「%1」").arg(vals.at(3)->text())));
-    QVERIFY2(vals.at(3)->text() != QStringLiteral("—"),
-             "「本地端口」还是横杠 —— 那是新增的空位，不是真信息");
-
-    // ---- ④ 换一个节点：值要跟着换，不能停在东京 ----
+    // ---- 换一个节点：两处都要跟着换，不能停在东京 ----
     search->setText(QStringLiteral("洛杉矶"));
     QApplication::processEvents();
-    QVERIFY(selectFirstProfileRow(tree));
+    QVERIFY2(selectFirstProfileRow(tree), "洛杉矶过滤后找不到可选的节点行");
     QApplication::processEvents();
-    QCOMPARE(address->text(), QStringLiteral("us1.example.com:443"));
-    QVERIFY2(protocol->text() != QStringLiteral("—"),
-             "换节点后协议那行退回横杠 —— 说明灌值只在第一次生效");
+
+    QVERIFY2(cardNode->text().contains(QStringLiteral("洛杉矶")),
+             qPrintable(QStringLiteral("换节点后节点卡仍是「%1」").arg(cardNode->text())));
+    QVERIFY2(!cardProtocol->text().isEmpty()
+                 && cardProtocol->text() != QStringLiteral("—"),
+             "换节点后协议卡退回横杠 —— 说明灌值只在第一次生效");
+    QVERIFY2(summary->text().contains(QStringLiteral("洛杉矶")),
+             qPrintable(QStringLiteral("换节点后折叠态摘要没同步：「%1」").arg(summary->text())));
 
     search->clear();
     QApplication::processEvents();
@@ -1002,8 +1286,8 @@ void GuiWiringTest::sheetDetailRowsFollowSelection()
 //
 // 本用例**不起内核**（GUI 测试不该拉进程），走一条等价且更严格的路径：
 // 直接制造"store 里那个节点消失了"这个事实，断言界面自己收敛。
-// "删除前弹专用确认框并先断开"由 ProfilesPage 的代码路径覆盖 ——
-// 那要 mock 模态框，本用例不做。
+// 2026-11-29 起，旧六格 infoValue 已删除，改为断言折叠摘要、展开态节点卡、
+// 连接 IP / 延迟与地图线路一起回到空状态。
 // 末段把夹具补回去，避免影响后面的用例。
 // ---------------------------------------------------------------------------
 void GuiWiringTest::removingConnectedNodeConvergesUi()
@@ -1011,12 +1295,20 @@ void GuiWiringTest::removingConnectedNodeConvergesUi()
     auto *sheet = m_window->findChild<BottomSheet *>();
     auto *statusText = m_window->findChild<QLabel *>(QStringLiteral("statusText"));
     auto *summary = m_window->findChild<QLabel *>(QStringLiteral("sheetSummary"));
+    auto *cardNode = m_window->findChild<QLabel *>(QStringLiteral("cardNodeValue"));
+    auto *connectionIp = m_window->findChild<QLabel *>(QStringLiteral("connectionIp"));
+    auto *connectionLatency = m_window->findChild<QLabel *>(QStringLiteral("connectionLatency"));
+    auto *ipBarIp = m_window->findChild<QLabel *>(QStringLiteral("ipBarIp"));
     auto *map = m_window->findChild<MapView *>();
     auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
     auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
     QVERIFY(sheet != nullptr);
     QVERIFY(statusText != nullptr);
     QVERIFY(summary != nullptr);
+    QVERIFY(cardNode != nullptr);
+    QVERIFY(connectionIp != nullptr);
+    QVERIFY(connectionLatency != nullptr);
+    QVERIFY(ipBarIp != nullptr);
     QVERIFY(map != nullptr);
     QVERIFY(search != nullptr);
     QVERIFY(tree != nullptr);
@@ -1048,13 +1340,15 @@ void GuiWiringTest::removingConnectedNodeConvergesUi()
     QVERIFY2(summary->text() == QStringLiteral("未选择节点"),
              qPrintable(QStringLiteral("删除后抽屉摘要仍是「%1」—— 界面没有跟着数据收敛，"
                                        "正是 QA 报的 B10 症状").arg(summary->text())));
-    // ② 概览四行也要退回横杠
-    const QList<QLabel *> values = sheet->findChildren<QLabel *>(QStringLiteral("infoValue"));
-    QVERIFY(values.size() >= 2);
-    QCOMPARE(values.at(0)->text(), QStringLiteral("—"));
-    QCOMPARE(values.at(1)->text(), QStringLiteral("—"));
-    // ③ 地图定位点必须撤掉（连着一个已删除的节点不该还标在图上）
+    QVERIFY2(!cardNode->text().contains(QStringLiteral("东京")),
+             qPrintable(QStringLiteral("删除后节点卡仍写着东京：「%1」").arg(cardNode->text())));
+    // ② 连接洞察字段回到空状态
+    QCOMPARE(connectionIp->text(), QStringLiteral("—"));
+    QCOMPARE(connectionLatency->text(), QStringLiteral("—"));
+    QCOMPARE(ipBarIp->text(), QStringLiteral("—"));
+    // ③ 地图定位点 / 线路必须撤掉（连着一个已删除的节点不该还标在图上）
     QCOMPARE(map->markerActive(), false);
+    QCOMPARE(map->hasRoute(), false);
 
     // 收尾：状态归位 + 清搜索词 + 把夹具补回去（后面的用例还要 8 条节点）
     QVERIFY(QMetaObject::invokeMethod(
@@ -1069,6 +1363,333 @@ void GuiWiringTest::removingConnectedNodeConvergesUi()
              "无法恢复夹具数据，后续用例会跟着红");
     store->load();
     QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑫ 展开态版式：大型 IP 栏 + 双列三卡片
+//
+// SPEC（2026-11-29）要求展开档头部换成一条大型 IP 信息栏，
+// 内容区是"节点 / 协议"第一行 + "速度"第二行，共三张卡片。
+// 这里同时钉住：没有第四张卡片、行/列关系正确、卡片小标题齐全。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::expandedShowsIpBarAndTwoColumnCards()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+
+    auto *summaryNodeBlock = sheet->findChild<QWidget *>(QStringLiteral("summaryNodeBlock"));
+    auto *summaryIpBlock = sheet->findChild<QWidget *>(QStringLiteral("summaryIpBlock"));
+    auto *summarySpeedBlock = sheet->findChild<QWidget *>(QStringLiteral("summarySpeedBlock"));
+    auto *ipBar = sheet->findChild<QWidget *>(QStringLiteral("ipBar"));
+    auto *infoCardNode = sheet->findChild<QWidget *>(QStringLiteral("infoCardNode"));
+    auto *infoCardProtocol = sheet->findChild<QWidget *>(QStringLiteral("infoCardProtocol"));
+    auto *infoCardSpeed = sheet->findChild<QWidget *>(QStringLiteral("infoCardSpeed"));
+    QVERIFY2(summaryNodeBlock != nullptr, "找不到 #summaryNodeBlock");
+    QVERIFY2(summaryIpBlock != nullptr, "找不到 #summaryIpBlock");
+    QVERIFY2(summarySpeedBlock != nullptr, "找不到 #summarySpeedBlock");
+    QVERIFY2(ipBar != nullptr, "找不到 #ipBar（展开态大型 IP 栏）");
+    QVERIFY2(infoCardNode != nullptr, "找不到 #infoCardNode");
+    QVERIFY2(infoCardProtocol != nullptr, "找不到 #infoCardProtocol");
+    QVERIFY2(infoCardSpeed != nullptr, "找不到 #infoCardSpeed");
+
+    // ① 展开态头部：IP 栏在、摘要行不在
+    QVERIFY2(ipBar->isVisible(), "展开态大型 IP 栏必须可见");
+    QVERIFY2(!summaryNodeBlock->isVisibleTo(sheet),
+             "展开态摘要行仍然可见 —— 头部没有切到大型 IP 栏");
+
+    // ② 正好三张信息卡片，没有第四张
+    int cardCount = 0;
+    const QList<QWidget *> allWidgets = sheet->findChildren<QWidget *>();
+    for (QWidget *widget : allWidgets) {
+        if (widget->objectName().startsWith(QStringLiteral("infoCard")))
+            ++cardCount;
+    }
+    QVERIFY2(cardCount == 3,
+             qPrintable(QStringLiteral("展开态信息卡片有 %1 个，预期正好 3 个")
+                            .arg(cardCount)));
+
+    // ③ 第一行：节点卡在左、协议卡在右；第二行：速度卡与节点卡左对齐
+    const QPoint nodeCenter = infoCardNode->mapTo(sheet, infoCardNode->rect().center());
+    const QPoint protocolCenter =
+        infoCardProtocol->mapTo(sheet, infoCardProtocol->rect().center());
+    const QPoint speedCenter = infoCardSpeed->mapTo(sheet, infoCardSpeed->rect().center());
+    QVERIFY2(qAbs(nodeCenter.y() - protocolCenter.y()) <= 4,
+             qPrintable(QStringLiteral("节点卡与协议卡不在同一行：y = %1 / %2")
+                            .arg(nodeCenter.y()).arg(protocolCenter.y())));
+    QVERIFY2(nodeCenter.x() < protocolCenter.x(),
+             "节点卡必须在协议卡左边");
+    QVERIFY2(speedCenter.y() > nodeCenter.y(),
+             "速度卡必须在第二行（y 比第一行更大）");
+    QVERIFY2(qAbs(speedCenter.x() - nodeCenter.x()) <= 2,
+             qPrintable(QStringLiteral("速度卡没有与节点卡左对齐：x = %1 / %2")
+                            .arg(speedCenter.x()).arg(nodeCenter.x())));
+
+    // ④ 三张卡片的小标题必须分别出现
+    QStringList titles;
+    for (QLabel *label : sheet->findChildren<QLabel *>(QStringLiteral("cardTitle")))
+        titles << label->text();
+    QVERIFY2(titles.size() >= 3,
+             qPrintable(QStringLiteral("卡片小标题只有 %1 个").arg(titles.size())));
+    for (const QString &expected : {QStringLiteral("连接节点"), QStringLiteral("连接协议"),
+                                    QStringLiteral("连接速度")}) {
+        QVERIFY2(titles.contains(expected),
+                 qPrintable(QStringLiteral("缺少卡片小标题「%1」，实际：%2")
+                                .arg(expected, titles.join(QStringLiteral(", ")))));
+    }
+
+    // 收尾：保持默认半开，避免影响后续用例
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑬ 点击大型 IP 栏 → IP 详情页；返回按钮 → 概览
+//
+// 走真实鼠标事件（QTest::mouseClick），而不是直接调用 showIpDetail()：
+// 要覆盖“栏上的点击判定 → ipBarClicked → MainWindow 切页”整条链路。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::ipBarOpensDetailAndBackReturns()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+
+    sheet->ensureDetailPageInstalled();   // 幂等；保证详情页已在内容栈里
+    QApplication::processEvents();
+    QVERIFY(sheet->detailPage() != nullptr);
+
+    auto *ipBar = sheet->findChild<QWidget *>(QStringLiteral("ipBar"));
+    QVERIFY2(ipBar != nullptr, "找不到 #ipBar");
+    QVERIFY2(ipBar->isVisible(), "IP 栏不可见，无法测试点击");
+
+    // 点在左侧区域：右侧是连接按钮，不能误触。
+    QTest::mouseClick(ipBar, Qt::LeftButton, Qt::NoModifier,
+                      QPoint(80, ipBar->height() / 2));
+    // 点击判定经事件过滤器处理，给事件循环一轮时间。
+    QTest::qWait(50);
+    QApplication::processEvents();
+
+    QStackedWidget *stack = sheet->contentStack();
+    QVERIFY(stack != nullptr);
+    const int detailIndex = stack->indexOf(sheet->detailPage());
+    QVERIFY2(detailIndex >= 0, "详情页没有加入内容栈");
+    QVERIFY2(stack->currentIndex() == detailIndex,
+             qPrintable(QStringLiteral("点击 IP 栏后内容栈停在第 %1 页，预期详情页 %2")
+                            .arg(stack->currentIndex()).arg(detailIndex)));
+
+    auto *back = sheet->findChild<QPushButton *>(QStringLiteral("ipDetailBack"));
+    QVERIFY2(back != nullptr, "详情页里找不到返回按钮 #ipDetailBack");
+    QTest::mouseClick(back, Qt::LeftButton, Qt::NoModifier, back->rect().center());
+    QApplication::processEvents();
+    QVERIFY2(stack->currentIndex() == 0,
+             qPrintable(QStringLiteral("点返回后内容栈仍停在第 %1 页，预期概览 0")
+                            .arg(stack->currentIndex())));
+}
+
+// ---------------------------------------------------------------------------
+// ⑭ 断开连接：连接洞察（IP / 延迟 / 详情 / 线路）全部清空
+//
+// “断开”不能留下上一次连接的读数 —— 否则用户会以为还在连。
+// 本用例走真实状态机回调，不等待网络结果。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::disconnectClearsConnectionInsight()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    auto *map = m_window->findChild<MapView *>();
+    auto *search = m_window->findChild<QLineEdit *>(QStringLiteral("profileSearch"));
+    auto *tree = m_window->findChild<QTreeWidget *>(QStringLiteral("profileTree"));
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+    QVERIFY(map != nullptr);
+    QVERIFY(search != nullptr);
+    QVERIFY(tree != nullptr);
+
+    auto *connectionIp = sheet->findChild<QLabel *>(QStringLiteral("connectionIp"));
+    auto *connectionLatency = sheet->findChild<QLabel *>(QStringLiteral("connectionLatency"));
+    auto *regionCode = sheet->findChild<QLabel *>(QStringLiteral("regionCode"));
+    auto *ipBarIp = sheet->findChild<QLabel *>(QStringLiteral("ipBarIp"));
+    auto *ipBarLocation = sheet->findChild<QLabel *>(QStringLiteral("ipBarLocation"));
+    QVERIFY(connectionIp != nullptr);
+    QVERIFY(connectionLatency != nullptr);
+    QVERIFY(regionCode != nullptr);
+    QVERIFY(ipBarIp != nullptr);
+    QVERIFY(ipBarLocation != nullptr);
+
+    // 详情页字段先准备好再断言（安装是幂等的）。
+    sheet->ensureDetailPageInstalled();
+    QApplication::processEvents();
+    auto *detailIp = sheet->findChild<QLabel *>(QStringLiteral("ipDetailIp"));
+    auto *hopList = sheet->findChild<QListWidget *>(QStringLiteral("hopList"));
+    auto *routeStatus = sheet->findChild<QLabel *>(QStringLiteral("routeStatusLabel"));
+    QVERIFY(detailIp != nullptr);
+    QVERIFY(hopList != nullptr);
+    QVERIFY(routeStatus != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+
+    // 选「东京 01」后进入已连接，再断开。
+    search->setText(QStringLiteral("东京"));
+    QApplication::processEvents();
+    QVERIFY(selectFirstProfileRow(tree));
+    QApplication::processEvents();
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Connected))));
+    QApplication::processEvents();
+
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+
+    // 折叠态 / 大 IP 栏 / 详情页三处都必须回到空状态。
+    QCOMPARE(connectionIp->text(), QStringLiteral("—"));
+    QCOMPARE(connectionLatency->text(), QStringLiteral("—"));
+    QCOMPARE(regionCode->text(), QStringLiteral("未连接"));
+    QCOMPARE(ipBarIp->text(), QStringLiteral("—"));
+    QCOMPARE(ipBarLocation->text(), QStringLiteral("未连接"));
+    QCOMPARE(detailIp->text(), QStringLiteral("—"));
+    QCOMPARE(hopList->count(), 0);
+    QCOMPARE(routeStatus->text(), QStringLiteral("尚未测试当前线路"));
+
+    // 地图：定位点、默认线路、跳点线路全部撤掉。
+    QCOMPARE(map->markerActive(), false);
+    QCOMPARE(map->hasRoute(), false);
+    QCOMPARE(sheet->showHopRoute(), false);
+
+    // 收尾：清搜索 + 状态归位
+    search->clear();
+    QApplication::processEvents();
+    QVERIFY(QMetaObject::invokeMethod(
+        m_window, "onConnectionStateChanged", Qt::DirectConnection,
+        Q_ARG(int, static_cast<int>(ConnectionController::State::Disconnected))));
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑮ 折叠态延迟文案 + 展开态速度卡片
+//
+// 速度来自 StatsPoller::sampled（公开信号），不依赖真内核。
+// 同时验证“0 一律显示 —”的显示层防线在卡片上也成立。
+// ---------------------------------------------------------------------------
+void GuiWiringTest::collapsedLatencyAndCardSpeed()
+{
+    auto *nav = m_window->findChild<QListWidget *>(QStringLiteral("navList"));
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(sheet != nullptr);
+
+    nav->setCurrentRow(0);
+    QApplication::processEvents();
+
+    // ---- ① 折叠态：延迟文案可写入、可恢复 ----
+    sheet->setSnap(BottomSheet::Snap::Collapsed, /*animate=*/false);
+    QApplication::processEvents();
+    auto *latency = sheet->findChild<QLabel *>(QStringLiteral("connectionLatency"));
+    QVERIFY(latency != nullptr);
+    sheet->setLatencyText(QStringLiteral("38 ms"));
+    QApplication::processEvents();
+    QVERIFY2(latency->text().contains(QStringLiteral("38 ms")),
+             qPrintable(QStringLiteral("折叠态延迟没有显示 38 ms：「%1」").arg(latency->text())));
+    sheet->setLatencyText(QStringLiteral("—"));
+    QApplication::processEvents();
+    QCOMPARE(latency->text(), QStringLiteral("—"));
+
+    // ---- ② 展开态：速度卡片控件都在 ----
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+
+    auto *down = sheet->findChild<QLabel *>(QStringLiteral("cardSpeedDown"));
+    auto *up = sheet->findChild<QLabel *>(QStringLiteral("cardSpeedUp"));
+    auto *peak = sheet->findChild<QLabel *>(QStringLiteral("cardSpeedPeak"));
+    auto *spark = sheet->findChild<QWidget *>(QStringLiteral("cardSpeedSparkline"));
+    QVERIFY2(down != nullptr, "找不到 #cardSpeedDown");
+    QVERIFY2(up != nullptr, "找不到 #cardSpeedUp");
+    QVERIFY2(peak != nullptr, "找不到 #cardSpeedPeak");
+    QVERIFY2(spark != nullptr, "找不到 #cardSpeedSparkline");
+    QVERIFY2(qobject_cast<SpeedSparkline *>(spark) != nullptr,
+             "#cardSpeedSparkline 不是 SpeedSparkline");
+
+    auto *stats = m_window->findChild<StatsPoller *>();
+    QVERIFY2(stats != nullptr, "找不到 StatsPoller");
+
+    // sampled(upBps, downBps, firstSample)：下行 12345 / 上行 6789。
+    QVERIFY(QMetaObject::invokeMethod(stats, "sampled", Qt::DirectConnection,
+                                      Q_ARG(qint64, 6789), Q_ARG(qint64, 12345),
+                                      Q_ARG(bool, false)));
+    QApplication::processEvents();
+
+    QVERIFY2(down->text().contains(QStringLiteral("KB/s")),
+             qPrintable(QStringLiteral("下行卡片没显示 KB/s：「%1」").arg(down->text())));
+    QVERIFY2(up->text() != QStringLiteral("—"),
+             "注入上行非零样本后仍然是 —");
+    QVERIFY2(peak->text() != QStringLiteral("—"),
+             "注入非零样本后本轮峰值仍然是 —");
+
+    // ---- ③ 0 是“不可信”，必须回横杠，绝不出现 0 B/s ----
+    QVERIFY(QMetaObject::invokeMethod(stats, "sampled", Qt::DirectConnection,
+                                      Q_ARG(qint64, 0), Q_ARG(qint64, 0),
+                                      Q_ARG(bool, false)));
+    QApplication::processEvents();
+    QVERIFY2(down->text() == QStringLiteral("—"),
+             qPrintable(QStringLiteral("读到 0 后下行卡片是「%1」，应回横杠")
+                            .arg(down->text())));
+    QVERIFY2(up->text() == QStringLiteral("—"),
+             qPrintable(QStringLiteral("读到 0 后上行卡片是「%1」，应回横杠")
+                            .arg(up->text())));
+    QVERIFY2(!down->text().contains(QStringLiteral("0 B/s")),
+             "速度卡片出现了 0 B/s —— 这个数据源的 0 不可信");
+
+    sheet->setSnap(BottomSheet::Snap::Half, /*animate=*/false);
+    QApplication::processEvents();
+}
+
+// ---------------------------------------------------------------------------
+// ⑯ MapView 线路 API（纯内存，不触网）
+// ---------------------------------------------------------------------------
+void GuiWiringTest::mapRouteApi()
+{
+    auto *map = m_window->findChild<MapView *>();
+    QVERIFY2(map != nullptr, "找不到 MapView");
+
+    QCOMPARE(map->hasRoute(), false);
+
+    map->setRouteEndpoints(QPointF(116.4, 39.9), QStringLiteral("本机"),
+                           QPointF(139.7, 35.7), QStringLiteral("东京"));
+    QCOMPARE(map->hasRoute(), true);
+
+    const QVector<MapView::RoutePoint> hops = {
+        MapView::RoutePoint{139.7, 35.7, QStringLiteral("1"), QString(), true},
+        MapView::RoutePoint{0.0, 0.0, QStringLiteral("2"), QString(), false},
+        MapView::RoutePoint{139.7, 35.7, QStringLiteral("3"), QString(), true},
+    };
+    map->setRouteHops(hops);
+    QCOMPARE(map->routeHopCount(), 3);
+
+    map->setShowHopRoute(true);
+    QCOMPARE(map->showHopRoute(), true);
+
+    map->clearRoute();
+    QCOMPARE(map->hasRoute(), false);
+    QCOMPARE(map->routeHopCount(), 0);
+    QCOMPARE(map->showHopRoute(), false);
 }
 
 QTEST_MAIN(GuiWiringTest)

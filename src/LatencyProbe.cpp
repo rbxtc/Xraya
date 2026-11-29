@@ -57,29 +57,16 @@ void LatencyProbe::probe(const QString &host, int port)
     //
     // 计时从**发起解析**开始：这正是用户点完之后开始等的那一刻。
     m_clock.start();
-    m_budgetClock.start();
-    // 全局预算：到点无论还剩多少候选都强制收敛，避免"正在测…"挂几十秒。
-    if (m_budgetTimer == nullptr) {
-        m_budgetTimer = new QTimer(this);
-        m_budgetTimer->setSingleShot(true);
-        connect(m_budgetTimer, &QTimer::timeout, this, [this] {
-            if (!m_busy)
-                return;
-            // 分两种情况报告，否则会出现"已试 0/0 个地址"这种对用户无意义的话。
-            if (m_candidates.isEmpty()) {
-                // 预算在**解析阶段**就用完了：慢 DNS 或解析服务不可达。
-                failWith(QStringLiteral("超时（域名解析超过 %1 秒）")
-                             .arg(kTotalBudgetMs / 1000.0, 0, 'g', 2));
-                return;
-            }
-            // 报告已经试了几个，用户才知道"不是只试了一个就放弃"。
-            const int tried = qMin(m_attemptIndex + 1, int(m_candidates.size()));
-            failWith(QStringLiteral("超时（已试 %1/%2 个地址）")
-                         .arg(tried)
-                         .arg(m_candidates.size()));
-        });
+
+    // 测试缝：有注入候选就跳过 DNS，直接按它们逐个试。
+    if (!m_testCandidates.isEmpty()) {
+        m_candidates = m_testCandidates;
+        startBudgetTimer();
+        startAttempt();
+        return;
     }
-    m_budgetTimer->start(kTotalBudgetMs);
+
+    m_budgetClock.start();
     ++m_lookupCounter;
     m_lookupId = m_lookupCounter;
     const int thisId = m_lookupId;
@@ -92,6 +79,24 @@ void LatencyProbe::probe(const QString &host, int port)
     });
 }
 
+QList<QHostAddress> LatencyProbe::preferIpv6(const QList<QHostAddress> &in)
+{
+    // IPv6 优先排序（用户要求"有 ipv6 就用 ipv6"）。
+    // 语义是 prefer 而非 only：只有 A 记录时照样用 v4，否则大量只有 A 的
+    // 机场节点会直接测不出结果。
+    QList<QHostAddress> v6;
+    QList<QHostAddress> v4;
+    for (const QHostAddress &a : in) {
+        if (a.protocol() == QAbstractSocket::IPv6Protocol)
+            v6.append(a);
+        else if (a.protocol() == QAbstractSocket::IPv4Protocol)
+            v4.append(a);
+        // 其它协议（理论上不存在于 QHostInfo 结果里）直接忽略，
+        // 而不是塞进 v4 列表 —— 否则会在 connectToHost 时炸掉。
+    }
+    return v6 + v4;
+}
+
 void LatencyProbe::onResolved(const QHostInfo &info)
 {
     if (!m_busy)
@@ -102,18 +107,7 @@ void LatencyProbe::onResolved(const QHostInfo &info)
         return;
     }
 
-    // ---- IPv6 优先排序（用户要求"有 ipv6 就用 ipv6"）----
-    // 语义是 prefer 而非 only：只有 A 记录时照样用 v4，否则大量只有 A 的
-    // 机场节点会直接测不出结果。
-    QList<QHostAddress> v6;
-    QList<QHostAddress> v4;
-    for (const QHostAddress &a : info.addresses()) {
-        if (a.protocol() == QAbstractSocket::IPv6Protocol)
-            v6.append(a);
-        else if (a.protocol() == QAbstractSocket::IPv4Protocol)
-            v4.append(a);
-    }
-    m_candidates = v6 + v4;   // v6 在前
+    m_candidates = preferIpv6(info.addresses());
 
     if (m_candidates.isEmpty()) {
         failWith(QStringLiteral("域名没有可用地址"));
@@ -121,6 +115,39 @@ void LatencyProbe::onResolved(const QHostInfo &info)
     }
 
     startAttempt();
+}
+
+void LatencyProbe::startBudgetTimer()
+{
+    // 全局预算：到点无论还剩多少候选都强制收敛，避免"正在测…"挂几十秒。
+    if (m_budgetTimer == nullptr) {
+        m_budgetTimer = new QTimer(this);
+        m_budgetTimer->setSingleShot(true);
+        connect(m_budgetTimer, &QTimer::timeout, this, [this] {
+            if (!m_busy)
+                return;
+            if (m_candidates.isEmpty()) {
+                failWith(QStringLiteral("超时（域名解析超过 %1 秒）")
+                             .arg(kTotalBudgetMs / 1000.0, 0, 'g', 2));
+                return;
+            }
+            const int tried = qMin(m_attemptIndex + 1, int(m_candidates.size()));
+            failWith(QStringLiteral("超时（已试 %1/%2 个地址）")
+                         .arg(tried)
+                         .arg(m_candidates.size()));
+        });
+    }
+    m_budgetTimer->start(kTotalBudgetMs);
+}
+
+void LatencyProbe::setCandidatesForTest(const QList<QHostAddress> &candidates)
+{
+    m_testCandidates = candidates;
+}
+
+void LatencyProbe::clearCandidatesForTest()
+{
+    m_testCandidates.clear();
 }
 
 void LatencyProbe::startAttempt()

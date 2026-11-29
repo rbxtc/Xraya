@@ -2,14 +2,18 @@
 
 #include "BottomSheet.h"
 #include "ConnectionController.h"
+#include "CoreLocator.h"
 #include "MapPane.h"
 #include "MapView.h"
 #include "ProfilesPage.h"
 #include "LatencyProbe.h"
+#include "RouteProbe.h"
 #include "SettingsPage.h"
+#include "SpeedSparkline.h"
 #include "StatsPoller.h"
 #include "SubscriptionDecoder.h"
 #include "Theme.h"
+#include "UserLocation.h"
 #include "WallpaperLayer.h"
 
 #include "Profile.h"
@@ -20,11 +24,10 @@
 #include "UriParser.h"
 
 #include <QColor>
-#include <QFile>
 #include <QFileDialog>
 #include <QDateTime>
 #include <QFileInfo>
-#include <QHostAddress>
+#include <QFont>
 #include <QApplication>
 #include <QIcon>
 #include <QInputDialog>
@@ -36,6 +39,7 @@
 #include <QRect>
 #include <QUrl>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -47,17 +51,12 @@
 // 两者都要直接操作滚动条与光标（见 appendLogToView / rebuildLogView）。
 #include <QScrollBar>
 #include <QTextCursor>
+#include <QTextDocument>
 #include <QPushButton>
-// qWarning()：F11 换色护栏用它把"强调色有一处不跟随"写进日志。
-// 用 qWarning 而不是 appendLog()：它在 setAccentColor() 里、此时 m_logView
-// 可能还没建（buildUi 早于 loadStoredAppearance），而且这类**程序自身缺陷**
-// 应该出现在 stderr（被 QA 的日志抓取看到），不该混进面向用户的连接日志。
-#include <QDebug>
-// QRegularExpression：F11 的残留自检用正则匹配 `rgba( 122 , 108 , 255`，
-// 容忍任意空白 —— 比再写一遍字面串更容易发现"第三种写法"。
-#include <QRegularExpression>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSize>
+#include <QSizePolicy>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
@@ -80,13 +79,29 @@
 
 namespace {
 
+// CoreLocator 的来源标识 → 日志里给人看的中文说明。
+QString coreSourceLabel(const QString &source)
+{
+    if (source == QLatin1String("settings"))
+        return QStringLiteral("设置");
+    if (source == QLatin1String("qsettings"))
+        return QStringLiteral("旧配置");
+    if (source == QLatin1String("app-bin"))
+        return QStringLiteral("应用 bin 目录");
+    if (source == QLatin1String("app-dir"))
+        return QStringLiteral("应用目录");
+    if (source == QLatin1String("system"))
+        return QStringLiteral("系统路径");
+    return source;
+}
+
 // 侧栏导航项：图标资源路径 + 标题。
 //
 // 历史：这里原来是 `const char *glyph`，用 ◎ ≡ ▤ 三个 Unicode 符号当图标。
 // 问题不只是"不好看"——字符图标在不同字族下笔画粗细、基线、视觉重心全都不一致，
 // 三个"图标"放在一列里会显得歪歪扭扭，是"复古感"最直接的来源。现改为 SVG。
 //
-// 颜色不放这里：未选中态是固定常量 kIconIdle，选中态跟随可调的 m_accentColor，
+// 颜色不放这里：未选中态跟随主题的 textTertiary，选中态跟随可调的 m_accentColor，
 // 两者都由 refreshNavIcons() 在渲染时决定（见那里）。
 struct NavItem
 {
@@ -110,9 +125,9 @@ const NavItem kNavItems[] = {
     {":/icons/settings.svg", "设置"},
 };
 
-// 侧栏图标的常态颜色（与 app.qss 的 text-tertiary #727687 保持一致）。
-// 选中态**不写常量**：它跟随可调的 m_accentColor，见 refreshNavIcons()。
-constexpr const char *kIconIdle = "#727687";
+// 侧栏图标的常态颜色不再写常量：它跟随主题（深色主题是浅灰、浅色主题是深灰），
+// 由 refreshNavIcons() 从 Theme::palette().textTertiary 现取。
+// 选中态则跟随用户可调的 m_accentColor —— 两处都不该有第二份色值。
 
 // 侧栏图标渲染尺寸（比 24 略小，给 48px 宽的行留出呼吸）。
 constexpr int kNavIconPixels = 22;
@@ -218,30 +233,69 @@ QLabel *makeLabel(const QString &text, const char *objectName, QWidget *parent)
     return label;
 }
 
-// 创建一个"信息行"：左侧灰色标题、右侧值，用于抽屉里的详情展示。
-QWidget *makeInfoRow(const QString &title, const QString &value, QWidget *parent,
-                     QLabel **valueOut = nullptr)
+// 展开态双列卡片的统一外壳：objectName 里都带 infoCard，
+// 后续 QSS 可以用 QWidget#infoCardNode 之类精确命中。
+// WA_StyledBackground 必须置位：纯 QWidget 不设它时 background/border 不生效。
+QWidget *makeInfoCard(const QString &objectName, const QString &title, QWidget *parent)
 {
-    auto *row = new QWidget(parent);
-    auto *layout = new QHBoxLayout(row);
+    auto *card = new QWidget(parent);
+    card->setObjectName(objectName);
+    card->setAttribute(Qt::WA_StyledBackground, true);
+    card->setAttribute(Qt::WA_Hover, true);
+    // M3 卡片而不是"列表行"：给足高度与内边距，让两张并排时看起来
+    // 是两个独立方块（内容靠上，剩余高度由调用方用 stretch 吃掉）。
+    card->setMinimumHeight(112);
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(4);
+
+    // 卡片小标题：只做分组提示（连接节点 / 连接协议 / 连接速度），
+    // 值仍由调用方按原结构追加，卡片骨架不变。
+    auto *titleLabel = new QLabel(title, card);
+    titleLabel->setObjectName(QStringLiteral("cardTitle"));
+    layout->addWidget(titleLabel);
+    return card;
+}
+
+// 卡片主值标签（objectName 由调用方指定，如 cardNodeValue）。
+QLabel *makeCardValue(const QString &objectName, QWidget *parent)
+{
+    auto *label = new QLabel(QStringLiteral("—"), parent);
+    label->setObjectName(objectName);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setWordWrap(true);
+    return label;
+}
+
+// 卡片副标题 / 小字。
+QLabel *makeCardSub(const QString &objectName, QWidget *parent, const QString &text)
+{
+    auto *label = new QLabel(text, parent);
+    label->setObjectName(objectName);
+    label->setWordWrap(true);
+    return label;
+}
+
+// 速度卡里的一列：小标题 + 数值。数值标签的 objectName 交给调用方
+// （cardSpeedDown / cardSpeedUp / cardSpeedPeak），方便 QSS 与测试定位。
+QWidget *makeSpeedMetric(const QString &caption, const QString &valueObjectName,
+                         QLabel **valueOut, QWidget *parent)
+{
+    auto *box = new QWidget(parent);
+    auto *layout = new QVBoxLayout(box);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(12);
+    layout->setSpacing(0);
 
-    auto *titleLabel = new QLabel(title, row);
-    titleLabel->setObjectName(QStringLiteral("fieldLabel"));
-    titleLabel->setFixedWidth(84);
-
-    auto *valueLabel = new QLabel(value, row);
-    valueLabel->setObjectName(QStringLiteral("infoValue"));
+    auto *captionLabel = new QLabel(caption, box);
+    captionLabel->setObjectName(QStringLiteral("cardSpeedCaption"));
+    auto *valueLabel = new QLabel(QStringLiteral("—"), box);
+    valueLabel->setObjectName(valueObjectName);
     valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
-    layout->addWidget(titleLabel);
-    layout->addWidget(valueLabel, 1);
-    // 把值标签交回调用方：抽屉概览那四行要能更新，而"创建时一个字面量
-    // 就再也不动"正是它们一直是四个横杠的原因（QA 报的缺陷 ②）。
-    if (valueOut)
-        *valueOut = valueLabel;
-    return row;
+    layout->addWidget(captionLabel);
+    layout->addWidget(valueLabel);
+    *valueOut = valueLabel;
+    return box;
 }
 
 // 字节/秒 → 人读速率（抽屉速度格用）。
@@ -268,11 +322,49 @@ QString formatBytes(qint64 bytesPerSecond)
     return QStringLiteral("%1 GB").arg(value / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
 }
 
+// 经纬度是否可用于绘制：拒绝 NaN/Inf、越界与 (0,0)（几内亚湾的“空值哨兵”）。
+bool validGeoPoint(double lon, double lat)
+{
+    if (!qIsFinite(lon) || !qIsFinite(lat))
+        return false;
+    if (lon < -180.0 || lon > 180.0 || lat < -90.0 || lat > 90.0)
+        return false;
+    if (qAbs(lon) < 0.0001 && qAbs(lat) < 0.0001)
+        return false;
+    return true;
+}
+
+// 把若干可能为空的文本用 " · " 连起来（用于 country/region/city、isp/org/asn）。
+QString joinNonEmpty(const QStringList &parts, const QString &separator = QStringLiteral(" · "))
+{
+    QStringList kept;
+    for (const QString &part : parts) {
+        const QString trimmed = part.trimmed();
+        if (!trimmed.isEmpty() && trimmed != QStringLiteral("—"))
+            kept << trimmed;
+    }
+    return kept.join(separator);
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
+    // 主题必须在建任何控件之前落地：main.cpp 只应用了默认深色，
+    // 用户上次选的浅色 / 强调色要在这里补上，否则首帧会闪一次深色。
+    {
+        QSettings appearance;
+        m_themeMode = appearance.value(QStringLiteral("ui/themeMode"), 0).toInt() == 1 ? 1 : 0;
+        const QColor storedAccent(
+            appearance.value(QStringLiteral("ui/accentColor"), Theme::defaultAccent()).toString());
+        if (storedAccent.isValid())
+            m_accentColor = storedAccent.name();
+        Theme::apply(*qApp,
+                     m_themeMode == 1 ? Theme::Mode::Light : Theme::Mode::Dark,
+                     QColor(m_accentColor));
+    }
+
     buildUi();
     loadStoredAppearance();
 
@@ -293,7 +385,9 @@ MainWindow::MainWindow(QWidget *parent)
     m_sheet->setSpeedText(QStringLiteral("—"));
     m_sheet->setSparklineAccent(m_accentColor);
     m_sheet->setSparklineRunning(false);
-    // 概览四行同样给初值。注意这里只灌「内核」那一行有意义的值 ——
+    // 未连接：IP 块显示空状态（"未连接"），绝不显示 0.0.0.0 之类占位地址。
+    m_sheet->clearConnectionInfo();
+    // 概览各格同样给初值。注意这里只灌「内核」那一格有意义的值 ——
     // 没选节点时协议/地址/传输就该是横杠，不该编造。
     updateSheetDetail(nullptr);
 
@@ -315,12 +409,17 @@ MainWindow::MainWindow(QWidget *parent)
         statusBar()->showMessage(QStringLiteral("节点保存失败（详见日志）"), 5000);
     });
 
+    // 抽屉里的快捷切换列表是 store 的只读投影：数据一变就整体重算，
+    // 不在窗口侧再存一份节点副本（两份真相必然失同步）。
+    connect(m_store, &ProfileStore::changed, this, &MainWindow::rebuildQuickSwitchList);
+    connect(m_store, &ProfileStore::loaded, this, &MainWindow::rebuildQuickSwitchList);
+
     // 数据一变就校验"界面还指着的东西是否还存在"。
     //
     // 这是 SPEC B10 的兜底那一半：ProfilesPage 会在删除前主动断开（见那边
     // 的确认框），但**任何**让节点消失的路径（删除 / 刷新订阅后节点没了 /
     // 导入去重把它并掉了）都必须让界面停止显示一个已经不存在的节点。
-    // 不走这条的后果实测过：删除正在连接的节点后，抽屉摘要与顶部卡片仍然
+    // 不走这条的后果实测过：删除正在连接的节点后，抽屉摘要仍然
     // 写着那个节点的名字，而 store 里已经查不到它了。
     connect(m_store, &ProfileStore::changed, this, &MainWindow::onStoreChanged);
 
@@ -338,34 +437,81 @@ MainWindow::MainWindow(QWidget *parent)
     //   · sampled()     → 有真实字节数，喂给 SpeedSparkline 与速度文案；
     //   · unavailable() → "查不到"，**必须显示 "—"**，绝不退化成 "0 B/s"。
     // 用户看到 "0 B/s" 会以为"测过了，确实没流量"，而真相往往是"压根没测成"。
-    // —— 测延迟（用户要求"点一下右上角那个"）——
-    // 与 StatsPoller 分开：一个查速率、一个测握手，语义不同，失败口径也不同。
+    // —— 连接洞察：延迟 / 节点 IP 地理 / 本机位置 ——
+    // 与 StatsPoller 分开：一个查速率，另外三个是“这次连到了哪里”的辅助信息。
+    //
+    // 三者的结果共享同一套展示口径：
+    //   · 失败绝不写 0（0 ms 会被读成零延迟，0.0.0.0 会被读成真实地址）；
+    //   · 断开 / 连接中立即清空，在途回调由 m_insightRequestGeneration 丢弃；
+    //   · 只更新抽屉与地图，不参与连接逻辑。
     m_latency = new LatencyProbe(this);
     connect(m_latency, &LatencyProbe::finished, this,
             [this](int rttMs, LatencyProbe::Family family) {
-                // 口径三件事都写在这里，改文案前先读：
-                //   ① 含 DNS 解析 —— 所以说"连接耗时"不说"延迟"，否则会被
-                //      读成纯网络 RTT（换个 DNS 数字就变，用户以为节点时好时坏）；
-                //   ② 标注地址族 —— 双栈域名按 IPv6 优先连，测出的是**实际会
-                //      走的那条路**的耗时；不标的话用户无法解释"为什么同一个
-                //      节点在家里和在公司数字差很多"；
-                //   ③ 只在真测到时才显示数字，失败路径绝不写 0。
+                if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
+                    return;
+                // 标注地址族：双栈域名按 IPv6 优先连，测出的是实际会走的那条路。
                 const QString fam = LatencyProbe::familyLabel(family);
                 const QString suffix = fam.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(fam);
-                if (m_topCardMeta != nullptr) {
-                    m_topCardMeta->setText(
-                        QStringLiteral("%1 ms%2 · 含解析").arg(rttMs).arg(suffix));
-                }
+                m_insightLatency = QStringLiteral("%1 ms%2").arg(rttMs).arg(suffix);
                 appendLog(QStringLiteral("连接耗时：%1 ms%2（含域名解析）")
                               .arg(rttMs)
                               .arg(suffix));
+                refreshIpPresentation();
             });
     connect(m_latency, &LatencyProbe::failed, this, [this](const QString &reason) {
-        if (m_topCardMeta != nullptr) {
-            // 失败**不写 0 ms**：0 会被读成"零延迟"。写原因，且保持可读。
-            m_topCardMeta->setText(QStringLiteral("测延迟失败：%1").arg(reason));
+        if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
+            return;
+        // 失败**不写 0 ms**：0 会被读成"零延迟"。保持横杠，并把原因写进日志。
+        m_insightLatency = QStringLiteral("—");
+        appendLog(QStringLiteral("连接耗时测量失败：%1").arg(reason));
+        refreshIpPresentation();
+    });
+
+    m_geo = new IpGeoLookup(this);
+    connect(m_geo, &IpGeoLookup::finished, this,
+            [this](const IpGeoLookup::GeoInfo &info) {
+                if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
+                    return;
+                if (info.ok) {
+                    m_nodeGeo = info;
+                    m_insightIp = info.ip;
+                    m_insightRegion = info.countryCode;
+                    m_insightLocation = joinNonEmpty({info.country, info.region, info.city});
+                    m_insightIsp = joinNonEmpty({info.isp, info.org, info.asn});
+                    appendLog(QStringLiteral("节点 IP：%1（%2）")
+                                  .arg(info.ip, m_insightLocation));
+                } else {
+                    // 查不到时保持横杠 / "未知"，不要把请求方自己的位置当成节点位置。
+                    m_nodeGeo = IpGeoLookup::GeoInfo{};
+                    m_insightIp = QStringLiteral("—");
+                    m_insightRegion = QStringLiteral("—");
+                    m_insightLocation = QStringLiteral("未知");
+                    m_insightIsp = QStringLiteral("—");
+                    appendLog(QStringLiteral("IP 归属地查询失败：%1").arg(info.error));
+                }
+                refreshIpPresentation();
+                updateMapInsight();
+            });
+
+    m_userLocation = new UserLocation(this);
+    connect(m_userLocation, &UserLocation::resolved, this, [this](UserLocation::Precision precision) {
+        if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
+            return;
+        const QPointF coord = m_userLocation->coordinate();   // (经度, 纬度)
+        const bool usable = (precision == UserLocation::Precision::Precise
+                             || precision == UserLocation::Precision::Coarse)
+                            && validGeoPoint(coord.x(), coord.y());
+        m_hasOrigin = usable;
+        if (usable) {
+            m_originLonLat = coord;
+            m_originLabel = joinNonEmpty({m_userLocation->cityName(),
+                                          m_userLocation->countryCode()});
+        } else {
+            // 冲突 / 失败都不画起点 —— 画一条指向错误位置的线比不画更糟。
+            m_originLonLat = QPointF();
+            m_originLabel.clear();
         }
-        appendLog(QStringLiteral("测延迟失败：%1").arg(reason));
+        updateMapInsight();
     });
 
     m_stats = new StatsPoller(this);
@@ -403,10 +549,27 @@ MainWindow::MainWindow(QWidget *parent)
                 if (downBps > 0) {
                     m_sheet->pushSpeedSample(static_cast<double>(downBps));
                     m_sheet->setSpeedText(QStringLiteral("%1/s").arg(formatBytes(downBps)));
+                    // 速度卡片：当前下行 + 本轮峰值 + 大折线图。
+                    if (m_cardSpeedDown)
+                        m_cardSpeedDown->setText(QStringLiteral("%1/s").arg(formatBytes(downBps)));
+                    if (downBps > m_peakDownBps) {
+                        m_peakDownBps = downBps;
+                        if (m_cardSpeedPeak)
+                            m_cardSpeedPeak->setText(
+                                QStringLiteral("%1/s").arg(formatBytes(m_peakDownBps)));
+                    }
+                    if (m_cardSpeedSparkline)
+                        m_cardSpeedSparkline->pushSample(static_cast<double>(downBps));
                 } else {
+                    // 0 不是可信的“零速率”（见上面的实测），一律显示横杠。
                     m_sheet->setSpeedText(QStringLiteral("—"));
+                    if (m_cardSpeedDown)
+                        m_cardSpeedDown->setText(QStringLiteral("—"));
                 }
-                Q_UNUSED(upBps);
+                if (m_cardSpeedUp)
+                    m_cardSpeedUp->setText(upBps > 0
+                                               ? QStringLiteral("%1/s").arg(formatBytes(upBps))
+                                               : QStringLiteral("—"));
             });
     connect(m_stats, &StatsPoller::unavailable, this, [this](const QString &reason) {
         if (!m_sheet) {
@@ -425,13 +588,34 @@ MainWindow::MainWindow(QWidget *parent)
     // 选中节点变化 → 顶部信息条 / 抽屉摘要 / 地图标记同步：
     // 这条 connect 在 buildProfilesPage() 里（那里才知道 m_profilesPage）。
 
-    // 内核路径：优先用已保存的；没有就探测 /usr/bin/xray。
-    // syncConnectionSettingsFromQSettings() 之后会再覆盖一次
-    // （用户最后一次在设置页选的路径优先）。
+    // 内核路径：Settings（settings.json）是权威，QSettings 的 core/path 只作为
+    // 旧版本兼容的 legacy 输入。两者都交给 CoreLocator 统一搜索 ——
+    // 这里不再硬编码 /usr/bin/xray，候选顺序只在 CoreLocator.cpp 一处定义。
     QSettings qs;
-    m_corePath = qs.value(QStringLiteral("core/path")).toString();
-    if (m_corePath.isEmpty() && QFileInfo::exists(QStringLiteral("/usr/bin/xray")))
-        m_corePath = QStringLiteral("/usr/bin/xray");
+    const QString legacyCorePath = qs.value(QStringLiteral("core/path")).toString();
+    Settings &settings = Settings::instance();
+    const CoreLocator::Result coreResult =
+        CoreLocator::locate(settings.corePath(), legacyCorePath);
+
+    m_corePath.clear();
+    if (coreResult.found) {
+        m_corePath = coreResult.path;
+        // 两边都写回同一个结果：Settings 是真正的权威存储，QSettings 只做旧兼容回显。
+        if (settings.corePath() != coreResult.path) {
+            settings.setCorePath(coreResult.path);
+            settings.save();
+        }
+        if (legacyCorePath != coreResult.path) {
+            qs.setValue(QStringLiteral("core/path"), coreResult.path);
+            qs.sync();
+        }
+        appendLog(QStringLiteral("内核：%1（来源：%2）")
+                      .arg(coreResult.path, coreSourceLabel(coreResult.source)));
+    } else {
+        // 明确告诉用户"下一步该做什么"，而不是只留一个空的路径字段。
+        appendLog(QStringLiteral(
+            "未检测到 Xray 核心，请将 xray 放到应用目录或 bin 目录，或在设置中选择。"));
+    }
 
     // 端口 / 定位方式：把 QSettings 合并进 Settings 单例（连接逻辑只认它）。
     syncConnectionSettingsFromQSettings();
@@ -446,6 +630,9 @@ MainWindow::MainWindow(QWidget *parent)
     // load() 内部已经做了三件事：兼容 version 1 旧格式、补齐身份字段、
     // 扫一遍孤儿（warning 进日志，不弹窗）—— 界面层一行都不用管。
     m_store->load();
+    // 快捷切换页的首帧内容：load() 之后立刻按真实数据重建一次
+    // （构建 UI 时 store 还不存在，不能指望那时列表里有东西）。
+    rebuildQuickSwitchList();
     // version 1 旧格式刚被迁移：补一次落盘，否则老用户的数据会永远停在旧格式，
     // 每次启动都重迁一遍（虽然幂等，但白白多一次迁移 + 日志噪音）。
     if (m_store->legacyMigrated())
@@ -460,11 +647,6 @@ MainWindow::MainWindow(QWidget *parent)
         m_profilesPage->rebuild();
         appendLog(QStringLiteral("已恢复上次导入的 %1 个节点").arg(m_store->count()));
     }
-
-    if (!m_corePath.isEmpty())
-        appendLog(QStringLiteral("内核：%1").arg(m_corePath));
-    else
-        appendLog(QStringLiteral("尚未设置内核路径，点「内核」按钮选择 xray 可执行文件。"));
 }
 
 MainWindow::~MainWindow()
@@ -563,21 +745,19 @@ void MainWindow::buildUi()
 
     setCentralWidget(m_host);
 
-    // ---- 连接按钮（单按钮：只换图标，不换文字）----
-    // 用户要求："连接和断开可以做成一个按钮"、"只有图标变化"。
-    //   · 未连接：[电源图标] 用 power.svg
-    //   · 已连接：[关闭图标] 换成 close.svg，按钮底色切成"危险态"
-    //   · 文字保持不变（"连接"），所以视觉上只看到图标和底色变化
-    //   · 点击行为按当前状态分流到 onStartClicked / onStopClicked
-    //
-    // 图标染色：主按钮是紫罗兰渐变底（连接态是红渐变），图标必须**纯白**
-    // 才够对比；且图标颜色不跟随 uiOpacity（沿用项目约定）。
+    // ---- 连接按钮（单按钮：文案 + 图标 + 底色一起随状态变化）----
+    // 用户要求（2026-11-29 布局重构）：
+    //   · 开始连接与断开连接**必须**是同一个按钮，不允许拆成两个；
+    //   · 未连接显示「连接」，已连接显示「断开连接」；
+    //   · 连接中显示「连接中…」（置灰，避免重复点击）。
+    // 点击行为按当前状态分流到 onStartClicked / onStopClicked。
     m_startButton = new QPushButton(QStringLiteral("连接"));
     m_startButton->setObjectName(QStringLiteral("primaryButton"));
+    m_startButton->setMinimumWidth(112);
     // 注意：这里的图标会被 setRunningState() 按连接态重建（power ↔ close），
     // 这一行只负责首帧。
     m_startButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/power.svg"),
-                                          QColor(QStringLiteral("#FFFFFF")), kButtonIconPixels));
+                                          Theme::palette().onPrimary, kButtonIconPixels));
     m_startButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
     m_startButton->setCursor(Qt::PointingHandCursor);
     connect(m_startButton, &QPushButton::clicked, this, [this] {
@@ -588,22 +768,176 @@ void MainWindow::buildUi()
             onStartClicked();
     });
 
-    // m_stopButton 保留指针但**不再加入布局**：XrayProcess 的停止仍要走
-    // onStopClicked()，留着它是为了让 setRunningState() 的现有调用点不用改。
-    // 隐藏它，避免出现两个（一个可见一个隐藏的）按钮。
-    m_stopButton = new QPushButton(QStringLiteral("断开"));
-    m_stopButton->setVisible(false);
-    connect(m_stopButton, &QPushButton::clicked, this, &MainWindow::onStopClicked);
+    // 断开动作由同一颗按钮触发：不再保留第二个（隐藏的）停止按钮，
+    // 避免"界面上一个按钮、代码里两个按钮"的双入口。
 
-    // ---- [页 0] 抽屉里的「概览」内容 ----
-    // 只有这一页内容留在抽屉里。抽屉是主界面的地图详情面板（可上拉看细节），
-    // 它装的是"当前节点的摘要 + 协议/地址/传输"，而不是别的功能页。
+    // ---- 抽屉内容：概览 + 节点快捷切换两页 ----
+    // 概览是"看"的页；快捷切换是点击折叠态节点块后临时打开的"换"的页。
+    // 两页都在抽屉里，节点 / 日志 / 设置仍是独立整页。
     m_sheet->setContentWidget(buildSheetOverview());
+    m_sheet->setContentWidget(buildQuickSwitchPage());
+    // 详情页由抽屉自己创建，这里只负责“装进内容栈”：
+    // 此时 0=概览、1=快捷切换，详情页必然是索引 2（顺序不能被打乱）。
+    m_sheet->ensureDetailPageInstalled();
+
+    // 折叠态「节点 + 协议」块点击 → 展开快捷切换。
+    connect(m_sheet, &BottomSheet::summaryNodeClicked, this, &MainWindow::showQuickSwitch);
+
+    // 折叠态「连接 IP」块点击 → 展开到 Half 并回到概览页。
+    connect(m_sheet, &BottomSheet::summaryIpBlockClicked, this, [this] {
+        if (!m_sheet)
+            return;
+        if (m_sheet->snap() == BottomSheet::Snap::Collapsed)
+            m_sheet->setSnap(BottomSheet::Snap::Half, true);
+        m_sheet->showMainExpanded();
+    });
+    // 展开态大型 IP 栏点击 → 打开 IP 详情页（折叠态先展开）。
+    connect(m_sheet, &BottomSheet::ipBarClicked, this, [this] {
+        if (!m_sheet)
+            return;
+        if (m_sheet->snap() == BottomSheet::Snap::Collapsed)
+            m_sheet->setSnap(BottomSheet::Snap::Half, true);
+        m_sheet->showIpDetail();
+    });
+    // 线路测试与跳点连线：RouteProbe 只负责跳点，逐跳地理由独立的
+    // IpGeoLookup 顺序补全（不能与节点地理共用，见 m_hopGeo 的说明）。
+    m_routeProbe = new RouteProbe(this);
+    m_hopGeo = new IpGeoLookup(this);
+    connect(m_sheet, &BottomSheet::routeTestRequested, this, &MainWindow::startRouteTest);
+    connect(m_sheet, &BottomSheet::showHopRouteChanged, this, [this](bool enabled) {
+        if (!m_map)
+            return;
+        if (enabled) {
+            // 没有可用跳点（未测 / 无应答 / 地理全失败）时不画线，
+            // 并把开关退回关态 —— 否则用户会看到一个“开着却什么都没变”的开关。
+            if (!applyHopRouteToMap()) {
+                if (m_sheet) {
+                    m_sheet->setShowHopRoute(false);
+                    m_sheet->setRouteStatus(QStringLiteral("尚无可用跳点数据，请先测试当前线路"),
+                                            false);
+                }
+            }
+        } else {
+            // 关闭跳点线路后由 MapView 恢复默认的「本机 → 节点」弧线。
+            m_map->setShowHopRoute(false);
+        }
+    });
+    connect(m_routeProbe, &RouteProbe::finished, this,
+            [this](const QVector<RouteProbe::Hop> &hops, bool truncated) {
+                const bool connectedNow = m_insightConnected && m_connected && m_conn
+                                          && m_conn->state() == ConnectionController::State::Connected;
+                // 旧连接 / 旧一次测试的结果直接丢弃。
+                if (!connectedNow || m_routeProbeGeneration != m_routeGeneration)
+                    return;
+
+                m_routeTestBusy = false;
+                if (hops.isEmpty()) {
+                    m_hopDisplays.clear();
+                    m_hopGeoIndex = 0;
+                    m_hopCountText = QStringLiteral("—");
+                    if (m_sheet) {
+                        m_sheet->setRouteTestBusy(false);
+                        m_sheet->setRouteStatus(QStringLiteral("未获得跳点（目标可能屏蔽探测）"),
+                                                true);
+                    }
+                    if (m_map) {
+                        m_map->setRouteHops({});
+                        m_map->setShowHopRoute(false);
+                    }
+                    refreshIpPresentation();
+                    appendLog(QStringLiteral("线路测试未获得跳点（目标可能屏蔽探测）"));
+                    return;
+                }
+
+                m_routeTruncated = truncated;
+                m_hopDisplays.clear();
+                m_hopGeoIndex = 0;
+                int maxTtl = 0;
+                for (const RouteProbe::Hop &hop : hops) {
+                    HopDisplay display;
+                    display.ttl = hop.ttl;
+                    display.address = hop.address;
+                    display.hasReply = hop.hasReply;
+                    if (hop.hasReply) {
+                        display.rttText = hop.rttMs >= 0
+                                              ? QStringLiteral("%1 ms").arg(hop.rttMs)
+                                              : QStringLiteral("—");
+                        // 有应答但没有地址：没有可查询的目标，归属地只能留“未知”。
+                        if (hop.address.isEmpty())
+                            display.location = QStringLiteral("未知");
+                    } else {
+                        display.location = QStringLiteral("无应答");
+                        display.rttText = QStringLiteral("—");
+                    }
+                    maxTtl = qMax(maxTtl, hop.ttl);
+                    m_hopDisplays.append(display);
+                }
+
+                // 跳数用真实 TTL 的最大值；工具输出缺少 TTL 时退回条数，
+                // 绝不把 0 展示成“0 跳”。
+                const int hopCount = maxTtl > 0 ? maxTtl : hops.size();
+                m_hopCountText = QStringLiteral("%1 跳").arg(hopCount);
+                if (truncated)
+                    appendLog(QStringLiteral("线路测试结果可能不完整（超时）"));
+                refreshIpPresentation();
+
+                // 地理查询是顺序的：先定位第一个应答跳。
+                if (m_sheet)
+                    m_sheet->setRouteTestBusy(true);
+                resolveNextHopGeo();
+            });
+    connect(m_routeProbe, &RouteProbe::failed, this, [this](const QString &reason) {
+        const bool connectedNow = m_insightConnected && m_connected && m_conn
+                                  && m_conn->state() == ConnectionController::State::Connected;
+        if (!connectedNow || m_routeProbeGeneration != m_routeGeneration)
+            return;
+
+        m_routeTestBusy = false;
+        m_hopDisplays.clear();
+        m_hopGeoIndex = 0;
+        m_hopCountText = QStringLiteral("—");
+        if (m_sheet) {
+            m_sheet->setRouteTestBusy(false);
+            m_sheet->setRouteStatus(reason, true);
+        }
+        if (m_map) {
+            m_map->setRouteHops({});
+            m_map->setShowHopRoute(false);
+        }
+        refreshIpPresentation();
+        appendLog(QStringLiteral("线路测试失败：%1").arg(reason));
+    });
+    connect(m_hopGeo, &IpGeoLookup::finished, this,
+            [this](const IpGeoLookup::GeoInfo &info) {
+                const bool connectedNow = m_insightConnected && m_connected && m_conn
+                                          && m_conn->state() == ConnectionController::State::Connected;
+                if (!connectedNow || m_hopGeoGeneration != m_routeGeneration)
+                    return;
+
+                if (m_hopGeoIndex >= 0 && m_hopGeoIndex < m_hopDisplays.size()) {
+                    HopDisplay &hop = m_hopDisplays[m_hopGeoIndex];
+                    if (info.ok) {
+                        hop.geoOk = true;
+                        hop.lon = info.lon;
+                        hop.lat = info.lat;
+                        QString location = joinNonEmpty({info.city, info.region, info.country});
+                        if (location.isEmpty())
+                            location = info.countryCode.isEmpty() ? QStringLiteral("未知")
+                                                                  : info.countryCode;
+                        hop.location = location;
+                    } else {
+                        hop.geoOk = false;
+                        hop.location = QStringLiteral("未知");
+                    }
+                }
+                ++m_hopGeoIndex;
+                resolveNextHopGeo();
+            });
 
     // 抽屉的**初始档位**只在这里给一次（Half = 宿主高的 40%）。
     //
     // 为什么初始给 Half 而不是 Collapsed（96px）：
-    //   96px 只能放下一行摘要 + 按钮，用户开屏看不到"协议 / 地址 / 传输"，
+    //   96px 只能放下一行摘要 + 按钮，用户开屏看不到展开态的双列卡片，
     //   会以为抽屉里是空的；而 Half 正好露出概览的全部内容，同时地图还剩 60%
     //   —— "地图是背景"的关系不变。
     // 为什么初始不给 Expanded（88%）：那会把地图压成一条缝，
@@ -627,6 +961,7 @@ void MainWindow::buildUi()
     m_pageStack->addWidget(wrapFullPage(m_settingsPage));
     connect(m_settingsPage, &SettingsPage::mapOpacityChanged, this, &MainWindow::setMapOpacity);
     connect(m_settingsPage, &SettingsPage::uiOpacityChanged, this, &MainWindow::setUiOpacity);
+    connect(m_settingsPage, &SettingsPage::themeModeChanged, this, &MainWindow::setThemeMode);
     connect(m_settingsPage, &SettingsPage::accentColorChanged, this, &MainWindow::setAccentColor);
     connect(m_settingsPage, &SettingsPage::wallpaperPicked, this, &MainWindow::setWallpaper);
     connect(m_settingsPage, &SettingsPage::wallpaperCleared, this, [this] { setWallpaper(QString()); });
@@ -636,8 +971,6 @@ void MainWindow::buildUi()
         s.setCorePath(p);
         s.save();
         appendLog(QStringLiteral("内核路径：%1").arg(p));
-        // 抽屉概览的「内核」那一行要跟着变（否则选了内核、那一行还写着"未选择"）。
-        updateSheetDetail(currentProfile());
     });
 
     // —— 端口 / 定位方式 ——
@@ -681,73 +1014,16 @@ void MainWindow::buildUi()
         statusBar()->showMessage(QStringLiteral("GeoIP 库更新暂未实现"), 5000);
     });
 
-    // 抽屉内容区现在**只有一页**（主界面概览），索引恒为 0。
-    // 上一版的 m_contentStack（= m_sheet->contentStack()）是"抽屉里装四页"的产物，
-    // 前提没了就不该留着这个成员 —— 留着会让人以为"切页还要同步抽屉内容"。
+    // 抽屉内容区：0=概览、1=快捷切换、2=IP 详情（由 ensureDetailPageInstalled 安装）。
     // 这次显式写 setContentIndex(0) 只是把"初始停在第 0 页"写进代码，
     // 不依赖 QStackedWidget 的默认值。
     m_sheet->setContentIndex(0);
 
-    // ---- 把「连接 / 断开」放进折叠态摘要行右侧 ----
+    // ---- 把「连接 / 断开」放进折叠态第四块 ----
     // 用户明确要求"连接节点放在地图下面那个抽屉那里"，所以不再放顶部条。
     auto *actionLayout = static_cast<QHBoxLayout *>(m_sheet->actionHost()->layout());
     m_startButton->setParent(m_sheet->actionHost());
-    m_stopButton->setParent(m_sheet->actionHost());
-    // 单按钮：只加 m_startButton（m_stopButton 已隐藏，仅作内部信号源）
     actionLayout->addWidget(m_startButton);
-
-    // ---- 顶部浮动信息卡（Proton VPN 风格）----
-    // 用户反馈："地图顶端太空了"。
-    //   地图是等比墨卡托，顶端必然是极区洋面，无论怎么调都有大片留白。
-    //   Proton 的做法是在这块留白上浮一张半透明卡片，既填了视觉空洞，
-    //   又把"现在连的是谁"放在视线第一落点。
-    auto *topCard = new QWidget;
-    topCard->setObjectName(QStringLiteral("mapTopCard"));
-    topCard->setAttribute(Qt::WA_StyledBackground, true);
-    auto *cardLayout = new QVBoxLayout(topCard);
-    cardLayout->setContentsMargins(16, 12, 16, 12);
-    // 间距 3 → 4（F6，UI-STYLE.md §1.6 / §2.2）。3 不在 4 的倍数节奏上，
-    // 这里是三行文字（标题 / 状态 / 元信息）：3px 让"标题-副行"和"副行-元信息"
-    // 挤成一坨，读起来像一段，而不是三档信息。4px = space-1，是体系内的最小值，
-    // 既不会把 84px 高的卡片撑破（三行 15/12/11px + 2×4 仍有余量），
-    // 又能让"标题 → 副行"有一次明确的呼吸。
-    cardLayout->setSpacing(4);
-
-    m_topCardTitle = new QLabel(QStringLiteral("未连接"), topCard);
-    m_topCardTitle->setObjectName(QStringLiteral("topCardTitle"));
-    m_topCardSub = new QLabel(QStringLiteral("选择一个节点开始"), topCard);
-    m_topCardSub->setObjectName(QStringLiteral("topCardSub"));
-    m_topCardMeta = new QLabel(QStringLiteral("—"), topCard);
-    m_topCardMeta->setObjectName(QStringLiteral("topCardMeta"));
-    cardLayout->addWidget(m_topCardTitle);
-    cardLayout->addWidget(m_topCardSub);
-    cardLayout->addWidget(m_topCardMeta);
-
-    // ---- 顶卡可点 → 测当前节点的 TCP 握手延迟（用户要求"点右上角那个"）----
-    //
-    // 为什么把整个卡片做成热区，而不是加一个小按钮：
-    //   用户原话是"点一下右上角的那个" —— 他指的就是这张卡本身。在卡里再塞
-    //   一个按钮会让 84px 高的卡片更挤，而且用户还得瞄准更小的目标。
-    //   整卡可点 = 点击目标最大化，符合他描述的动作。
-    //
-    // 两个必须处理的细节：
-    //   ① 卡片里的 QLabel 默认不吃鼠标事件，但父控件的 mousePress 也会被
-    //      QLabel 截住（QLabel 不 propagate）。所以给每个 label 置
-    //      WA_TransparentForMouseEvents，让点击落到顶卡自己身上；
-    //   ② 光标改成 PointingHand，否则用户根本不知道这里能点。
-    m_topCardTitle->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_topCardSub->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    m_topCardMeta->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    topCard->setCursor(Qt::PointingHandCursor);
-    topCard->setToolTip(QStringLiteral("点一下测这个节点的延迟"));
-
-    // 用一个 installEventFilter + 复写 eventFilter 太重；顶卡是普通 QWidget，
-    // 直接给它装一个 mousePressEvent 的替代：用 QPushButton 的语义不合适
-    // （会带按钮样式），所以走 eventFilter —— 见 MainWindow::eventFilter。
-    topCard->installEventFilter(this);
-    m_topCard = topCard;
-
-    m_pane->setTopCard(topCard);
 
     // 抽屉状态变化 → 同步摘要区显示（展开时摘要仍可见，只是内容多了）。
     connect(m_sheet, &BottomSheet::snapChanged, this, [this](BottomSheet::Snap snap) {
@@ -846,6 +1122,8 @@ QWidget *MainWindow::buildSidebar()
     m_statusDot->setObjectName(QStringLiteral("statusDot"));
     m_statusDot->setFixedSize(12, 12);
     m_statusDot->setToolTip(QStringLiteral("未连接"));
+    // 浅色主题下亮绿/浅灰对比不足，QSS 用 [theme="light"] 单独给一档。
+    m_statusDot->setProperty("theme", Theme::isDark() ? "dark" : "light");
 
     auto *dotRow = new QHBoxLayout;
     dotRow->addStretch(1);
@@ -986,19 +1264,6 @@ QRegion MainWindow::roundedRegion(const QRect &rect, int radius, unsigned corner
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
-    // 顶卡：整卡可点 → 测当前节点的 TCP 握手延迟。
-    //
-    // 为什么用 eventFilter 而不是给顶卡写一个子类：
-    //   只在**一个**地方需要"点击"这一种行为，为它开一个 .h/.cpp 是过度设计；
-    //   而顶卡本身由 MainWindow 创建、生命周期也归它，过滤器就在同一处。
-    if (watched == m_topCard && event->type() == QEvent::MouseButtonRelease) {
-        auto *me = static_cast<QMouseEvent *>(event);
-        if (me->button() == Qt::LeftButton) {
-            onMeasureLatencyClicked();
-            return true;   // 吃掉：避免继续传播到地图（那会开始拖动）
-        }
-    }
-
     // 只看宿主的尺寸变化：侧栏的 overlay 几何完全由宿主 rect 决定。
     // 不监听 QEvent::Move —— 宿主是 central widget，位置恒为 (0,0)，
     // 监听它只会让这个过滤器多一条永远不会走到的分支。
@@ -1039,86 +1304,123 @@ QWidget *MainWindow::buildSheetOverview()
 {
     // 抽屉内容（**只服务主界面**）。
     //
-    // 为什么还留在抽屉里、而不是像其它三页一样升为整页：
-    //   这块内容回答的是"我现在连的是哪台机器、协议/地址/传输是什么"，
-    //   它是**地图的补充信息**，用户看地图时顺手往上一拉就能看到；
-    //   把它做成整页会让用户为了看一行地址而离开地图。所以它属于主界面，
-    //   跟着 MapPane 一起只出现在页 0。
-    //
-    // 与上一版 buildOverviewPage() 的差别只有命名与"归属"：内容一行没变，
-    // 变化在于它不再和其它三页共享索引空间（原来 contentIndex 0..3 里它排第 0）。
+    // 展开态的版式（2026-11-29 规格）：
+    //   状态行 → 双列卡片（节点 / 协议 / 速度）→ 日常操作行。
+    // 原来的六格 infoCell（协议 / 地址 / 传输 / 本地端口 / 订阅用量 / 内核）
+    // 已按规格删除：地址与归属地改由大型 IP 栏与 IP 详情页承担，
+    // 本地端口 / 订阅用量 / 内核属于设置页或折叠态摘要，不再在展开态重复。
     auto *page = new QWidget;
+    // 页面必须横向吃满抽屉内容区：否则卡片网格会缩回 sizeHint，
+    // 右侧留出一条与抽屉宽度无关的空白。
+    page->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto *layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 4, 0, 0);
-    layout->setSpacing(8);
+    layout->setSpacing(12);
 
-    // 状态行。
-    //
-    // ⚠️ 这里**不再重复显示节点名**（2026-11-28 用户反馈"抽屉里没什么东西"）：
-    //   折叠态那一条摘要（#sheetSummary）已经写了节点名与协议；展开后内容区
-    //   又把同样两行写一遍，等于"一拉开先看到一半是重复的"。
-    //   用户感受到的是"内容少"，实际原因是"重复 + 空白"。
-    //   所以内容区只保留**折叠态没有的信息**：状态、地址、传输、内核。
-    //
-    //   m_profileName 指针仍然保留（SPEC 要求 #profileName 存在，且测试按它找），
-    //   但改成**不显示**的隐藏标签 —— 直接删掉指针会让 findChild 返回空，
-    //   那是别的成员按 SPEC 写的断言会依赖的东西，不能悄悄移除。
+    // m_profileName 仍然保留（SPEC 要求 #profileName 存在，测试按它找），
+    // 但不显示 —— 折叠态摘要已经写了节点名，展开态再写一遍就是重复。
     m_profileName = makeLabel(QStringLiteral("未选择节点"), "profileName", page);
     m_profileName->setVisible(false);
+    // 状态行：GUI 测试依赖 #statusText 显示“已连接 / 已停止”。
     m_statusText = makeLabel(QStringLiteral("已停止"), "statusText", page);
 
     auto *titleRow = new QHBoxLayout;
     titleRow->setSpacing(10);
-    // 状态放最左：它是展开后这一屏唯一"会变"的东西，占最显眼的位置。
     titleRow->addWidget(m_statusText);
     titleRow->addStretch(1);
     layout->addLayout(titleRow);
 
-    // ---- 连接详情（四行；由 updateSheetDetail() 在选中/连接变化时灌值）----
-    //
-    // ⚠️ 这四行曾经是**四个永久横杠**：用字面量 "—" 造出来之后全库再无任何
-    //    setText，也没有成员指针指向它们（QA 报的缺陷 ②）。用户说"抽屉的消息
-    //    太少"，看到的就是这个 —— 不是数据没加载，是压根没接线。
-    //    现在每个值标签都留了指针，统一在 updateSheetDetail() 里更新。
-    layout->addWidget(makeInfoRow(QStringLiteral("协议"), QStringLiteral("—"), page, &m_sheetProtocol));
-    layout->addWidget(makeInfoRow(QStringLiteral("地址"), QStringLiteral("—"), page, &m_sheetAddress));
-    layout->addWidget(makeInfoRow(QStringLiteral("传输"), QStringLiteral("—"), page, &m_sheetTransport));
-    layout->addWidget(makeInfoRow(QStringLiteral("本地端口"), QStringLiteral("—"), page, &m_sheetPorts));
-    layout->addWidget(makeInfoRow(QStringLiteral("订阅用量"), QStringLiteral("—"), page, &m_sheetQuota));
-    layout->addWidget(makeInfoRow(QStringLiteral("内核"), QStringLiteral("未选择"), page, &m_sheetCore));
+    // ---- 双列卡片区：第一行 节点 / 协议；第二行 速度（右侧留空）----
+    auto *grid = new QGridLayout;
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(12);
+    grid->setColumnStretch(0, 1);
+    grid->setColumnStretch(1, 1);
+
+    // 节点卡：当前节点名 + 小字“已连接 / 未连接 / 未选择节点”。
+    auto *nodeCard = makeInfoCard(QStringLiteral("infoCardNode"), QStringLiteral("连接节点"), page);
+    auto *nodeLayout = static_cast<QVBoxLayout *>(nodeCard->layout());
+    m_cardNodeValue = makeCardValue(QStringLiteral("cardNodeValue"), nodeCard);
+    m_cardNodeSub = makeCardSub(QStringLiteral("cardNodeSub"), nodeCard,
+                                QStringLiteral("未选择节点"));
+    nodeLayout->addWidget(m_cardNodeValue);
+    nodeLayout->addWidget(m_cardNodeSub);
+    // 内容之后吃掉剩余高度：标题 / 值贴着卡片顶部往下排，
+    // 而不是被垂直居中成一条"列表行"。
+    nodeLayout->addStretch(1);
+
+    // 协议卡：协议名 + 小字 security / transport。
+    auto *protocolCard = makeInfoCard(QStringLiteral("infoCardProtocol"), QStringLiteral("连接协议"), page);
+    auto *protocolLayout = static_cast<QVBoxLayout *>(protocolCard->layout());
+    m_cardProtocolValue = makeCardValue(QStringLiteral("cardProtocolValue"), protocolCard);
+    m_cardProtocolSub = makeCardSub(QStringLiteral("cardProtocolSub"), protocolCard,
+                                    QStringLiteral("—"));
+    protocolLayout->addWidget(m_cardProtocolValue);
+    protocolLayout->addWidget(m_cardProtocolSub);
+    protocolLayout->addStretch(1);
+
+    // 速度卡：当前下行 / 上行 / 本轮峰值 + 大折线图。
+    // 比上面两张卡更高：多一行指标 + 48px 折线图，150 起步才不显拥挤。
+    auto *speedCard = makeInfoCard(QStringLiteral("infoCardSpeed"), QStringLiteral("连接速度"), page);
+    speedCard->setMinimumHeight(150);
+    auto *speedLayout = static_cast<QVBoxLayout *>(speedCard->layout());
+    auto *speedMetrics = new QHBoxLayout;
+    speedMetrics->setSpacing(24);
+    speedMetrics->addWidget(makeSpeedMetric(QStringLiteral("下行"),
+                                            QStringLiteral("cardSpeedDown"),
+                                            &m_cardSpeedDown, speedCard));
+    speedMetrics->addWidget(makeSpeedMetric(QStringLiteral("上行"),
+                                            QStringLiteral("cardSpeedUp"),
+                                            &m_cardSpeedUp, speedCard));
+    speedMetrics->addWidget(makeSpeedMetric(QStringLiteral("本轮峰值"),
+                                            QStringLiteral("cardSpeedPeak"),
+                                            &m_cardSpeedPeak, speedCard));
+    speedMetrics->addStretch(1);
+    speedLayout->addLayout(speedMetrics);
+
+    m_cardSpeedSparkline = new SpeedSparkline(speedCard);
+    m_cardSpeedSparkline->setObjectName(QStringLiteral("cardSpeedSparkline"));
+    m_cardSpeedSparkline->setMinimumHeight(48);
+    m_cardSpeedSparkline->setMaximumHeight(48);
+    m_cardSpeedSparkline->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_cardSpeedSparkline->setAccentColor(QColor(m_accentColor));
+    speedLayout->addWidget(m_cardSpeedSparkline);
+    // 折线图之下不再拉伸：指标与曲线整体贴顶，多余高度留在卡片底部。
+    speedLayout->addStretch(1);
+
+    grid->addWidget(nodeCard, 0, 0);
+    grid->addWidget(protocolCard, 0, 1);
+    grid->addWidget(speedCard, 1, 0);
+    layout->addLayout(grid);
 
     // ---- 日常操作行（2026-11-28 用户反馈"常用操作都分开了"）----
-    //
-    // 目标：**主界面能独立完成日常动作**，不必为了连一次节点先去别的页。
-    // 用户原话是"常用操作都分开了"——他的日常是：连、导入订阅、加一个节点。
-    // 这三件事都该在这里；批量整理（分组、多选删除、刷新订阅）才去节点页。
-    //
-    // 删掉了原来的「选择内核…」：
-    //   @qa 与 @仓库管理 各自查过代码，抽屉这个入口调 onPickCoreClicked()、
-    //   设置页那个走 SettingsPage::corePathChanged，**两条最终都落到
-    //   同一个 Settings::setCorePath() 并落盘** —— 不存在"临时切换"这回事。
-    //   同一个持久化设置开两个入口，是用户说的"分开了"的一部分。
-    //   内核路径是**配置**，归设置页；这里让位给"新增节点"这种高频动作。
+    // 日常三件事：连、导入订阅、加一个节点；批量整理才去节点页。
     auto *buttonRow = new QHBoxLayout;
     buttonRow->setSpacing(8);
 
-    auto *importButton = new QPushButton(QStringLiteral("导入订阅…"), page);
+    auto *importButton = new QPushButton(page);
     importButton->setObjectName(QStringLiteral("sheetImportButton"));
-    importButton->setToolTip(QStringLiteral("粘贴机场订阅链接，或直接粘贴分享链接"));
-    importButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/refresh.svg"),
-                                         QColor(QStringLiteral("#A2A6B2")), kButtonIconPixels));
-    importButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
+    importButton->setText(QString());
+    importButton->setToolTip(QStringLiteral("导入订阅：粘贴机场订阅链接，或直接粘贴分享链接"));
+    importButton->setProperty("iconOnly", true);
+    importButton->setFixedSize(40, 40);
+    importButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/download.svg"),
+                                         Theme::palette().onPrimaryContainer, 20));
+    importButton->setIconSize(QSize(20, 20));
     connect(importButton, &QPushButton::clicked, this, &MainWindow::onImportSubscriptionClicked);
 
     // 「新增节点」复用节点页的同一个动作（ProfilesPage::onAddClicked 走
     // 本类已有的信号），而不是在这里再写一遍粘贴-解析-落库 —— 那会变成
     // 第二条导入链路，两边的错误提示迟早不一致。
-    auto *addButton = new QPushButton(QStringLiteral("新增节点…"), page);
+    auto *addButton = new QPushButton(page);
     addButton->setObjectName(QStringLiteral("sheetAddNodeButton"));
-    addButton->setToolTip(QStringLiteral("粘贴一条（或多条）分享链接，加入「手动添加」"));
+    addButton->setText(QString());
+    addButton->setToolTip(QStringLiteral("新增节点：粘贴一条（或多条）分享链接，加入「手动添加」"));
+    addButton->setProperty("iconOnly", true);
+    addButton->setFixedSize(40, 40);
     addButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/plus.svg"),
-                                      QColor(QStringLiteral("#A2A6B2")), kButtonIconPixels));
-    addButton->setIconSize(QSize(kButtonIconPixels, kButtonIconPixels));
+                                      Theme::palette().onPrimaryContainer, 20));
+    addButton->setIconSize(QSize(20, 20));
     connect(addButton, &QPushButton::clicked, this, [this] {
         // 转给节点页执行：它是"新增"这件事的唯一实现点。
         if (m_profilesPage != nullptr)
@@ -1132,6 +1434,187 @@ QWidget *MainWindow::buildSheetOverview()
 
     layout->addStretch(1);
     return page;
+}
+
+QWidget *MainWindow::buildQuickSwitchPage()
+{
+    // 抽屉内容区第 1 页：点折叠态「节点 + 协议」块后展开。
+    //
+    // 这一页只做一件事：**换一条节点**。所以它只有搜索框 + 节点列表，
+    // 没有导入 / 删除 / 分组整理 —— 那些是节点整页的职责。
+    // 选中即调用 ProfilesPage::selectProfile()，复用窗口唯一的选中链路，
+    // 保证摘要、IP 块、卡片、地图全部同步（不在这里手写第二套更新）。
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 4, 0, 0);
+    layout->setSpacing(10);
+
+    auto *head = new QHBoxLayout;
+    head->setSpacing(8);
+    auto *title = new QLabel(QStringLiteral("节点快捷切换"), page);
+    title->setObjectName(QStringLiteral("quickSwitchTitle"));
+    head->addWidget(title);
+    head->addStretch(1);
+
+    auto *backButton = new QPushButton(page);
+    backButton->setObjectName(QStringLiteral("quickSwitchBack"));
+    backButton->setText(QString());
+    backButton->setToolTip(QStringLiteral("返回概览"));
+    backButton->setProperty("iconOnly", true);
+    backButton->setFixedSize(40, 40);
+    backButton->setCursor(Qt::PointingHandCursor);
+    backButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/arrow-back.svg"),
+                                       Theme::palette().onSurfaceVariant, 20));
+    backButton->setIconSize(QSize(20, 20));
+    connect(backButton, &QPushButton::clicked, this, [this] {
+        if (m_sheet)
+            m_sheet->setContentIndex(0);
+    });
+    head->addWidget(backButton);
+    layout->addLayout(head);
+
+    auto *searchRow = new QHBoxLayout;
+    searchRow->setSpacing(8);
+    m_quickSwitchSearch = new QLineEdit(page);
+    m_quickSwitchSearch->setObjectName(QStringLiteral("quickSwitchSearch"));
+    m_quickSwitchSearch->setPlaceholderText(QStringLiteral("搜索节点 / 服务器…"));
+    m_quickSwitchSearch->setClearButtonEnabled(true);
+    connect(m_quickSwitchSearch, &QLineEdit::textChanged, this,
+            [this](const QString &) { rebuildQuickSwitchList(); });
+    searchRow->addWidget(m_quickSwitchSearch, 1);
+
+    m_quickSwitchCount = new QLabel(page);
+    m_quickSwitchCount->setObjectName(QStringLiteral("quickSwitchCount"));
+    m_quickSwitchCount->setMinimumWidth(52);
+    m_quickSwitchCount->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    searchRow->addWidget(m_quickSwitchCount);
+    layout->addLayout(searchRow);
+
+    m_quickSwitchList = new QListWidget(page);
+    m_quickSwitchList->setObjectName(QStringLiteral("quickSwitchList"));
+    m_quickSwitchList->setFrameShape(QFrame::NoFrame);
+    m_quickSwitchList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_quickSwitchList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_quickSwitchList->setMinimumHeight(150);
+    connect(m_quickSwitchList, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem *item) {
+                if (!item || !(item->flags() & Qt::ItemIsEnabled))
+                    return;
+                const QString id = item->data(Qt::UserRole).toString();
+                if (id.isEmpty())
+                    return;
+                // 先让节点页同步选中态（它按 id 记忆，过滤中也能对齐），
+                // 再走窗口的统一回调更新主界面所有展示位。
+                if (m_profilesPage)
+                    m_profilesPage->selectProfile(id);
+                onProfileSelected(id);
+            });
+    // 键盘用户：回车 / 双击同样能切换。
+    connect(m_quickSwitchList, &QListWidget::itemActivated, this,
+            [this](QListWidgetItem *item) {
+                if (!item || !(item->flags() & Qt::ItemIsEnabled))
+                    return;
+                const QString id = item->data(Qt::UserRole).toString();
+                if (!id.isEmpty())
+                    onProfileSelected(id);
+            });
+    layout->addWidget(m_quickSwitchList, 1);
+
+    m_quickSwitchEmpty = new QLabel(
+        QStringLiteral("还没有节点。\n先到「节点」页导入订阅或新增一条分享链接。"), page);
+    m_quickSwitchEmpty->setObjectName(QStringLiteral("quickSwitchEmpty"));
+    m_quickSwitchEmpty->setAlignment(Qt::AlignCenter);
+    m_quickSwitchEmpty->setWordWrap(true);
+    layout->addWidget(m_quickSwitchEmpty, 1);
+
+    return page;
+}
+
+void MainWindow::rebuildQuickSwitchList()
+{
+    if (!m_quickSwitchList || !m_store)
+        return;
+
+    const QString needle = m_quickSwitchSearch ? m_quickSwitchSearch->text().trimmed() : QString();
+    const QVector<Profile> profiles = m_store->profiles();
+    int shown = 0;
+
+    {
+        // 重建期间不发任何信号：itemClicked 只在用户真的点时才触发，
+        // 这里 clear/add 属于程序行为，不需要也不该惊动选中链路。
+        const QSignalBlocker blocker(m_quickSwitchList);
+        m_quickSwitchList->clear();
+
+        for (const Profile &p : profiles) {
+            if (!needle.isEmpty()
+                && !p.name.contains(needle, Qt::CaseInsensitive)
+                && !p.server.contains(needle, Qt::CaseInsensitive)) {
+                continue;
+            }
+
+            auto *item = new QListWidgetItem(
+                QStringLiteral("%1    ·    %2").arg(p.name, protocolDisplayName(p.protocol)),
+                m_quickSwitchList);
+            item->setData(Qt::UserRole, p.id);
+            item->setToolTip(QStringLiteral("%1:%2").arg(p.server).arg(p.port));
+            if (!isKernelSupported(p.protocol)) {
+                item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
+                item->setToolTip(QStringLiteral("%1（内核不支持该协议）")
+                                     .arg(QStringLiteral("%1:%2").arg(p.server).arg(p.port)));
+            }
+            ++shown;
+        }
+
+        m_quickSwitchList->setVisible(shown > 0);
+        m_quickSwitchEmpty->setVisible(shown == 0);
+    }
+
+    if (m_quickSwitchCount) {
+        m_quickSwitchCount->setText(needle.isEmpty()
+                                        ? QStringLiteral("%1 个").arg(shown)
+                                        : QStringLiteral("%1/%2").arg(shown).arg(profiles.size()));
+    }
+
+    syncQuickSwitchSelection();
+}
+
+void MainWindow::syncQuickSwitchSelection()
+{
+    if (!m_quickSwitchList)
+        return;
+
+    // 只更新加粗与当前行，不重建列表 —— 否则用户在节点页切换时，
+    // 抽屉里的滚动位置会被无谓地重置。
+    const QSignalBlocker blocker(m_quickSwitchList);
+    for (int i = 0; i < m_quickSwitchList->count(); ++i) {
+        QListWidgetItem *item = m_quickSwitchList->item(i);
+        const bool current = item->data(Qt::UserRole).toString() == m_selectedProfileId;
+        QFont font = item->font();
+        if (font.bold() != current) {
+            font.setBold(current);
+            item->setFont(font);
+        }
+        if (current)
+            m_quickSwitchList->setCurrentItem(item);
+    }
+}
+
+void MainWindow::showQuickSwitch()
+{
+    if (!m_sheet)
+        return;
+
+    rebuildQuickSwitchList();
+    m_sheet->setContentIndex(1);
+    // 折叠态点击节点块 → 必须真的"展开"快捷切换界面；
+    // 已经是半开 / 全开时不再打断用户当前高度。
+    if (m_sheet->snap() == BottomSheet::Snap::Collapsed)
+        m_sheet->setSnap(BottomSheet::Snap::Half, true);
+
+    if (m_quickSwitchSearch) {
+        m_quickSwitchSearch->setFocus(Qt::OtherFocusReason);
+        m_quickSwitchSearch->selectAll();
+    }
 }
 
 QWidget *MainWindow::wrapFullPage(QWidget *content)
@@ -1169,7 +1652,8 @@ QWidget *MainWindow::wrapFullPage(QWidget *content)
     m_pageSurfaces.append(outer);
 
     auto *outerLayout = new QVBoxLayout(outer);
-    outerLayout->setContentsMargins(kSidebarMarginLeft + kSidebarWidth + kSidebarGap,
+    outerLayout->setContentsMargins(kSidebarMarginLeft + kSidebarWidth + kSidebarGap
+                                        + kPageMarginLeft,
                                     kPageMarginTop,
                                     kPageMarginRight,
                                     kPageMarginBottom);
@@ -1195,7 +1679,7 @@ QWidget *MainWindow::buildProfilesPage()
     //     一律通过信号回到窗口 —— 这样"导入"永远只有一条实现。
     m_profilesPage = new ProfilesPage;
 
-    // 选中节点变化 → 抽屉摘要 / 顶部卡片 / 地图标记同步（原构造函数里的 lambda）。
+    // 选中节点变化 → 抽屉摘要 / 卡片 / 地图标记同步（原构造函数里的 lambda）。
     connect(m_profilesPage, &ProfilesPage::profileSelectionChanged,
             this, &MainWindow::onProfileSelected);
     // 节点页的「导入订阅」按钮：复用窗口的导入流程（弹框 / 解析 / 落库 / 流量条）。
@@ -1254,16 +1738,23 @@ QWidget *MainWindow::buildLogPage()
     //      而且是这个页面唯一的检索手段 —— 出问题时用户第一件事就是搜关键字。
     auto *page = new QWidget;
     auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(0, 4, 0, 0);
-    layout->setSpacing(8);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(14);
 
     auto *topRow = new QHBoxLayout;
     topRow->setSpacing(12);
     topRow->addWidget(makeLabel(QStringLiteral("日志"), "pageTitle", page));
     topRow->addStretch(1);
     // 清空按钮：日志是持续追加的，用户搜完想回到"全部"却不想手动删字。
-    auto *clearButton = new QPushButton(QStringLiteral("清空"), page);
-    clearButton->setToolTip(QStringLiteral("清空当前日志（不影响已写入的日志文件）"));
+    auto *clearButton = new QPushButton(page);
+    clearButton->setObjectName(QStringLiteral("logClearButton"));
+    clearButton->setText(QString());
+    clearButton->setToolTip(QStringLiteral("清空当前日志"));
+    clearButton->setProperty("iconOnly", true);
+    clearButton->setFixedSize(40, 40);
+    clearButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/trash.svg"),
+                                        Theme::palette().onSurfaceVariant, 20));
+    clearButton->setIconSize(QSize(20, 20));
     connect(clearButton, &QPushButton::clicked, this, [this] {
         // 清空**两份**：全量行与视图。只清视图的话，下一次 rebuildLogView()
         // （比如用户改一下过滤词）会把刚清掉的日志又全倒回来 ——
@@ -1272,7 +1763,15 @@ QWidget *MainWindow::buildLogPage()
         rebuildLogView();
     });
     topRow->addWidget(clearButton);
-    layout->addLayout(topRow);
+
+    // 页头：标题 + 一句说明（Material 3 页面的 supporting text）。
+    auto *header = new QVBoxLayout;
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(2);
+    header->addLayout(topRow);
+    header->addWidget(makeLabel(QStringLiteral("内核输出与连接事件，按时间顺序追加。"),
+                                "pageSubtitle", page));
+    layout->addLayout(header);
 
     // 过滤行：输入框 + 右侧命中计数（与节点页的 N/M 同一套读法）。
     auto *filterRow = new QHBoxLayout;
@@ -1296,12 +1795,8 @@ QWidget *MainWindow::buildLogPage()
     m_logCountLabel->setMinimumWidth(72);
     m_logCountLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_logCountLabel->setToolTip(QStringLiteral("显示行数 / 总行数"));
-    // 控件级样式补色，理由同 #profileCount：app.qss 不在本任务的写权限内，
-    // 而 QLabel 没有兜底通用规则，不加会落到调色板默认色（比正文还亮）。
-    // 色值取 app.qss 已有的 text-tertiary #8A8F9E，不新造色。
-    m_logCountLabel->setStyleSheet(QStringLiteral(
-        "QLabel#logCount { color: #8A8F9E; font-size: 12px;"
-        " font-family: \"JetBrains Mono\", \"Fira Code\", \"DejaVu Sans Mono\", monospace; }"));
+    // 颜色与等宽字体由 app.qss 的 QLabel#logCount 统一给（跟随主题），
+    // 不再写控件级样式表 —— 那会屏蔽主题切换。
     filterRow->addWidget(m_logCountLabel);
     layout->addLayout(filterRow);
 
@@ -1313,7 +1808,58 @@ QWidget *MainWindow::buildLogPage()
     m_logView->setMaximumBlockCount(kMaxLogLines);
     // 字族由 app.qss 的 QPlainTextEdit#logView 统一给（等宽）；
     // 这里只把"行距不要太挤"交给 QSS 的 padding，不在这里造第二套样式。
-    layout->addWidget(m_logView, 1);
+
+    // 空状态：日志页在"刚启动 / 清空 / 过滤无命中"时会是一整块深色空白。
+    // 空白本身不传递任何信息（用户分不清"没日志"还是"界面坏了"），
+    // 所以这里放一个与节点页同源的空状态，给出"日志从哪来"的解释。
+    m_logStage = new QStackedWidget(page);
+    m_logStage->setObjectName(QStringLiteral("logStage"));
+    m_logStage->addWidget(m_logView);
+
+    auto *empty = new QWidget(m_logStage);
+    empty->setObjectName(QStringLiteral("emptyState"));
+    auto *emptyLayout = new QVBoxLayout(empty);
+    emptyLayout->setContentsMargins(32, 32, 32, 32);
+    emptyLayout->setSpacing(8);
+    emptyLayout->addStretch(1);
+
+    auto *emptyIcon = new QLabel(empty);
+    emptyIcon->setObjectName(QStringLiteral("emptyStateIcon"));
+    emptyIcon->setAlignment(Qt::AlignCenter);
+    m_logEmptyIcon = emptyIcon;
+    emptyIcon->setPixmap(makeThemedIcon(QStringLiteral(":/icons/log.svg"),
+                                        Theme::palette().textTertiary, 44)
+                             .pixmap(44, 44));
+    emptyLayout->addWidget(emptyIcon);
+
+    m_logEmptyTitle = new QLabel(empty);
+    m_logEmptyTitle->setObjectName(QStringLiteral("emptyStateTitle"));
+    m_logEmptyTitle->setAlignment(Qt::AlignCenter);
+    emptyLayout->addWidget(m_logEmptyTitle);
+
+    m_logEmptyHint = new QLabel(empty);
+    m_logEmptyHint->setObjectName(QStringLiteral("emptyStateHint"));
+    m_logEmptyHint->setAlignment(Qt::AlignCenter);
+    m_logEmptyHint->setWordWrap(true);
+    m_logEmptyHint->setMaximumWidth(360);
+    m_logEmptyHint->setMinimumWidth(200);
+    // 同节点页：addWidget 带 Qt::AlignHCenter 会让布局按单行高度分配，
+    // wordWrap 的第二行与第一行重叠。用 HBox + 两侧 stretch 居中。
+    auto *hintRow = new QHBoxLayout;
+    hintRow->setContentsMargins(0, 0, 0, 0);
+    hintRow->setSpacing(0);
+    hintRow->addStretch(1);
+    hintRow->addWidget(m_logEmptyHint, 0);
+    hintRow->addStretch(1);
+    emptyLayout->addLayout(hintRow);
+    emptyLayout->addStretch(1);
+
+    m_logStage->addWidget(empty);
+    layout->addWidget(m_logStage, 1);
+
+    // 首帧判定一次：启动阶段若一条日志都还没写，直接显示空状态；
+    // 之后由 appendLogToView() / rebuildLogView() 维护。
+    updateLogEmptyState();
 
     return page;
 }
@@ -1360,6 +1906,7 @@ void MainWindow::appendLogToView(const QString &line)
     m_logView->appendPlainText(line);
     if (atBottom)
         bar->setValue(bar->maximum());
+    updateLogEmptyState();
 }
 
 void MainWindow::rebuildLogView()
@@ -1387,6 +1934,44 @@ void MainWindow::rebuildLogView()
                                      ? QString()
                                      : QStringLiteral("%1/%2").arg(visible.size()).arg(m_logLines.size()));
     }
+
+    updateLogEmptyState();
+}
+
+void MainWindow::updateLogEmptyState()
+{
+    if (!m_logStage || !m_logView)
+        return;
+
+    // document()->isEmpty() 比 "visible.isEmpty()" 更可靠：
+    // 清空、过滤、追加三条路径最终都会落到文档内容上，这里只认最终事实。
+    const bool hasText = !m_logView->document()->isEmpty();
+    if (hasText) {
+        if (m_logStage->currentIndex() != 0)
+            m_logStage->setCurrentIndex(0);
+        return;
+    }
+
+    // 两种"空"要分开说：本来就没有日志 vs 过滤把日志全滤掉了。
+    //
+    // 只有「库里确实有日志，且过滤词非空」才是"没有匹配"；
+    // 其余一律是"暂无日志"。反例（QA 指出）：用户点「清空」时搜索框里的词
+    // 不会被清掉，若只看 m_logFilter，清空后会误报"没有匹配的日志" ——
+    // 实际是没有日志，不是没匹配上。
+    if (m_logLines.isEmpty() || m_logFilter.isEmpty()) {
+        if (m_logEmptyTitle)
+            m_logEmptyTitle->setText(QStringLiteral("暂无日志"));
+        if (m_logEmptyHint)
+            m_logEmptyHint->setText(QStringLiteral("连接节点或导入订阅后，内核输出会显示在这里。"));
+    } else {
+        if (m_logEmptyTitle)
+            m_logEmptyTitle->setText(QStringLiteral("没有匹配的日志"));
+        if (m_logEmptyHint)
+            m_logEmptyHint->setText(QStringLiteral("当前过滤条件没有命中任何一行，清空过滤词即可查看全部。"));
+    }
+
+    if (m_logStage->currentIndex() != 1)
+        m_logStage->setCurrentIndex(1);
 }
 
 void MainWindow::showPage(int pageIndex)
@@ -1433,10 +2018,8 @@ void MainWindow::showPage(int pageIndex)
     //    onOpenSettings 里各写一遍，从齿轮进设置页的那条路径就漏了 —— 这正是
     //    上一轮修过的 bug。新增页面/入口时请调 showPage，不要自己 setMapVisible。
     const bool onMapPage = (page == kOverviewPageIndex);
-    if (m_pane) {
+    if (m_pane)
         m_pane->setMapVisible(onMapPage);
-        m_pane->setTopCardVisible(onMapPage);   // 顶部卡片挂在 MapPane 上，得单独带
-    }
 
     // ④ 从别的页面回到地图页后，把用户设置的地图透明度补回去
     //    （MapPane 的淡入动画会把它落到 1.0，见实现处的说明）。
@@ -1536,7 +2119,7 @@ void MainWindow::applyUiOpacity()
     // 踩过的坑（实测确认）：控件级 setStyleSheet 的优先级高于
     // qApp->setStyleSheet()，而且它只对**该控件子树**生效 —— 一旦给 m_host
     // 灌一份只含 `QWidget#sidebar{...}` 的样式表，宿主子树里所有依赖
-    // app.qss 的规则（#mapTopCard / #primaryButton 渐变 / #navList::item:selected
+    // app.qss 的规则（#primaryButton 渐变 / #navList::item:selected
     // 等）全部失效。症状是"换色和透明度都不生效、卡片完全透明"，
     // 因为 Qt 会认为该子树已有自己的样式表就不再从 app 级继承那些规则。
     //
@@ -1548,9 +2131,13 @@ void MainWindow::applyUiOpacity()
     // 因此不会像 setStyleSheet 那样把 app.qss 的规则整片屏蔽掉。
     // 前提：侧栏自身设了 WA_StyledBackground（QSS 的 background-color 才会生效），
     //       这里我们改为让 QSS 保持"不设底色"，由 palette 提供 Window 色。
+    // 底板颜色跟随主题（深色 #12151A / 浅色 #FFFFFF），alpha 由 uiOpacity 决定。
+    const Theme::Palette &theme = Theme::palette();
     if (m_sidebar) {
+        QColor sidebarColor = theme.sidebar;
+        sidebarColor.setAlpha(alpha);
         QPalette pal = m_sidebar->palette();
-        pal.setColor(QPalette::Window, QColor(16, 17, 22, alpha));
+        pal.setColor(QPalette::Window, sidebarColor);
         m_sidebar->setPalette(pal);
         m_sidebar->setAutoFillBackground(true);
         m_sidebar->update();
@@ -1562,19 +2149,18 @@ void MainWindow::applyUiOpacity()
 
     // 非地图页（页 1..3）的整页底板：同样走 palette，理由见 wrapFullPage()。
     //
-    // 色值 #0C0D12 比侧栏的 #101116 **暗一档**（12,13,18 vs 16,17,22），这是有意的：
+    // 整页底板色也来自主题（深色 #0B0D11 / 浅色 #F7F9FC），比侧栏暗一档：
     //   · 侧栏是"浮在最上层的 chrome"，页面是"内容井"，暗的井 + 亮的浮层
     //     是桌面软件的通行层级（VS Code / Figma 都是这个方向）；
     //   · 若两者同色，侧栏浮在整页上时只剩那条 1px 描边可辨 —— 视觉上
-    //     "导航条被页面吞掉"，用户会觉得侧栏忽然不见了（主界面有地图作对比，
-    //     问题不明显；一切到节点页就很明显）。
-    //   · 为什么不再暗更多：井底过暗会把页面里的列表（rgba(11,12,15,140)）
-    //     压成一片黑，凹槽与井底分不开，列表就没有"陷进去"的形状了。
+    //     "导航条被页面吞掉"。浅色主题里 pageSurface 同样比白色侧栏暗一档。
     for (QWidget *surface : std::as_const(m_pageSurfaces)) {
         if (!surface)
             continue;
+        QColor surfaceColor = theme.pageSurface;
+        surfaceColor.setAlpha(alpha);
         QPalette pal = surface->palette();
-        pal.setColor(QPalette::Window, QColor(12, 13, 18, alpha));
+        pal.setColor(QPalette::Window, surfaceColor);
         surface->setPalette(pal);
         surface->update();
     }
@@ -1587,7 +2173,7 @@ void MainWindow::setWallpaper(const QString &path)
         return;
     }
 
-    // 加载失败不弹窗（非阻断口径）：WallpaperHost 会自动退回深色渐变。
+    // 加载失败不弹窗（非阻断口径）：WallpaperHost 会自动退回主题默认渐变。
     if (!m_host->setWallpaper(path))
         statusBar()->showMessage(QStringLiteral("壁纸加载失败：%1").arg(path), 5000);
 }
@@ -1613,8 +2199,8 @@ void MainWindow::loadStoredAppearance()
     // 地图就是可见的，透明度必须立刻生效 —— 这里补一次真实绘制。
     m_map->setContentOpacity(m_mapOpacity / 100.0);
 
-    // 强调色：默认紫罗兰，用户改过就用改过的
-    setAccentColor(qs.value(QStringLiteral("ui/accentColor"), QStringLiteral("#7A6CFF")).toString());
+    // 强调色：默认 Google 蓝，用户改过就用改过的
+    setAccentColor(qs.value(QStringLiteral("ui/accentColor"), Theme::defaultAccent()).toString());
 }
 
 void MainWindow::syncConnectionSettingsFromQSettings()
@@ -1646,15 +2232,9 @@ void MainWindow::syncConnectionSettingsFromQSettings()
         }
         changed = true;
     }
-    // 内核路径两边都有：以 QSettings 里用户最后一次选的为准（那是设置页写的）。
-    if (qs.contains(QStringLiteral("core/path"))) {
-        const QString core = qs.value(QStringLiteral("core/path")).toString();
-        if (!core.isEmpty()) {
-            m_corePath = core;
-            s.setCorePath(core);
-            changed = true;
-        }
-    }
+    // 内核路径不在这里合并：它已由构造函数的 CoreLocator 统一处理
+    // （Settings 权威 + QSettings 旧兼容），这里再搬一次只会把自动定位的
+    // 结果用旧的、可能无效的 QSettings 值覆盖掉。
 
     // 合并完再落一次盘，让 settings.json 与界面从此只有一个真相。
     // 没有可合并的键就不写 —— 每次启动都重写一遍配置文件既无意义，
@@ -1674,150 +2254,122 @@ void MainWindow::setAccentColor(const QString &hex)
 {
     // 强调色可调（用户要求："默认是紫，然后用户可以调"）。
     //
-    // 实现要点：
-    //   · Qt 的 QSS **不支持 CSS 变量**（没有 var()），所以只能做字符串替换。
-    //   · 基准 QSS 从资源里读，每次替换都从"原始紫色版本"出发，
-    //     避免多次换色后紫色残留或颜色叠加变形。
-    //   · 替换发生在 **application 级**样式表（qApp->setStyleSheet），
-    //     这样侧栏、抽屉、按钮、列表选中态会一起变，不必逐个控件刷。
-    //   · 与透明度互不干扰：透明度走 m_panelStyleTemplate → m_host->setStyleSheet，
-    //     两者作用域不同（宿主 vs 应用），不会互相覆盖。
-    if (hex.isEmpty() || !QColor::isValidColorName(QAnyStringView(hex)))
-        return;
-
+    // 实现已经收敛到 Theme：QSS 模板里的 @PRIMARY@ 系列占位符由
+    // Theme::apply() 一次性替换，不再在界面层做"三段字符串替换"。
+    // 好处是十进制 rgba(...) 那种漏替换的坑从根上不存在了 ——
+    // 模板里根本没有写死的紫色字面量。
     const QColor base(hex);
     if (!base.isValid())
         return;
 
-    m_accentColor = hex;
+    m_accentColor = base.name();
 
-    QFile f(QStringLiteral(":/theme/app.qss"));
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-        return;
-    QString sheet = QString::fromUtf8(f.readAll());
+    Theme::apply(*qApp,
+                 m_themeMode == 1 ? Theme::Mode::Light : Theme::Mode::Dark,
+                 base);
 
-    // 三档派生：主色 / 悬停提亮 / 按下压暗。用 HSL 保证色相不变。
-    const QString hover = base.lighter(112).name();
-    const QString active = base.darker(116).name();
+    QSettings().setValue(QStringLiteral("ui/accentColor"), m_accentColor);
 
-    // ------------------------------------------------------------------
-    // F11：换色护栏 —— 十六进制 **和** 十进制两种写法一起替换
-    // ------------------------------------------------------------------
-    // 踩过的真 bug（UI-STYLE.md §1.1 D3）：
-    //   QSS 里有 7 处强调色写成了 `rgba(122,108,255,x)`（十进制分量），
-    //   而这里原来只做 `replace("#7A6CFF")` —— 对 `rgba(122, 108, 255, 41)`
-    //   是**零命中**。症状是用户把强调色改成天青后，列表选中底 / 输入框 focus /
-    //   文本选中 / 滚动条按下仍是紫色，界面"半紫半蓝"。
-    //
-    // 两道防线：
-    //   ① 十进制形式也替换（有空格 / 无空格两种变体都覆盖 —— QSS 作者手写
-    //      rgba 时加不加空格是不确定的，只覆盖一种就等于没覆盖）；
-    //   ② 替换完**再扫一遍**，若还残留强调色的十进制写法，就在日志里报一条
-    //      明确警告。为什么要有第 ②，既然第 ① 已经替换了？
-    //      因为第 ① 只能覆盖"当前已知的两种变体"。将来有人写出
-    //      `rgb(122 108 255 / .5)` 这种 CSS4 写法、或把分量拆行，替换就会静默漏掉，
-    //      而"漏掉"的表现恰恰是"看起来像修好了但其实没换" —— 最难查的一类。
-    //      有了 ②，任何新变体都会在日志里留下可搜索的痕迹，不必等用户投诉。
-    //
-    // 顺序很重要：**先做十六进制替换，再做十进制替换**。原因是 hover/active
-    //   的派生值可能与某个占位符相同（见下面 Q3b 的说明），而十进制串里不含
-    //   '#'，两者互不干扰；反过来若先替换十进制，十六进制那三行仍会跑一遍，
-    //   结果一样但不直观。保持一致地"占位符 → 真实色"才是可维护的写法。
-    const QColor accent = base;
-
-    sheet.replace(QStringLiteral("#7A6CFF"), hex, Qt::CaseInsensitive);
-    sheet.replace(QStringLiteral("#8E83FF"), hover, Qt::CaseInsensitive);
-    sheet.replace(QStringLiteral("#6555F0"), active, Qt::CaseInsensitive);
-
-    // 十进制形式：`rgba(122,108,255,a)` / `rgba(122, 108, 255, a)` / `rgb(122,108,255)`。
-    // 只替换到 `rgb` 前缀为止，把后面的 `, a)` 原样留给 QSS —— 这样 alpha 不变，
-    // 避免"顺手把透明度也改了"这种更难发现的副作用。
-    // %1/%2/%3 用**运行期实际主色**的分量，所以用户选任何色都对。
-    const QString decCore = QStringLiteral("%1, %2, %3")
-                                .arg(accent.red())
-                                .arg(accent.green())
-                                .arg(accent.blue());
-    const QString decCoreCompact = QStringLiteral("%1,%2,%3")
-                                       .arg(accent.red())
-                                       .arg(accent.green())
-                                       .arg(accent.blue());
-    for (const QString &prefix : {QStringLiteral("rgba(122, 108, 255"),
-                                  QStringLiteral("rgba(122,108,255"),
-                                  QStringLiteral("rgb(122, 108, 255"),
-                                  QStringLiteral("rgb(122,108,255")}) {
-        // 「带空格 / 无空格」必须按**前缀自身**判断，不能用 `contains("122,")` ——
-        // 带空格的 "rgba(122, 108, 255" 里同样含有子串 "122,"，会把它误判成紧凑型，
-        // 结果写出 `rgba(47,191,113, 41)` 这种半紧凑半松散的混搭（实测抓到过）。
-        // 判据：前缀里出现过 ", " 就是松散形式。
-        const bool compact = !prefix.contains(QStringLiteral(", "));
-        const QString fn = prefix.startsWith(QStringLiteral("rgba")) ? QStringLiteral("rgba")
-                                                                    : QStringLiteral("rgb");
-        sheet.replace(prefix,
-                      QStringLiteral("%1(%2").arg(fn, compact ? decCoreCompact : decCore),
-                      Qt::CaseInsensitive);
-    }
-
-    // ② 残留自检：替换完还不该有 `122, 108, 255` 的组合。
-    //   用 QRegularExpression 容忍任意空白与逗号两侧空格，比字面串更难漏。
-    //   只警告、不返回 —— 换色本身仍然要生效，不能因为一条警告让用户改不了色。
-    //
-    // ⚠️ 必须**跳过注释**，否则这条护栏会变成"每次都叫的狼"：
-    //   app.qss 的文件头里有一段是**用文字描述**这个 bug 的
-    //   （"禁止再用 `rgba(122,108,255,x)` 这种写法"），它当然会命中正则。
-    //   实测第一版没有排除注释，结果每次启动 setAccentColor 都刷一条假警告 ——
-    //   而一条永远存在的警告等于没有警告，真正漏掉的那次也会被无视。
-    //   做法：先按行剥掉 // 与 /* */ 两种注释，再对剩下的"有效样式文本"匹配。
-    {
-        static const QRegularExpression violetRemain(
-            QStringLiteral("rgba?\\(\\s*122\\s*,\\s*108\\s*,\\s*255"),
-            QRegularExpression::CaseInsensitiveOption);
-
-        // 去注释：QSS 只有 /* */ 块注释（Qt 不认 //），但为稳妥两种都剥。
-        // 用 [\s\S] 而不是 . 是因为 Qt 的正则 . 默认不匹配换行。
-        static const QRegularExpression blockComment(QStringLiteral("/\\*[\\s\\S]*?\\*/"));
-        static const QRegularExpression lineComment(QStringLiteral("//[^\\n]*"));
-        QString effective = sheet;
-        effective.remove(blockComment);
-        effective.remove(lineComment);
-
-        const QRegularExpressionMatch m = violetRemain.match(effective);
-        if (m.hasMatch()) {
-            const qsizetype at = m.capturedStart();
-            const QString snippet = effective.mid(qMax<qsizetype>(0, at - 40), 100)
-                                        .simplified();
-            qWarning().noquote()
-                << QStringLiteral("[换色护栏] 强调色有一处不跟随：QSS 里仍残留十进制写法 "
-                                  "rgba(122,108,255,…)（旧紫罗兰 #7A6CFF），"
-                                  "setAccentColor() 未能替换它。片段：%1")
-                       .arg(snippet);
-        }
-    }
-
-    qApp->setStyleSheet(sheet);   // QApplication::setStyleSheet（qApp 是 QApplication*）
-
-    QSettings qs;
-    qs.setValue(QStringLiteral("ui/accentColor"), hex);
-
-    // 地图标记也要跟着换色（F7）。它是全屏唯一彩色点，不走 QSS，必须单独灌。
+    // 自绘控件不走 QSS，单独灌色并重绘。
     if (m_map)
-        m_map->setAccentColor(accent);
-
-    // 抽屉里的小折线图同样是自绘的，也要跟色（与地图标记同一条理由）。
+        m_map->setAccentColor(base);
     if (m_sheet)
-        m_sheet->setSparklineAccent(accent);
+        m_sheet->setSparklineAccent(base);
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->setAccentColor(base);
 
-    // QPalette 那一份也要同步（@美术设计 在 Theme.cpp 里新增了入口）。
-    //
-    // 为什么必须有这一行：QSS 只覆盖"匹配到选择器的控件"。原生对话框
-    // （选内核用的 QFileDialog、各种 QMessageBox）走的是 QPalette，不受
-    // qApp->setStyleSheet 影响 —— 不灌这一步，用户把强调色改成翠绿之后，
-    // 主界面全绿、而"浏览内核"弹出来的文件对话框里选中项仍是旧紫罗兰。
-    // 实测过 Theme 调色板的 Base/Window 与 QSS 曾经整体漂移，这次一并归位。
-    Theme::setAccentColor(accent);
+    applyTheme();
+}
 
-    // 侧栏图标是按颜色**预先染色**生成的位图，换色后必须重建，
-    // 否则图标还是旧色（这是最容易被忽略的一处：样式变了图标没变）。
+void MainWindow::setThemeMode(int mode)
+{
+    const int normalized = (mode == 1) ? 1 : 0;
+    if (normalized == m_themeMode)
+        return;
+    m_themeMode = normalized;
+
+    Theme::apply(*qApp,
+                 m_themeMode == 1 ? Theme::Mode::Light : Theme::Mode::Dark,
+                 QColor(m_accentColor));
+    QSettings().setValue(QStringLiteral("ui/themeMode"), m_themeMode);
+
+    // 设置页的分段按钮跟着切（程序内其他入口切主题时也能对上）。
+    if (m_settingsPage)
+        m_settingsPage->reload();
+
+    applyTheme();
+}
+
+void MainWindow::applyTheme()
+{
+    // 主题切换 / 换色后的一次性收尾：只处理**不走 QSS** 的部分。
+    //   · QPalette 已由 Theme::apply() 重置 → 侧栏 / 整页底板的 alpha 要补回去；
+    //   · 预染色图标（侧栏、空状态、按钮）不会自动变色，必须重建；
+    //   · 自绘控件（地图 / 抽屉 / 折线图 / 壁纸）从 Theme::palette() 现取色，
+    //     重新 update() 即可。
+    applyUiOpacity();
+
     refreshNavIcons();
+
+    if (m_logEmptyIcon) {
+        m_logEmptyIcon->setPixmap(
+            makeThemedIcon(QStringLiteral(":/icons/log.svg"),
+                           Theme::palette().textTertiary, 44)
+                .pixmap(44, 44));
+    }
+
+    // 抽屉里的 icon-only 按钮（导入 / 新增 / 快捷切换返回）。
+    const QColor tonalIcon = Theme::palette().onPrimaryContainer;
+    const QColor mutedIcon = Theme::palette().onSurfaceVariant;
+    if (m_sheet) {
+        if (auto *button = m_sheet->findChild<QPushButton *>(QStringLiteral("sheetImportButton"))) {
+            button->setIcon(makeThemedIcon(QStringLiteral(":/icons/download.svg"),
+                                           tonalIcon, 20));
+        }
+        if (auto *button = m_sheet->findChild<QPushButton *>(QStringLiteral("sheetAddNodeButton"))) {
+            button->setIcon(makeThemedIcon(QStringLiteral(":/icons/plus.svg"),
+                                           tonalIcon, 20));
+        }
+        if (auto *button = m_sheet->findChild<QPushButton *>(QStringLiteral("quickSwitchBack"))) {
+            button->setIcon(makeThemedIcon(QStringLiteral(":/icons/arrow-back.svg"),
+                                           mutedIcon, 20));
+        }
+        m_sheet->update();
+    }
+
+    // 日志页的 icon-only「清空」。
+    if (auto *button = findChild<QPushButton *>(QStringLiteral("logClearButton"))) {
+        button->setIcon(makeThemedIcon(QStringLiteral(":/icons/trash.svg"), mutedIcon, 20));
+    }
+
+    // 主按钮图标：按连接态重建（不要调 setRunningState —— 那会重启统计轮询）。
+    if (m_startButton) {
+        const bool running = m_connected;
+        m_startButton->setIcon(makeThemedIcon(
+            running ? QStringLiteral(":/icons/close.svg") : QStringLiteral(":/icons/power.svg"),
+            running ? QColor(QStringLiteral("#FFFFFF")) : Theme::palette().onPrimary,
+            kButtonIconPixels));
+    }
+
+    // 状态灯若有内联的 pending/failed 样式，按新主题重刷。
+    if (m_statusDot) {
+        m_statusDot->setProperty("theme", Theme::isDark() ? "dark" : "light");
+        setStatusDotPhase(m_dotPhase);
+    }
+
+    if (m_map)
+        m_map->update();
+    // 速度卡片的大折线图是自绘的：主题切换后只要重绘，颜色由 Theme::palette() 现取。
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->update();
+    if (m_host)
+        m_host->update();
+    if (m_profilesPage)
+        m_profilesPage->applyTheme();
+    if (m_settingsPage)
+        m_settingsPage->applyTheme();
+    if (m_sheet)
+        m_sheet->applyTheme();
 }
 
 void MainWindow::refreshNavIcons()
@@ -1826,11 +2378,10 @@ void MainWindow::refreshNavIcons()
         return;
 
     // 强调色可调（setAccentColor 会改 m_accentColor），所以选中态的图标色
-    // 必须每次都从 m_accentColor 现取，不能写死 #C9C2FF。
-    // 未选中态用 kIconIdle —— 与 app.qss 的 ::item 文字色是同一份色值，
-    // 两处写死会漂移，所以这里引用常量而不是再字面量一次。
+    // 必须每次都从 m_accentColor 现取，不能写死。
+    // 未选中态跟随主题的 textTertiary（深色主题浅灰 / 浅色主题深灰）。
     const QColor selectedTint(m_accentColor);
-    const QColor idleTint(QString::fromLatin1(kIconIdle));
+    const QColor idleTint(Theme::palette().textTertiary);
 
     for (int i = 0; i < m_nav->count(); ++i) {
         QListWidgetItem *item = m_nav->item(i);
@@ -1846,104 +2397,92 @@ void MainWindow::refreshNavIcons()
 
 void MainWindow::updateSheetDetail(const Profile *profile)
 {
-    // 抽屉概览四行。**没有节点时也照样写**（写成中性文案），
-    // 因为"上一台的名字还留在界面上"比"什么都没有"更容易误导用户。
-    constexpr const char *kDash = "—";
-
+    // 展开态双列卡片：只更新节点卡与协议卡。
+    // IP / 归属地 / 运营商 / 延迟属于“连接洞察”，由 refreshIpPresentation() 负责。
+    // 没有节点时也照样写中性文案，避免留下上一个节点的名字。
     if (!profile) {
-        if (m_sheetProtocol)
-            m_sheetProtocol->setText(QString::fromUtf8(kDash));
-        if (m_sheetAddress)
-            m_sheetAddress->setText(QString::fromUtf8(kDash));
-        if (m_sheetTransport)
-            m_sheetTransport->setText(QString::fromUtf8(kDash));
-        if (m_sheetCore)
-            m_sheetCore->setText(corePathDisplay());
+        if (m_cardNodeValue)
+            m_cardNodeValue->setText(QStringLiteral("—"));
+        if (m_cardNodeSub)
+            m_cardNodeSub->setText(QStringLiteral("未选择节点"));
+        if (m_cardProtocolValue)
+            m_cardProtocolValue->setText(QStringLiteral("—"));
+        if (m_cardProtocolSub)
+            m_cardProtocolSub->setText(QStringLiteral("—"));
         return;
     }
 
-    if (m_sheetProtocol) {
-        // 协议 + 安全层：单看 "VLESS" 看不出这条节点走不走 TLS/REALITY，
-        // 而这两者决定了它能不能用 —— 合成一格比分两行省空间。
-        QString proto = protocolDisplayName(profile->protocol);
-        if (profile->security != Security::None)
-            proto += QStringLiteral(" · %1").arg(securityName(profile->security));
-        if (!isKernelSupported(profile->protocol))
-            proto += QStringLiteral("（内核不支持）");
-        m_sheetProtocol->setText(proto);
+    if (m_cardNodeValue)
+        m_cardNodeValue->setText(profile->name);
+    if (m_cardNodeSub) {
+        // “已连接”只属于**当前连接目标**：已连接状态下另选一条节点时，
+        // 新节点尚未被使用，不能跟着显示“已连接”。
+        bool activeTarget = m_connected;
+        if (activeTarget) {
+            const Profile *connected = connectionProfile();
+            if (connected != nullptr)
+                activeTarget = (connected->id == profile->id);
+        }
+        m_cardNodeSub->setText(activeTarget ? QStringLiteral("已连接")
+                                            : QStringLiteral("未连接"));
     }
 
-    if (m_sheetAddress)
-        m_sheetAddress->setText(QStringLiteral("%1:%2").arg(profile->server).arg(profile->port));
-
-    if (m_sheetTransport)
-        m_sheetTransport->setText(transportName(profile->transport));
-
-    if (m_sheetCore)
-        m_sheetCore->setText(corePathDisplay());
-
-    if (m_sheetPorts)
-        m_sheetPorts->setText(localPortsDisplay());
-    if (m_sheetQuota)
-        m_sheetQuota->setText(quotaDisplayFor(profile));
-}
-
-QString MainWindow::localPortsDisplay() const
-{
-    // 已连接时用**实际端口**：设置值被占用时内核会顺延，日志里那行
-    // "本地端口：socks=… http=…" 才是真值。用户照着设置值去配浏览器
-    // 就会连不上 —— 这是本项目"两份真相"问题里最容易踩的一个。
-    if (m_conn != nullptr
-        && m_conn->state() == ConnectionController::State::Connected
-        && m_conn->socksPort() > 0) {
-        return QStringLiteral("socks %1 / http %2").arg(m_conn->socksPort()).arg(m_conn->httpPort());
+    QString protocol = protocolDisplayName(profile->protocol);
+    if (!isKernelSupported(profile->protocol))
+        protocol += QStringLiteral("（内核不支持）");
+    if (m_cardProtocolValue)
+        m_cardProtocolValue->setText(protocol);
+    if (m_cardProtocolSub) {
+        // 单看 “VLESS” 看不出走不走 TLS/REALITY，也看不出传输层。
+        m_cardProtocolSub->setText(QStringLiteral("%1 · %2")
+                                       .arg(securityName(profile->security),
+                                            transportName(profile->transport)));
     }
-    const Settings &s = Settings::instance();
-    return QStringLiteral("socks %1 / http %2（未连接，为设置值）")
-        .arg(s.socksPort())
-        .arg(s.httpPort());
 }
 
-QString MainWindow::quotaDisplayFor(const Profile *profile) const
+const Profile *MainWindow::connectionProfile() const
 {
-    // 订阅流量来自订阅正文的 `#subscription-userinfo`（机场才写）。
-    // 手工添加的节点没有订阅，所以没有这一项 —— 显示 "—" 而不是 0/0。
-    if (profile == nullptr || m_store == nullptr)
-        return QStringLiteral("—");
-    const Subscription *sub = m_store->findSubscription(profile->subscriptionId);
-    if (sub == nullptr || !sub->userInfo.hasUserInfo)
-        return QStringLiteral("—");
-    return sub->userInfo.summaryText();
+    // "正在使用哪台机器"的唯一来源是 ConnectionController 的 activeProfileId。
+    // 不能用 currentProfile()：连接后用户仍可在节点页点别的节点，
+    // 那时选中项与出口 IP 不是同一台，混用会显示错误的 IP / 地区。
+    if (!m_store || !m_conn)
+        return nullptr;
+    const QString id = m_conn->activeProfileId();
+    if (id.isEmpty())
+        return nullptr;
+    return m_store->find(id);
 }
 
-QString MainWindow::corePathDisplay() const
+void MainWindow::setConnectButtonBusy(const QString &text)
 {
-    // 内核路径单独抽出来：它和"选中了哪个节点"无关，是全局事实，
-    // 所以 updateSheetDetail 在"没有选中"时也要显示它。
-    const QString path = m_corePath.isEmpty() ? Settings::instance().corePath() : m_corePath;
-    if (path.trimmed().isEmpty())
-        return QStringLiteral("未选择");
-    return path;
+    if (!m_startButton)
+        return;
+    m_startButton->setEnabled(false);
+    m_startButton->setText(text);
+    m_startButton->setToolTip(QStringLiteral("正在处理，请稍候…"));
 }
 
 void MainWindow::setRunningState(bool running)
 {
     m_connected = running;
 
-    // 单按钮：始终可点击（点击行为由 m_connected 分流），
-    // 切换的是**图标 + 危险态样式**，文字保持"连接"不动。
+    // 单按钮：同一颗按钮承担「连接 / 断开连接」，文案、图标、底色都随状态变。
+    //   · 未连接：文字「连接」，电源图标，强调色实心底
+    //   · 已连接：文字「断开连接」，关闭图标，危险色实心底
+    //   · 连接中 / 断开中：由 setConnectButtonBusy() 置灰并改文案
     if (m_startButton) {
         m_startButton->setEnabled(true);
+        m_startButton->setText(running ? QStringLiteral("断开连接") : QStringLiteral("连接"));
         if (running) {
-            // 已连接：图标换成关闭（X），底色走 danger 态
+            // 已连接：图标换成关闭（X），底色走 danger 态（白图标）
             m_startButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/close.svg"),
                                                   QColor(QStringLiteral("#FFFFFF")), kButtonIconPixels));
             m_startButton->setProperty("connected", true);
             m_startButton->setToolTip(QStringLiteral("点击断开当前连接"));
         } else {
-            // 未连接：电源图标
+            // 未连接：电源图标（颜色跟随强调色上的文字色）
             m_startButton->setIcon(makeThemedIcon(QStringLiteral(":/icons/power.svg"),
-                                                  QColor(QStringLiteral("#FFFFFF")), kButtonIconPixels));
+                                                  Theme::palette().onPrimary, kButtonIconPixels));
             m_startButton->setProperty("connected", false);
             m_startButton->setToolTip(QStringLiteral("点击连接选中节点"));
         }
@@ -1952,19 +2491,8 @@ void MainWindow::setRunningState(bool running)
         m_startButton->style()->polish(m_startButton);
         m_startButton->update();
     }
-    if (m_stopButton)
-        m_stopButton->setEnabled(running);
     if (m_statusText)
         m_statusText->setText(running ? QStringLiteral("已连接") : QStringLiteral("已停止"));
-
-    // 顶部卡片同步（它是地图留白区里最醒目的信息位）
-    if (m_topCardSub) {
-        m_topCardSub->setText(running ? QStringLiteral("● 已连接")
-                                      : QStringLiteral("未连接"));
-        m_topCardSub->setProperty("connected", running);
-        m_topCardSub->style()->unpolish(m_topCardSub);
-        m_topCardSub->style()->polish(m_topCardSub);
-    }
 
     // 抽屉折叠态的状态也同步（用户要求连接信息在抽屉里）。
     //
@@ -1981,6 +2509,14 @@ void MainWindow::setRunningState(bool running)
             m_sheet->setSpeedText(QStringLiteral("—"));
         }
     }
+
+    // 速度卡片：连接开始时清零本轮峰值与折线，断开时清空。
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->setRunning(running);
+    resetCardSpeed();
+
+    // 节点卡的“已连接 / 未连接”小字跟着连接态变。
+    updateSheetDetail(currentProfile());
 
     // —— 真实速率的采样生命周期，跟着这一处布尔走 ——
     //
@@ -2014,6 +2550,23 @@ void MainWindow::setRunningState(bool running)
     }
 }
 
+void MainWindow::resetCardSpeed()
+{
+    // “本轮”只描述当前这次连接：新连接 / 断开都从零开始。
+    // 这里只清展示，不碰 StatsPoller —— 它的生命周期由 setRunningState 管。
+    m_peakDownBps = 0;
+    if (m_cardSpeedDown)
+        m_cardSpeedDown->setText(QStringLiteral("—"));
+    if (m_cardSpeedUp)
+        m_cardSpeedUp->setText(QStringLiteral("—"));
+    if (m_cardSpeedPeak)
+        m_cardSpeedPeak->setText(QStringLiteral("—"));
+    if (m_cardSpeedSparkline) {
+        m_cardSpeedSparkline->clearSamples();
+        m_cardSpeedSparkline->setRunning(m_connected);
+    }
+}
+
 void MainWindow::setStatusDotPhase(DotPhase phase)
 {
     // F3：状态灯四态。为什么"两态走 QSS、两态走 C++"（这是与 UI 成员的分工边界）：
@@ -2033,19 +2586,30 @@ void MainWindow::setStatusDotPhase(DotPhase phase)
     if (!m_statusDot)
         return;
 
+    m_dotPhase = phase;
+
+    const Theme::Palette &theme = Theme::palette();
     switch (phase) {
     case DotPhase::Pending:
         // 12×12 的灯：半径固定 6 才保证是正圆（QSS 的 border-radius 不吃百分比）
         m_statusDot->setStyleSheet(QStringLiteral(
             "QLabel#statusDot { border-radius: 6px;"
-            " background-color: #FFB454;"
-            " border: 1px solid rgba(255, 180, 84, 71); }"));
+            " background-color: %1;"
+            " border: 1px solid rgba(%2, %3, %4, 71); }")
+                .arg(theme.warning.name())
+                .arg(theme.warning.red())
+                .arg(theme.warning.green())
+                .arg(theme.warning.blue()));
         break;
     case DotPhase::Failed:
         m_statusDot->setStyleSheet(QStringLiteral(
             "QLabel#statusDot { border-radius: 6px;"
-            " background-color: #FF5D6C;"
-            " border: 1px solid rgba(255, 93, 108, 71); }"));
+            " background-color: %1;"
+            " border: 1px solid rgba(%2, %3, %4, 71); }")
+                .arg(theme.danger.name())
+                .arg(theme.danger.red())
+                .arg(theme.danger.green())
+                .arg(theme.danger.blue()));
         break;
     case DotPhase::Connected:
     case DotPhase::Idle:
@@ -2103,6 +2667,18 @@ void MainWindow::onPickCoreClicked()
 
 void MainWindow::onStartClicked()
 {
+    // 幂等闸门：按钮在连接中 / 断开中已置灰，正常点击到不了这里；
+    // 但自动化或快捷键仍可能直接触发，不能让它把按钮卡在"连接中…"。
+    if (m_conn) {
+        const auto state = m_conn->state();
+        if (state == ConnectionController::State::Connecting
+            || state == ConnectionController::State::Connected
+            || state == ConnectionController::State::Disconnecting) {
+            statusBar()->showMessage(QStringLiteral("连接正在进行中，请稍候"), 3000);
+            return;
+        }
+    }
+
     const Profile *p = currentProfile();
     if (!p) {
         appendLog(QStringLiteral("请先在「节点」页选择一个节点。"));
@@ -2112,15 +2688,57 @@ void MainWindow::onStartClicked()
 
     Settings &settings = Settings::instance();
     settings.load();
-    settings.setCorePath(m_corePath.isEmpty() ? QStringLiteral("/usr/bin/xray") : m_corePath);
 
-    if (!QFileInfo::exists(settings.corePath())) {
-        const QString msg = QStringLiteral("找不到 xray 内核：%1").arg(settings.corePath());
-        appendLog(msg);
-        QMessageBox::warning(this, QStringLiteral("内核缺失"), msg
-                             + QStringLiteral("\n\n请点「内核」按钮选择可执行文件。"));
+    // 当前生效路径：界面里刚选过的（m_corePath，可能还没落盘）优先，
+    // 其次才是内存里的 Settings（load() 已按 settings.json 刷新）。
+    QString currentCore = m_corePath.trimmed();
+    if (currentCore.isEmpty())
+        currentCore = settings.corePath().trimmed();
+
+    const auto coreUsable = [](const QString &path) {
+        return !path.isEmpty() && QFileInfo::exists(path) && QFileInfo(path).isExecutable();
+    };
+
+    // 连接前重新定位一次：路径为空 / 不存在 / 不可执行时，按同一套候选顺序再找。
+    // 这样用户把 xray 放进 bin 目录后不必重启程序；也绝不再拼接 /usr/bin/xray。
+    if (!coreUsable(currentCore)) {
+        QSettings qs;
+        const QString legacyCorePath = qs.value(QStringLiteral("core/path")).toString();
+        const CoreLocator::Result located =
+            CoreLocator::locate(settings.corePath(), legacyCorePath);
+        if (located.found) {
+            currentCore = located.path;
+            m_corePath = located.path;
+            if (settings.corePath() != located.path) {
+                settings.setCorePath(located.path);
+                settings.save();
+            }
+            if (legacyCorePath != located.path) {
+                qs.setValue(QStringLiteral("core/path"), located.path);
+                qs.sync();
+            }
+            appendLog(QStringLiteral("内核：%1（来源：%2）")
+                          .arg(located.path, coreSourceLabel(located.source)));
+        }
+    }
+
+    if (!coreUsable(currentCore)) {
+        // 清空而不是留着一个"看起来有、其实不能用"的路径；
+        // 一次连接只提示一次，不在别处重复弹窗。
+        m_corePath.clear();
+        appendLog(QStringLiteral(
+            "未检测到 Xray 核心，无法连接。请将 xray 放到应用目录或 bin 目录，或在设置中选择。"));
+        QMessageBox::warning(
+            this, QStringLiteral("内核缺失"),
+            QStringLiteral(
+                "未检测到 Xray 核心。\n\n"
+                "请将 xray（Windows 为 xray.exe）放到应用目录，或应用目录下的 bin 目录；\n"
+                "也可以在「设置 → 内核」中点「浏览…」手动选择可执行文件。"));
         return;
     }
+
+    // ConnectionController 只认 Settings，所以把最终确定的可执行路径写进去。
+    settings.setCorePath(currentCore);
 
     // ⚠️ 这里**不能**调 setRunningState(true) —— 那是"乐观置位"，是真 bug。
     //
@@ -2136,14 +2754,29 @@ void MainWindow::onStartClicked()
     appendLog(QStringLiteral("正在连接：%1").arg(p->name));
     if (m_statusText)
         m_statusText->setText(QStringLiteral("连接中…"));   // 中间态，不是"已连接"
+    // 立即把按钮切到"进行中"，不等状态机信号 —— 用户点下去的第一帧
+    // 就该看到变化，否则会以为没点中而再点一次。
+    setConnectButtonBusy(QStringLiteral("连接中…"));
     m_conn->connect(*p, settings);
 }
 
 void MainWindow::onStopClicked()
 {
+    if (!m_conn)
+        return;
+
+    // 非连接态直接收敛（直接调用本槽的测试 / 退出路径可能走到这里）；
+    // 不要留下"断开中…"的置灰按钮 —— 那会是一个永远回不到「连接」的死状态。
+    const auto state = m_conn->state();
+    if (state == ConnectionController::State::Disconnected
+        || state == ConnectionController::State::Failed) {
+        setRunningState(false);
+        return;
+    }
+
     appendLog(QStringLiteral("正在断开…"));
-    if (m_conn)
-        m_conn->disconnect();
+    setConnectButtonBusy(QStringLiteral("断开中…"));
+    m_conn->disconnect();
 }
 
 void MainWindow::onImportSubscriptionClicked()
@@ -2410,6 +3043,13 @@ void MainWindow::onStoreChanged()
     // 但我们不能只清记忆而把界面留在旧文案上 —— 那正是"删完还显示它"的样子。
     const QString goneId = m_selectedProfileId;
     m_selectedProfileId.clear();
+
+    // 删除的正是（或可能是）当前连接目标：立刻清掉 IP / 延迟 / 线路展示。
+    // 是否真的断开仍由下面那段决定；这里只负责不让旧数据继续显示。
+    const QString activeId = m_conn ? m_conn->activeProfileId() : QString();
+    if (activeId.isEmpty() || activeId == goneId)
+        clearConnectionInsight();
+
     onProfileSelected(QString());
 
     // 如果它正是刚被删掉的那个连接目标，链路也一起收敛干净：
@@ -2427,49 +3067,394 @@ void MainWindow::onStoreChanged()
     // "删完 lastProfileId 还指着不存在的节点"就会静默回来。
 }
 
-void MainWindow::onMeasureLatencyClicked()
+void MainWindow::startConnectionInsight(const Profile *profile)
 {
-    if (m_latency == nullptr)
+    const int gen = ++m_insightGeneration;
+    m_insightRequestGeneration = gen;
+    m_insightConnected = true;
+
+    // 新一轮从空开始：绝不把上一轮的 IP / 延迟 / 线路留在界面上。
+    m_insightIp.clear();
+    m_insightRegion.clear();
+    m_insightLocation.clear();
+    m_insightIsp.clear();
+    m_insightLatency.clear();
+    m_nodeGeo = IpGeoLookup::GeoInfo{};
+    m_hasOrigin = false;
+    m_originLonLat = QPointF();
+    m_originLabel.clear();
+
+    // 新连接开始：上一轮线路测试立即作废（在途 traceroute / 逐跳地理都不再落地）。
+    ++m_routeGeneration;
+    m_routeProbeGeneration = m_routeGeneration;
+    m_hopGeoGeneration = m_routeGeneration;
+    if (m_routeProbe)
+        m_routeProbe->cancel();
+    if (m_hopGeo)
+        m_hopGeo->cancel();
+    m_hopDisplays.clear();
+    m_hopGeoIndex = 0;
+    m_routeTestBusy = false;
+    m_hopCountText = QStringLiteral("—");
+    m_routeTruncated = false;
+
+    if (m_sheet) {
+        m_sheet->clearConnectionInfo();
+        m_sheet->setLatencyText(QStringLiteral("—"));
+        m_sheet->clearIpDetail();
+        m_sheet->setRouteTestBusy(false);
+        m_sheet->setShowHopRoute(false);
+        m_sheet->clearRouteHops();
+        m_sheet->setRouteStatus(QStringLiteral("尚未测试当前线路"));
+        // 占位而不是假 IP：用户能看出“正在定位”，也不会把 0.0.0.0 当真。
+        m_sheet->setIpBarData(QStringLiteral("—"), QStringLiteral("—"),
+                              QStringLiteral("定位中…"), QStringLiteral("—"));
+    }
+    if (m_map) {
+        m_map->setRouteHops({});
+        m_map->setShowHopRoute(false);
+        m_map->clearRoute();
+    }
+
+    // 地理尚未返回时用名字启发式先给一个终点标记（保持既有 GUI 测试的
+    // “Connected 后能看到 marker”行为）；线路只在起点与终点都有效时才画。
+    updateMapInsight();
+
+    if (profile == nullptr)
         return;
 
-    const Profile *p = currentProfile();
-    if (p == nullptr) {
-        // 明确告诉用户"要先选节点"，而不是点了没反应。
-        // 这一条和删除按钮未选中时的处理同源：静默失败是"点了没反应"的根源。
-        if (m_topCardMeta != nullptr)
-            m_topCardMeta->setText(QStringLiteral("请先选择一个节点"));
-        statusBar()->showMessage(QStringLiteral("请先在「节点」页选择一个节点"), 4000);
+    // 三个探测器各自取消上一次在途请求，语义都是“最后一次意图为准”。
+    if (m_latency)
+        m_latency->probe(profile->server, profile->port);
+    if (m_geo)
+        m_geo->lookup(profile->server);
+    if (m_userLocation)
+        m_userLocation->query();
+}
+
+void MainWindow::clearConnectionInsight()
+{
+    ++m_insightGeneration;
+    m_insightRequestGeneration = 0;
+    m_insightConnected = false;
+
+    if (m_geo)
+        m_geo->cancel();
+    if (m_latency)
+        m_latency->cancel();
+    if (m_userLocation)
+        m_userLocation->cancel();
+
+    m_insightIp.clear();
+    m_insightRegion.clear();
+    m_insightLocation.clear();
+    m_insightIsp.clear();
+    m_insightLatency.clear();
+    m_nodeGeo = IpGeoLookup::GeoInfo{};
+    m_hasOrigin = false;
+    m_originLonLat = QPointF();
+    m_originLabel.clear();
+
+    // 断开 / 切换节点：线路测试的旧结果（含在途地理）一并作废。
+    ++m_routeGeneration;
+    m_routeProbeGeneration = m_routeGeneration;
+    m_hopGeoGeneration = m_routeGeneration;
+    if (m_routeProbe)
+        m_routeProbe->cancel();
+    if (m_hopGeo)
+        m_hopGeo->cancel();
+    m_hopDisplays.clear();
+    m_hopGeoIndex = 0;
+    m_routeTestBusy = false;
+    m_hopCountText = QStringLiteral("—");
+    m_routeTruncated = false;
+
+    if (m_sheet) {
+        m_sheet->clearConnectionInfo();
+        m_sheet->setLatencyText(QStringLiteral("—"));
+        m_sheet->setIpBarData(QStringLiteral("—"), QStringLiteral("—"),
+                              QStringLiteral("未连接"), QStringLiteral("—"));
+        m_sheet->clearIpDetail();
+        m_sheet->clearRouteHops();
+        m_sheet->setRouteTestBusy(false);
+        m_sheet->setRouteStatus(QStringLiteral("尚未测试当前线路"));
+        m_sheet->setShowHopRoute(false);
+    }
+    if (m_map) {
+        m_map->setRouteHops({});
+        m_map->setShowHopRoute(false);
+        m_map->clearRoute();
+        m_map->setMarkerActive(false);
+    }
+
+    // 注意：这里**不**调 setRunningState —— 连接态由 onConnectionStateChanged
+    // 的分支负责，避免重复启动/停止 StatsPoller 或递归。
+    updateSheetDetail(currentProfile());
+}
+
+void MainWindow::refreshIpPresentation()
+{
+    if (!m_sheet)
+        return;
+
+    if (!m_insightConnected) {
+        m_sheet->clearConnectionInfo();
+        m_sheet->setLatencyText(QStringLiteral("—"));
+        m_sheet->setIpBarData(QStringLiteral("—"), QStringLiteral("—"),
+                              QStringLiteral("未连接"), QStringLiteral("—"));
+        m_sheet->clearIpDetail();
         return;
     }
 
-    // 正在探测时再点：不排队、不并发，直接忽略并提示。
-    // 理由：并发探测会让两次结果互相覆盖，最终显示哪个取决于竞速，不可复现。
-    if (m_latency->isBusy()) {
-        statusBar()->showMessage(QStringLiteral("正在测延迟，请稍候…"), 2000);
+    const QString ip = m_insightIp.isEmpty() ? QStringLiteral("—") : m_insightIp;
+    const QString region = m_insightRegion.isEmpty() ? QStringLiteral("—") : m_insightRegion;
+    // geo 还没回来时保留“定位中…”占位；失败时回调会写“未知”。
+    const QString location = m_insightLocation.isEmpty() ? QStringLiteral("定位中…")
+                                                         : m_insightLocation;
+    const QString isp = m_insightIsp.isEmpty() ? QStringLiteral("—") : m_insightIsp;
+    const QString latency = m_insightLatency.isEmpty() ? QStringLiteral("—")
+                                                       : m_insightLatency;
+
+    m_sheet->setConnectionInfo(m_insightIp, m_insightRegion);
+    m_sheet->setLatencyText(m_insightLatency);
+    m_sheet->setIpBarData(region, ip, location, latency);
+    // 跳数由线路测试填充（未测试 / 无结果时是 "—"）。
+    m_sheet->setIpDetailData(ip, location, isp, latency, m_hopCountText);
+}
+
+void MainWindow::updateMapInsight()
+{
+    if (!m_insightConnected || !m_map)
+        return;
+
+    // 连接目标优先用 activeProfileId；测试 / 部分状态里没有它时退回选中节点。
+    const Profile *p = connectionProfile();
+    if (!p)
+        p = currentProfile();
+
+    // 终点：优先用真实地理结果；没有则用名称启发式兜底（只为保持既有测试）。
+    QPointF destination;
+    QString destinationLabel;
+    bool destinationValid = false;
+    if (m_nodeGeo.ok && validGeoPoint(m_nodeGeo.lon, m_nodeGeo.lat)) {
+        destination = QPointF(m_nodeGeo.lon, m_nodeGeo.lat);
+        destinationLabel = joinNonEmpty({m_nodeGeo.city, m_nodeGeo.region, m_nodeGeo.country});
+        destinationValid = true;
+    } else if (p != nullptr) {
+        QPointF lonLat;
+        QString label;
+        if (guessLocation(p->name, &lonLat, &label)) {
+            destination = lonLat;
+            destinationLabel = label;
+            destinationValid = true;
+        }
+    }
+
+    if (destinationValid) {
+        m_map->setMarker(destination, destinationLabel);
+        m_map->setMarkerActive(true);
+        m_map->centerOn(destination.x(), destination.y());
+    } else {
+        // 没有可信坐标时不画点：不伪造坐标。
+        m_map->clearMarker();
+    }
+
+    if (destinationValid && m_hasOrigin
+        && validGeoPoint(m_originLonLat.x(), m_originLonLat.y())) {
+        m_map->setRouteEndpoints(m_originLonLat, QStringLiteral("本机"),
+                                 destination, destinationLabel);
+    } else if (m_map->showHopRoute()) {
+        // 跳点线路显示期间不能 clearRoute —— MapView::clearRoute 会把跳点一起清掉。
+        // 用 NaN 让默认起终点失效：(-1,-1) 仍在合法经纬度范围内，会被当成真实坐标。
+        const QPointF invalid(qQNaN(), qQNaN());
+        m_map->setRouteEndpoints(invalid, QString(), invalid, QString());
+    } else {
+        m_map->clearRoute();
+    }
+}
+
+void MainWindow::startRouteTest()
+{
+    if (!m_sheet)
+        return;
+
+    const bool connectedNow = m_insightConnected && m_connected && m_conn
+                              && m_conn->state() == ConnectionController::State::Connected;
+    if (!connectedNow) {
+        m_sheet->setRouteStatus(QStringLiteral("请先连接节点"), true);
         return;
     }
 
-    if (m_topCardMeta != nullptr)
-        m_topCardMeta->setText(QStringLiteral("正在测…"));
-    appendLog(QStringLiteral("测延迟：%1:%2").arg(p->server).arg(p->port));
+    // 测的是“当前连接目标”；没有 activeProfileId 时退回用户选中的节点。
+    const Profile *p = connectionProfile();
+    if (!p)
+        p = currentProfile();
+    if (!p) {
+        m_sheet->setRouteStatus(QStringLiteral("请先选择节点"), true);
+        return;
+    }
 
-    // 用 server 原样（域名）传入 —— 见 LatencyProbe.cpp 里的口径说明：
-    // 数字含 DNS 解析，这是有意的（用户实际等待的就是这个）。
-    m_latency->probe(p->server, p->port);
+    // 新一次测试让旧的 traceroute / 逐跳地理结果全部作废。
+    ++m_routeGeneration;
+    m_routeProbeGeneration = m_routeGeneration;
+    m_hopGeoGeneration = m_routeGeneration;
+    if (m_hopGeo)
+        m_hopGeo->cancel();
+
+    m_hopDisplays.clear();
+    m_hopGeoIndex = 0;
+    m_routeTestBusy = true;
+    m_hopCountText = QStringLiteral("—");
+    m_routeTruncated = false;
+
+    m_sheet->clearRouteHops();
+    m_sheet->setRouteStatus(QStringLiteral("正在测试线路…"));
+    m_sheet->setRouteTestBusy(true);
+    // 测试期间先收起跳点线路，让 MapView 回到默认起终点弧线（不伪造跳点）。
+    if (m_map) {
+        m_map->setRouteHops({});
+        m_map->setShowHopRoute(false);
+    }
+    refreshIpPresentation();
+
+    appendLog(QStringLiteral("开始线路测试：%1").arg(p->server));
+    if (m_routeProbe)
+        m_routeProbe->start(p->server);
+}
+
+void MainWindow::resolveNextHopGeo()
+{
+    if (!m_routeTestBusy || !m_hopGeo)
+        return;
+
+    // 无应答 / 没有地址的跳不需要查地理，直接跳过。
+    // IpGeoLookup 单实例一次只能查一个，必须等 finished 后再发下一个。
+    while (m_hopGeoIndex < m_hopDisplays.size()) {
+        const HopDisplay &hop = m_hopDisplays.at(m_hopGeoIndex);
+        if (hop.hasReply && !hop.address.isEmpty()) {
+            m_hopGeoGeneration = m_routeGeneration;
+            m_hopGeo->lookup(hop.address);
+            return;
+        }
+        ++m_hopGeoIndex;
+    }
+    finishHopGeolocation();
+}
+
+void MainWindow::finishHopGeolocation()
+{
+    m_routeTestBusy = false;
+    if (!m_sheet)
+        return;
+
+    m_sheet->setRouteTestBusy(false);
+
+    QVector<BottomSheet::RouteHopView> views;
+    views.reserve(m_hopDisplays.size());
+    for (const HopDisplay &hop : m_hopDisplays) {
+        BottomSheet::RouteHopView view;
+        view.ttl = hop.ttl;
+        view.address = hop.address;
+        view.rttText = hop.rttText;
+        view.hasReply = hop.hasReply;
+        if (!hop.hasReply) {
+            view.location = QStringLiteral("无应答");
+        } else if (hop.geoOk) {
+            view.location = hop.location.isEmpty() ? QStringLiteral("未知") : hop.location;
+        } else {
+            view.location = QStringLiteral("未知");
+        }
+        views.append(view);
+    }
+    m_sheet->setRouteHops(views);
+
+    QString status = QStringLiteral("线路测试完成（%1）").arg(m_hopCountText);
+    if (m_routeTruncated)
+        status += QStringLiteral("（部分结果）");
+    m_sheet->setRouteStatus(status, false);
+
+    refreshIpPresentation();
+
+    // 开关在测试前就是开的：等地全部查完后按新数据决定能否继续显示。
+    if (m_sheet->showHopRoute() && !applyHopRouteToMap()) {
+        m_sheet->setShowHopRoute(false);
+        m_sheet->setRouteStatus(status + QStringLiteral("；可用跳点不足以绘制连线"), false);
+    }
+}
+
+bool MainWindow::applyHopRouteToMap()
+{
+    if (!m_map)
+        return false;
+
+    QVector<MapView::RoutePoint> points;
+    points.reserve(m_hopDisplays.size() + 1);
+    int validCount = 0;
+
+    // 起点「本机」：只有本机位置可信时才放；没有就整条线从第一个有效跳点开始。
+    if (m_hasOrigin && validGeoPoint(m_originLonLat.x(), m_originLonLat.y())) {
+        MapView::RoutePoint origin;
+        origin.lon = m_originLonLat.x();
+        origin.lat = m_originLonLat.y();
+        origin.label = QStringLiteral("本机");
+        origin.valid = true;
+        points.append(origin);
+        ++validCount;
+    }
+
+    // 每一跳都保留在数组里：无应答 / 无坐标的跳 valid=false，
+    // MapView 会在那里断线，而不是把前后两跳直接连成一条假线。
+    for (const HopDisplay &hop : m_hopDisplays) {
+        MapView::RoutePoint point;
+        point.lon = hop.lon;
+        point.lat = hop.lat;
+        point.ip = hop.address;
+        point.label = hop.location.isEmpty() ? hop.address : hop.location;
+        point.valid = hop.hasReply && hop.geoOk && validGeoPoint(hop.lon, hop.lat);
+        if (point.valid)
+            ++validCount;
+        points.append(point);
+    }
+
+    // 有效点不足两个就画不出线（一个点只会是孤立的圆点），保持默认线路。
+    if (validCount < 2)
+        return false;
+
+    m_map->setRouteHops(points);
+    m_map->setShowHopRoute(true);
+    return true;
 }
 
 void MainWindow::onProfileSelected(const QString &profileId)
 {
-    // 「节点」页选中变化 → 抽屉摘要 / 顶部卡片 / 地图标记三处同步。
+    // 「节点」页选中变化 → 抽屉摘要 / 卡片 / 地图标记三处同步。
     //
     // 这三处以前是构造函数里一个 connect 到 QListWidget::currentRowChanged 的
     // lambda。现在节点页是独立组件，选中语义由 ProfilesPage 负责（它按 id 记忆，
     // 不按行号 —— 过滤时行号会平移），窗口只接收"哪条被选中"这一个事实。
     m_selectedProfileId = profileId;
 
-    // 换了节点就把进行中的探测取消：否则上一次的结果会落在新节点的卡片上。
-    if (m_latency != nullptr)
-        m_latency->cancel();
+    // 已连接状态下另选一条节点：**不断开**现有连接，但必须停止展示旧节点的
+    // IP / 延迟 / 线路，并明确告诉用户“重新连接后才更新线路”。
+    const bool connectedNow = m_connected && m_conn
+                              && m_conn->state() == ConnectionController::State::Connected;
+    const QString activeId = m_conn ? m_conn->activeProfileId() : QString();
+    const bool switchedWhileConnected = connectedNow && !activeId.isEmpty()
+                                        && profileId != activeId;
+    if (switchedWhileConnected) {
+        clearConnectionInsight();
+        if (m_sheet) {
+            const QString tip = QStringLiteral("节点已切换，重新连接后更新线路");
+            m_sheet->setIpBarData(QStringLiteral("—"), QStringLiteral("—"), tip,
+                                  QStringLiteral("—"));
+            m_sheet->setIpDetailData(QStringLiteral("—"), tip, QStringLiteral("—"),
+                                     QStringLiteral("—"), QStringLiteral("—"));
+        }
+    }
+
+    // 连接洞察只跟“连接目标”走；这里不再取消 LatencyProbe ——
+    // 换节点并不会让已发起的测量落到新节点上（结果写入的是 m_insight*）。
+    // 断开 / 切换连接目标时由 clearConnectionInsight() 统一取消。
 
     // 「上次用的节点」落盘（SPEC settings.json 含 lastProfileId；
     // CONTRACT §schema 也定义了它）。
@@ -2500,14 +3485,7 @@ void MainWindow::onProfileSelected(const QString &profileId)
             m_sheet->setSummaryText(QStringLiteral("未选择节点"));
             m_sheet->setProtocolText(QString());   // 空串 → 抽屉里显示 "—"
         }
-        updateSheetDetail(nullptr);   // 概览四行一起退回中性
-        // 顶卡也要退回中性，否则"删完节点，卡片上还写着它的名字"。
-        if (m_topCardTitle)
-            m_topCardTitle->setText(QStringLiteral("未选择节点"));
-        if (m_topCardSub)
-            m_topCardSub->setText(QStringLiteral("未连接"));
-        if (m_topCardMeta)
-            m_topCardMeta->clear();
+        updateSheetDetail(nullptr);   // 卡片一起退回中性
         // 地图标记必须撤掉。
         //
         // 这条是自测抓出来的真 bug：删除正在连接的节点时，onStoreChanged()
@@ -2515,6 +3493,7 @@ void MainWindow::onProfileSelected(const QString &profileId)
         // 指向一个已经不存在的节点。用户看到的是"地图上还标着某个国家，
         // 而节点列表里根本没有它"。
         m_map->clearMarker();
+        syncQuickSwitchSelection();
         return;
     }
 
@@ -2524,20 +3503,11 @@ void MainWindow::onProfileSelected(const QString &profileId)
     //
     // 节点名这里**只放名字**：原来写的是 "%1 · 未连接"，把状态塞进名字那一格，
     // 于是窄窗口下节点名被截断成"🇭🇰_香…" —— 而"有没有连上"由按钮图标、
-    // 侧栏灯、顶卡副标题三处同时表达，不该再占最宝贵的那一格。
+    // 侧栏灯、节点卡小字三处同时表达，不该再占最宝贵的那一格。
     m_sheet->setSummaryText(p->name);
     m_sheet->setProtocolText(protocolDisplayName(p->protocol));
-    // 抽屉概览四行（协议/地址/传输/内核）：这三处同步里最容易被漏的一处 ——
-    // 折叠态两格改了、展开态的详情没改，用户拉开抽屉看到的还是横杠（QA 缺陷 ②）。
+    // 节点卡 / 协议卡同步（展开态）。
     updateSheetDetail(p);
-    if (m_topCardTitle)
-        m_topCardTitle->setText(p->name);
-    if (m_topCardSub)
-        m_topCardSub->setText(QStringLiteral("未连接"));
-    if (m_topCardMeta)
-        m_topCardMeta->setText(QStringLiteral("%1 · %2:%3")
-                                   .arg(protocolDisplayName(p->protocol), p->server)
-                                   .arg(p->port));
 
     QPointF lonLat;
     QString label;
@@ -2551,12 +3521,18 @@ void MainWindow::onProfileSelected(const QString &profileId)
         // 用户原话："现在地图没有连接的时候仍然会显示一个定位点"。
         // 旧实现是"断开态下选节点 → 画一个灰点（位置照样标出来）"，
         // 观感是"我还没连，地图上就已经标着一个国家"，很容易被读成
-        // "已经连上了这台机器"。现在未连接 = 不画（连灰点也不画），
-        // 位置信息交给抽屉摘要与顶部卡片（那里写着节点名与 host:port）。
-        m_map->setMarkerActive(m_connected);
+        // "已经连上了这台机器"。现在未连接 = 不画（连灰点也不画）。
+        //
+        // 已连接状态下另选了别的节点时也先不点亮：那条连接仍指向旧节点，
+        // 亮一个新点会让人以为已经切过去了。
+        m_map->setMarkerActive(m_connected && !switchedWhileConnected);
     } else {
         m_map->clearMarker();
     }
+
+    // 快捷切换列表里同步高亮这一条。IP 展示只在连接目标变化时才更新，
+    // 由连接洞察负责，这里不再按“选中项”重查地址。
+    syncQuickSwitchSelection();
 }
 
 void MainWindow::refreshSubscriptionById(const QString &subscriptionId)
@@ -2613,6 +3589,10 @@ void MainWindow::onConnectionStateChanged(int state)
     switch (static_cast<S>(state)) {
     case S::Connecting:
         m_statusText->setText(QStringLiteral("连接中…"));
+        // 同一颗按钮进入"进行中"：置灰 + 改文案，避免用户重复点击。
+        setConnectButtonBusy(QStringLiteral("连接中…"));
+        // 还未连上：取消在途查询并清空上一轮的 IP / 延迟 / 线路。
+        clearConnectionInsight();
         // F3：连接中必须给琥珀色反馈。这段是"用户点完连接后 1~3 秒"里唯一的
         // 视觉信号 —— 原来这里只有一行文字，而文字在抽屉里的状态行、不在视线焦点上，
         // 侧栏灯一直灰着，用户会再点一次（触发 BUSY）或以为卡死。
@@ -2625,33 +3605,21 @@ void MainWindow::onConnectionStateChanged(int state)
         m_statusText->setText(QStringLiteral("已连接"));
         appendLog(QStringLiteral("已连接（本地代理 127.0.0.1:%1 / :%2）")
                       .arg(m_conn->socksPort()).arg(m_conn->httpPort()));
-        // 端口行必须在这里**再刷一次**。
-        //
-        // 实测抓到的真 bug（@qa 提的验收判据把它逼出来的）：占住 10808 后
-        // 连接，控制器顺延到 10809/10810，但抽屉那行仍显示 10808/10809。
-        // 原因是这一行只在 onProfileSelected() 里刷过，而那时还没连上；
-        // 连接成功后没有任何人再刷它。
-        //
-        // 后果比"不显示"严重：用户会照 10808 去配浏览器，然后连不上，
-        // 而界面上一路显示"已连接"。
-        if (m_sheetPorts)
-            m_sheetPorts->setText(localPortsDisplay());
-        // 地图打点：用节点名启发式定位（真实 IP 地理库是后续任务）
-        if (const Profile *p = currentProfile()) {
-            QPointF lonLat;
-            QString label;
-            if (guessLocation(p->name, &lonLat, &label)) {
-                m_map->setMarker(lonLat, label);
-                m_map->setMarkerActive(true);   // 亮色 + 光晕
-                m_map->centerOn(lonLat.x(), lonLat.y());
-            } else {
-                m_map->clearMarker();
-            }
-        }
+        // 连接目标优先取 activeProfileId；测试 / 部分状态里退回当前选中节点。
+        const Profile *p = connectionProfile();
+        if (!p)
+            p = currentProfile();
+        // 自动检测：延迟 / 节点 IP 地理 / 本机位置。
+        // 地图 marker 也由 updateMapInsight() 统一更新；地理尚未返回时先用
+        // guessLocation 兜底，保证"Connected 就能看到标记"的既有行为。
+        startConnectionInsight(p);
         break;
     }
     case S::Disconnecting:
         m_statusText->setText(QStringLiteral("断开中…"));
+        setConnectButtonBusy(QStringLiteral("断开中…"));
+        // 断开中同样是"正在动"：取消在途查询，避免结果在断开后才落地。
+        clearConnectionInsight();
         // 断开中也是"正在动"：沿用 pending 琥珀，语义是"请稍等"，
         // 而不是给它单独造第五个颜色（用户分辨不出"连接中的琥珀"和"断开中的另一个琥珀"）。
         setStatusDotPhase(DotPhase::Pending);
@@ -2661,15 +3629,9 @@ void MainWindow::onConnectionStateChanged(int state)
     case S::Disconnected:
         setRunningState(false);
         m_statusText->setText(QStringLiteral("已停止"));
-        // 端口行退回"设置值"文案：连接期间显示的是实际端口，断开后那个
-        // 数字已经不代表任何东西，留着会让用户以为下次还是那个。
-        if (m_sheetPorts)
-            m_sheetPorts->setText(localPortsDisplay());
-        // 断开 = 地图上不该再有定位点（用户明确要求）。
-        // setMarkerActive(false) 现在是"整段不画"而不是"转灰"：
-        // 点位坐标留在 MapView 里，下次连上同一节点可以直接亮出来，
-        // 但**未连接期间一个像素都不画**。
-        m_map->setMarkerActive(false);
+        // 断开 = 地图上不该再有定位点、IP 栏回到空状态。
+        // 在途回调由 generation 丢弃（见 clearConnectionInsight）。
+        clearConnectionInsight();
         break;
     case S::Failed:
         setRunningState(false);
@@ -2680,8 +3642,8 @@ void MainWindow::onConnectionStateChanged(int state)
         setStatusDotPhase(DotPhase::Failed);
         if (m_statusDot)
             m_statusDot->setToolTip(QStringLiteral("连接失败"));
-        // 失败同样不该留点：没连上就是没连上，地图上标着一个国家只会误导。
-        m_map->setMarkerActive(false);
+        // 失败时同样回到空状态：连接未建立，任何地址都是假的。
+        clearConnectionInsight();
         break;
     }
 }
@@ -2697,37 +3659,48 @@ void MainWindow::onConnectionError(const QString &message, const QString &code)
     statusBar()->showMessage(message, 8000);
 }
 
-bool MainWindow::guessLocation(const QString &name, QPointF *lonLat, QString *label)
+bool MainWindow::guessLocation(const QString &name, QPointF *lonLat, QString *label,
+                               QString *regionCode)
 {
     // 节点名启发式：机场普遍在名字里带国家/城市（含 emoji 国旗）。
     // 认不出就返回 false，让调用方清掉标记——**绝不猜**（错误的标记比没有更糟）。
-    struct Entry { const char *key; double lon; double lat; const char *city; };
+    //
+    // code 是 ISO 3166-1 两位国家/地区代码：折叠态「连接 IP · 地区」块用它
+    // 显示地区，地图标记仍只用城市名。两者共用同一张表，避免"地图认得东京、
+    // IP 块却认不出"这种同源数据的分裂。
+    struct Entry {
+        const char *key;
+        double lon;
+        double lat;
+        const char *city;
+        const char *code;
+    };
     static const Entry kTable[] = {
-        {"东京", 139.69, 35.68, "Tokyo"},       {"tokyo", 139.69, 35.68, "Tokyo"},
-        {"日本", 139.69, 35.68, "Tokyo"},       {"japan", 139.69, 35.68, "Japan"},
-        {"大阪", 135.50, 34.69, "Osaka"},       {"osaka", 135.50, 34.69, "Osaka"},
-        {"香港", 114.17, 22.32, "Hong Kong"},   {"hong", 114.17, 22.32, "Hong Kong"},
-        {"台湾", 121.56, 25.03, "Taipei"},      {"台北", 121.56, 25.03, "Taipei"},
-        {"taiwan", 121.56, 25.03, "Taipei"},    {"taipei", 121.56, 25.03, "Taipei"},
-        {"新加坡", 103.82, 1.35, "Singapore"},  {"singapore", 103.82, 1.35, "Singapore"},
-        {"韩国", 126.98, 37.57, "Seoul"},       {"首尔", 126.98, 37.57, "Seoul"},
-        {"korea", 126.98, 37.57, "Seoul"},      {"seoul", 126.98, 37.57, "Seoul"},
-        {"美国", -118.24, 34.05, "Los Angeles"},{"洛杉矶", -118.24, 34.05, "Los Angeles"},
-        {"los angeles", -118.24, 34.05, "Los Angeles"},
-        {"纽约", -74.01, 40.71, "New York"},    {"new york", -74.01, 40.71, "New York"},
-        {"西雅图", -122.33, 47.61, "Seattle"},  {"seattle", -122.33, 47.61, "Seattle"},
-        {"硅谷", -122.03, 37.35, "San Jose"},   {"san jose", -122.03, 37.35, "San Jose"},
-        {"英国", -0.13, 51.51, "London"},       {"伦敦", -0.13, 51.51, "London"},
-        {"london", -0.13, 51.51, "London"},
-        {"德国", 8.68, 50.11, "Frankfurt"},     {"法兰克福", 8.68, 50.11, "Frankfurt"},
-        {"frankfurt", 8.68, 50.11, "Frankfurt"},
-        {"荷兰", 4.90, 52.37, "Amsterdam"},     {"阿姆斯特丹", 4.90, 52.37, "Amsterdam"},
-        {"俄罗斯", 37.62, 55.76, "Moscow"},     {"莫斯科", 37.62, 55.76, "Moscow"},
-        {"澳大利亚", 151.21, -33.87, "Sydney"}, {"悉尼", 151.21, -33.87, "Sydney"},
-        {"sydney", 151.21, -33.87, "Sydney"},
-        {"法国", 2.35, 48.86, "Paris"},         {"巴黎", 2.35, 48.86, "Paris"},
-        {"土耳其", 28.98, 41.01, "Istanbul"},   {"istanbul", 28.98, 41.01, "Istanbul"},
-        {"印度", 72.88, 19.08, "Mumbai"},       {"mumbai", 72.88, 19.08, "Mumbai"},
+        {"东京", 139.69, 35.68, "Tokyo", "JP"},       {"tokyo", 139.69, 35.68, "Tokyo", "JP"},
+        {"日本", 139.69, 35.68, "Tokyo", "JP"},       {"japan", 139.69, 35.68, "Japan", "JP"},
+        {"大阪", 135.50, 34.69, "Osaka", "JP"},       {"osaka", 135.50, 34.69, "Osaka", "JP"},
+        {"香港", 114.17, 22.32, "Hong Kong", "HK"},   {"hong", 114.17, 22.32, "Hong Kong", "HK"},
+        {"台湾", 121.56, 25.03, "Taipei", "TW"},      {"台北", 121.56, 25.03, "Taipei", "TW"},
+        {"taiwan", 121.56, 25.03, "Taipei", "TW"},    {"taipei", 121.56, 25.03, "Taipei", "TW"},
+        {"新加坡", 103.82, 1.35, "Singapore", "SG"},  {"singapore", 103.82, 1.35, "Singapore", "SG"},
+        {"韩国", 126.98, 37.57, "Seoul", "KR"},       {"首尔", 126.98, 37.57, "Seoul", "KR"},
+        {"korea", 126.98, 37.57, "Seoul", "KR"},      {"seoul", 126.98, 37.57, "Seoul", "KR"},
+        {"美国", -118.24, 34.05, "Los Angeles", "US"},{"洛杉矶", -118.24, 34.05, "Los Angeles", "US"},
+        {"los angeles", -118.24, 34.05, "Los Angeles", "US"},
+        {"纽约", -74.01, 40.71, "New York", "US"},    {"new york", -74.01, 40.71, "New York", "US"},
+        {"西雅图", -122.33, 47.61, "Seattle", "US"},  {"seattle", -122.33, 47.61, "Seattle", "US"},
+        {"硅谷", -122.03, 37.35, "San Jose", "US"},   {"san jose", -122.03, 37.35, "San Jose", "US"},
+        {"英国", -0.13, 51.51, "London", "GB"},       {"伦敦", -0.13, 51.51, "London", "GB"},
+        {"london", -0.13, 51.51, "London", "GB"},
+        {"德国", 8.68, 50.11, "Frankfurt", "DE"},     {"法兰克福", 8.68, 50.11, "Frankfurt", "DE"},
+        {"frankfurt", 8.68, 50.11, "Frankfurt", "DE"},
+        {"荷兰", 4.90, 52.37, "Amsterdam", "NL"},     {"阿姆斯特丹", 4.90, 52.37, "Amsterdam", "NL"},
+        {"俄罗斯", 37.62, 55.76, "Moscow", "RU"},     {"莫斯科", 37.62, 55.76, "Moscow", "RU"},
+        {"澳大利亚", 151.21, -33.87, "Sydney", "AU"}, {"悉尼", 151.21, -33.87, "Sydney", "AU"},
+        {"sydney", 151.21, -33.87, "Sydney", "AU"},
+        {"法国", 2.35, 48.86, "Paris", "FR"},         {"巴黎", 2.35, 48.86, "Paris", "FR"},
+        {"土耳其", 28.98, 41.01, "Istanbul", "TR"},   {"istanbul", 28.98, 41.01, "Istanbul", "TR"},
+        {"印度", 72.88, 19.08, "Mumbai", "IN"},       {"mumbai", 72.88, 19.08, "Mumbai", "IN"},
     };
 
     const QString lower = name.toLower();
@@ -2735,6 +3708,8 @@ bool MainWindow::guessLocation(const QString &name, QPointF *lonLat, QString *la
         if (lower.contains(QString::fromUtf8(e.key))) {
             *lonLat = QPointF(e.lon, e.lat);
             *label = QString::fromUtf8(e.city);
+            if (regionCode != nullptr)
+                *regionCode = QString::fromLatin1(e.code);
             return true;
         }
     }

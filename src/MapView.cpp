@@ -1,6 +1,9 @@
 #include "MapView.h"
 
+#include "Theme.h"
+
 #include <QFile>
+#include <QFontMetricsF>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -97,6 +100,34 @@ QPointF MapView::toScreen(const QPointF &normalized) const
     return QPointF(originX + normalized.x() * w, originY + normalized.y() * h);
 }
 
+bool MapView::validLonLat(const QPointF &lonLat) const
+{
+    // std::isfinite 挡掉 NaN/Inf（上游解析失败时可能传进来）；
+    // 经纬度范围与 project() 的约定保持一致。
+    return std::isfinite(lonLat.x()) && std::isfinite(lonLat.y())
+        && lonLat.x() >= -180.0 && lonLat.x() <= 180.0
+        && lonLat.y() >= -90.0 && lonLat.y() <= 90.0;
+}
+
+QPointF MapView::copyNearestTo(const QPointF &screen, double targetX) const
+{
+    const double worldW = width() * m_zoom;
+    if (worldW <= 1.0)
+        return screen;
+    // 第 k 份副本的 x = screen.x() + k*worldW，取离 targetX 最近的那份。
+    const double k = std::round((targetX - screen.x()) / worldW);
+    return QPointF(screen.x() + k * worldW, screen.y());
+}
+
+bool MapView::markerCovers(const QPointF &lonLat) const
+{
+    if (!m_markerActive || !validLonLat(m_marker) || !validLonLat(lonLat))
+        return false;
+    // 经度差要过一遍环绕（179.9 与 -179.9 实际只差 0.2°）。
+    const double dLon = std::abs(wrapLongitude(m_marker.x() - lonLat.x()));
+    return dLon < 0.02 && std::abs(m_marker.y() - lonLat.y()) < 0.02;
+}
+
 void MapView::setMarker(const QPointF &lonLat, const QString &label)
 {
     m_marker = lonLat;
@@ -137,6 +168,51 @@ void MapView::setAccentColor(const QColor &color)
         return;   // 幂等：换色入口可能被重复调用（启动灌值 + 用户点击）
     m_accentColor = color;
     update();
+}
+
+void MapView::setRouteEndpoints(const QPointF &originLonLat, const QString &originLabel,
+                                const QPointF &destinationLonLat, const QString &destinationLabel)
+{
+    m_routeOrigin = originLonLat;
+    m_routeDestination = destinationLonLat;
+    m_routeOriginLabel = originLabel;
+    m_routeDestinationLabel = destinationLabel;
+    // 只要调用过就开启；坐标是否可用在绘制时再校验（hasRoute()）。
+    // 这样上游可以先设坐标、后补有效值，不必反复开关。
+    m_routeEnabled = true;
+    update();
+}
+
+void MapView::clearRoute()
+{
+    m_routeOrigin = QPointF(-1.0, -1.0);
+    m_routeDestination = QPointF(-1.0, -1.0);
+    m_routeOriginLabel.clear();
+    m_routeDestinationLabel.clear();
+    m_routeHops.clear();
+    m_routeEnabled = false;
+    m_showHopRoute = false;
+    update();
+}
+
+void MapView::setRouteHops(const QVector<RoutePoint> &hops)
+{
+    m_routeHops = hops;
+    update();
+}
+
+void MapView::setShowHopRoute(bool enabled)
+{
+    if (m_showHopRoute == enabled)
+        return;
+    m_showHopRoute = enabled;
+    update();
+}
+
+bool MapView::hasRoute() const
+{
+    // 默认线路是否真正可画：开关打开且两端坐标都合法。
+    return m_routeEnabled && validLonLat(m_routeOrigin) && validLonLat(m_routeDestination);
 }
 
 void MapView::centerOn(double lon, double lat, double zoom)
@@ -220,6 +296,213 @@ void MapView::clampPan()
     }
 }
 
+void MapView::drawRoute(QPainter &painter, const Theme::Palette &theme, bool drawCurve)
+{
+    if (!hasRoute())
+        return;
+
+    // 起点先选离视口中心最近的横向副本；终点再选离起点最近的一份。
+    // 逐点选副本是避免"从东经 170° 画到西经 170° 却横跨整张地图"的关键。
+    const QPointF origin = copyNearestTo(
+        toScreen(project(m_routeOrigin.x(), m_routeOrigin.y())), width() / 2.0);
+    const QPointF destination = copyNearestTo(
+        toScreen(project(m_routeDestination.x(), m_routeDestination.y())), origin.x());
+
+    const QColor accent = m_accentColor;
+    const QColor lineColor(accent.red(), accent.green(), accent.blue(), 200);
+    const QColor glowColor(accent.red(), accent.green(), accent.blue(), 50);
+
+    if (drawCurve) {
+        const QPointF delta = destination - origin;
+        const double length = std::hypot(delta.x(), delta.y());
+        if (length > 1.5) {
+            // 法线统一取"向上"的一侧，弧线像一条悬在地图上的连线，而不是直尺线。
+            QPointF normal(-delta.y() / length, delta.x() / length);
+            if (normal.y() > 0.0)
+                normal = -normal;
+            const double bend = qMin(length * 0.18, 90.0);
+            const QPointF control = (origin + destination) / 2.0 + normal * bend;
+
+            QPainterPath path(origin);
+            path.quadTo(control, destination);
+
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(glowColor, 6.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPath(path);
+            painter.setPen(QPen(lineColor, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.drawPath(path);
+        }
+    }
+
+    // 起点：空心圆 + 光晕。空心是为了与终点的实心强调色点形成语义区分。
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(glowColor);
+    painter.drawEllipse(origin, 9.0, 9.0);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(lineColor, 2.0));
+    painter.drawEllipse(origin, 5.0, 5.0);
+
+    // 终点：若现有节点标记已经画在同一位置，直接复用，避免同色圆点叠出脏边。
+    const bool markerAtDestination = markerCovers(m_routeDestination);
+    if (!markerAtDestination) {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 40));
+        painter.drawEllipse(destination, 14.0, 14.0);
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 90));
+        painter.drawEllipse(destination, 8.0, 8.0);
+        painter.setBrush(accent);
+        painter.setPen(QPen(accent.lighter(145), 1.5));
+        painter.drawEllipse(destination, 4.5, 4.5);
+    }
+
+    // 标签：小号，复用标记标签的圆角底板与主题色。
+    QFont font = painter.font();
+    font.setPointSize(9);
+    painter.setFont(font);
+    const QFontMetricsF metrics(font);
+    const QRectF viewport(this->rect());
+
+    auto drawLabel = [&](const QRectF &box, const QString &text) {
+        if (text.isEmpty() || !viewport.intersects(box))
+            return;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(theme.mapLabelBg);
+        painter.drawRoundedRect(box, 5, 5);
+        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(box, 5, 5);
+        painter.setPen(theme.mapLabelText);
+        painter.drawText(box, Qt::AlignCenter, text);
+    };
+
+    // 终点标签优先；标记已在终点且自带标签时不再重复画一份。
+    QRectF destinationBox;
+    bool hasDestinationBox = false;
+    if (!(markerAtDestination && !m_markerLabel.isEmpty())
+        && !m_routeDestinationLabel.isEmpty()) {
+        const QRectF textRect = metrics.boundingRect(m_routeDestinationLabel);
+        destinationBox = QRectF(destination.x() + 12.0,
+                                destination.y() - (textRect.height() + 6.0) / 2.0,
+                                textRect.width() + 12.0, textRect.height() + 6.0);
+        if (destinationBox.right() > width() - 2.0)
+            destinationBox.moveLeft(destination.x() - 12.0 - destinationBox.width());
+        hasDestinationBox = true;
+        drawLabel(destinationBox, m_routeDestinationLabel);
+    }
+
+    // 起点标签放在点上方；与终点标签冲突时继续上移，极端情况下改放点下方。
+    const QString originText = m_routeOriginLabel.isEmpty()
+        ? QStringLiteral("本机") : m_routeOriginLabel;
+    const QRectF originTextRect = metrics.boundingRect(originText);
+    QRectF originBox(origin.x() - (originTextRect.width() + 12.0) / 2.0,
+                     origin.y() - 14.0 - (originTextRect.height() + 6.0),
+                     originTextRect.width() + 12.0, originTextRect.height() + 6.0);
+    if (hasDestinationBox && originBox.intersects(destinationBox))
+        originBox.moveBottom(destinationBox.top() - 4.0);
+    if (originBox.top() < 2.0)
+        originBox.moveTop(origin.y() + 14.0);
+    drawLabel(originBox, originText);
+}
+
+void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
+{
+    if (!m_showHopRoute)
+        return;
+
+    int validCount = 0;
+    for (const RoutePoint &hop : m_routeHops) {
+        if (hop.valid && validLonLat(QPointF(hop.lon, hop.lat)))
+            ++validCount;
+    }
+    // 少于两个可用点就没有线段可画；但不清空线路数据，默认线路由调用方决定去留。
+    if (validCount < 2)
+        return;
+
+    const int count = m_routeHops.size();
+    QVector<QPointF> screen(count);
+    QVector<bool> drawable(count, false);
+
+    // 逐点选择横向副本：段首选视口中心附近，段内选离上一个有效点最近的一份。
+    // 遇到无效点就复位 inSegment，下一段重新从视口中心开始 —— 绝不跨缺失跳连线。
+    QPointF previous;
+    bool inSegment = false;
+    for (int i = 0; i < count; ++i) {
+        const RoutePoint &hop = m_routeHops.at(i);
+        const QPointF lonLat(hop.lon, hop.lat);
+        if (!hop.valid || !validLonLat(lonLat)) {
+            inSegment = false;
+            continue;
+        }
+        const QPointF base = toScreen(project(hop.lon, hop.lat));
+        const QPointF point = inSegment
+            ? copyNearestTo(base, previous.x())
+            : copyNearestTo(base, width() / 2.0);
+        screen[i] = point;
+        drawable[i] = true;
+        previous = point;
+        inSegment = true;
+    }
+
+    const QColor accent = m_accentColor;
+    const QColor lineColor(accent.red(), accent.green(), accent.blue(), 200);
+    const QColor glowColor(accent.red(), accent.green(), accent.blue(), 50);
+
+    // 连续有效段：只有相邻两点都有效才连线；无效点天然把路径切断。
+    QPainterPath path;
+    for (int i = 0; i < count; ++i) {
+        if (!drawable.at(i))
+            continue;
+        if (i == 0 || !drawable.at(i - 1))
+            path.moveTo(screen.at(i));
+        else
+            path.lineTo(screen.at(i));
+    }
+
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(glowColor, 6.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(path);
+    painter.setPen(QPen(lineColor, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(path);
+
+    // 每个有效跳点：小圆点 + 序号圆标（序号 = 数组下标 + 1，保持真实顺序）。
+    QFont font = painter.font();
+    font.setPointSize(7);
+    painter.setFont(font);
+    const QFontMetricsF metrics(font);
+    const QRectF viewport(this->rect());
+
+    for (int i = 0; i < count; ++i) {
+        if (!drawable.at(i))
+            continue;
+        const QPointF point = screen.at(i);
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 70));
+        painter.drawEllipse(point, 6.0, 6.0);
+        painter.setBrush(accent);
+        painter.setPen(QPen(accent.lighter(145), 1.0));
+        painter.drawEllipse(point, 3.0, 3.0);
+
+        const QString number = QString::number(i + 1);
+        const QRectF textRect = metrics.boundingRect(number);
+        const double radius = qMax(textRect.width(), textRect.height()) / 2.0 + 4.0;
+        const QPointF badge = point + QPointF(10.0, -10.0);
+        const QRectF badgeBox(badge.x() - radius, badge.y() - radius,
+                              radius * 2.0, radius * 2.0);
+        if (!viewport.intersects(badgeBox))
+            continue;
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(theme.mapLabelBg);
+        painter.drawEllipse(badgeBox);
+        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(badgeBox);
+        painter.setPen(theme.mapLabelText);
+        painter.drawText(badgeBox, Qt::AlignCenter, number);
+    }
+}
+
 void MapView::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event)
@@ -232,43 +515,20 @@ void MapView::paintEvent(QPaintEvent *event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
+    // 所有颜色从当前主题取：深色 / 浅色切换时，MainWindow 只需要 update()，
+    // 不必再逐个 setter 灌色。地图是自绘的，QSS 管不到它。
+    const Theme::Palette &theme = Theme::palette();
+
     // ★ 一行控制整层 alpha：海洋底、网格、陆地、标记**全部**跟着变，
     //   不需要逐个改颜色里的 alpha 值（那样每个颜色都得乘一遍，容易漏）。
     painter.setOpacity(m_contentOpacity);
 
-    // 海洋底：垂直渐变而非纯色。
-    //   · 纯色是"复古感"的主要来源之一 —— 大片单色让画面发闷、没有纵深。
-    //   · 从顶部偏蓝的深空色过渡到底部近黑，模拟"从高空看向夜色地表"的观感。
-    //   · 仍然写不透明色，透明度统一由上面的 painter.setOpacity 控制
-    //     （在颜色里再塞 alpha 会和 setOpacity 相乘，曲线变成非线性的）。
-    // ⚠️ 配色演进（2026-11-28，两轮；第一轮我的判断是错的）
-    //
-    // 【第一轮：色相统一 —— 方向对，做法错】
-    //   用户最初说"默认强调色是紫色，结果地图上蓝色，抽屉又是灰色"。
-    //   我测出地图海洋 H=219°、强调色 H=246°，差 27°，于是把地图色相
-    //   旋到 246°（紫），并精确保持亮度不变。
-    //   用户看完说："配色虽然统一了，就是感觉怪怪的"。
-    //
-    // 【为什么怪 —— 第二轮才想明白】
-    //   实测整窗 **97.6% 的像素 L<0.05**（几乎全黑）。在这种底子上，
-    //   色相差 27° 人眼分辨不出来，能分辨的只有**亮度**。
-    //   我把强调色（本该是小面积点缀）扩展成了 60% 面积的背景色 ——
-    //   紫色在暗处比蓝色更有"色彩感"，铺满就成了"一块紫色的东西"，
-    //   而不是"深色背景"。
-    //
-    // 【第二轮：回冷色 + 提明度】
-    //   · 色相回 **H=219° 冷蓝**，**饱和度 61% → 40%**：大面积更沉，
-    //     读作中性背景而不是色块；
-    //   · **明度提一档**（海洋中 V 15%→19%，陆地 V 31%→38%）：
-    //     让层次来自亮度，而不是靠色相硬撑；
-    //   · 强调色 #7A6CFF 仍只出现在**小面积**（选中态/按钮/连线/图标）。
-    //
-    //   这是深色 UI 的通行做法：背景低饱和冷色，品牌色只做点缀。
-    //   第一轮我把这条搞反了。
+    // 海洋底：垂直渐变而非纯色 —— 大片单色会让画面发闷、没有纵深。
+    // 深色主题是"从高空看夜色地表"，浅色主题是"纸质地图的浅蓝海面"。
     QLinearGradient ocean(0, 0, 0, height());
-    ocean.setColorAt(0.0, QColor(0x16, 0x1b, 0x26));   // H=219° 冷蓝
-    ocean.setColorAt(0.55, QColor(0x1a, 0x20, 0x2b));  // H=219° 冷蓝
-    ocean.setColorAt(1.0, QColor(0x10, 0x14, 0x1d));   // H=219° 冷蓝
+    ocean.setColorAt(0.0, theme.mapOceanTop);
+    ocean.setColorAt(0.55, theme.mapOceanMid);
+    ocean.setColorAt(1.0, theme.mapOceanBottom);
     painter.fillRect(rect(), ocean);
 
     // ------------------------------------------------------------------
@@ -305,10 +565,8 @@ void MapView::paintEvent(QPaintEvent *event)
         ? static_cast<int>(std::ceil((this->width() - originX) / worldW)) + 1
         : 1;
 
-    // 经纬网格：压得更暗、更细。
-    //   原来 #1e242c 在深色海洋上仍然抢眼，网格线会和陆地块争视觉焦点。
-    //   现代地图产品（如 Mapbox 深色主题）的网格几乎不可见，只提供空间参照。
-    painter.setPen(QPen(QColor(0x25, 0x2c, 0x3a, 140), 0.8));
+    // 经纬网格：只提供空间参照，不抢陆地的视觉焦点（浅色主题下同样压得很淡）。
+    painter.setPen(QPen(theme.mapGrid, 0.8));
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
         const double dx = copy * worldW;
         for (int lon = -180; lon <= 180; lon += 30) {
@@ -326,42 +584,19 @@ void MapView::paintEvent(QPaintEvent *event)
         }
     }
 
-    // 陆地：双色填充 + 发光边缘。
-    //   纯单色填充（原来的 #1f262e）让所有大陆平贴在同一个平面上，没有体积感。
-    //   现代做法是"底色 + 比底色略亮的描边"，描边勾出海岸线，形成微弱的立体感；
-    //   再用一次带 alpha 的粗描边在外侧做柔光，让陆地像从海洋里浮起来。
-    //   两遍绘制是有代价的（126 个多边形 × 2665 个点），但只在 paintEvent 里跑，
-    //   且缩放到 8x 时仍然流畅，因此不做额外缓存 —— 缓存会在缩放/平移时失效，
-    //   反而增加复杂度。
-    // 陆地填充 #444E61（H=219° 冷蓝，2026-11-28 第二轮配色）。
-    // ⚠️ 本行注释曾经写的是 #2B3C4F，而代码早已改成紫色 #3A3562 ——
-    //    注释和代码对不上，照着注释改色的人会改错地方。现已同步。
-    //
-    // 为什么必须换（「主界面中间空荡荡」的算术原因）：
-    //   · #182230 的 L = 0.01552，海洋中段 #111826 的 L = 0.01086，
-    //     离屏实测对比度只有 **1.08:1**（按海洋顶算 1.13:1）；
-    //   · 暗场下人眼要 ≥1.30:1 才能稳定分辨相邻两个色块。低于它，
-    //     126 块大陆全部"沉进"海里 —— 地图不是没内容，是内容看不见。
-    //   · #444E61 的 L = 0.07541 → 对海洋中段 **1.71:1**，大陆轮廓明确浮起。
-    //     （注：旧注释写 #2B3C4F 的 L=0.04384 是错的，真值 0.04310。）
-    //     这个量级正是 Mapbox dark 系陆地色的档位，冷而不艳。
-    //   · 为什么陆地可以比抽屉底板 #24272E（L=0.02213）还亮：
-    //     层级靠**面积与位置**区分（地图铺满整屏、面板是浮层），不靠压暗地图。
-    //     反过来做（把地图压到比面板还暗）会得到"一块看不清的深底 + 一块亮面板"，
-    //     视觉重心直接跑到面板上 —— 这才是真正破坏层次的做法。
-    //   · 只改**填充**，不改描边：外发光 #2E4A6B@55 / 海岸线 #415C7D 都必须比填充
-    //     更亮才形成"底色 + 亮边"的层次；若一并提亮就变成"亮块 + 亮边"，边界反而消失。
-    painter.setBrush(QColor(0x44, 0x4e, 0x61));
+    // 陆地：底色 + 比底色略亮的描边，形成微弱的立体感；
+    // 再用一次带 alpha 的粗描边在外侧做柔光，让陆地像从海洋里浮起来。
+    // 三档颜色（填充 / 柔光 / 海岸线）全部来自 Theme::palette()。
+    painter.setBrush(theme.mapLand);
 
     // 每份世界各画一遍，实现横向无缝衔接。
     for (int copy = copyStart; copy <= copyEnd; ++copy) {
         const double dx = copy * worldW;
 
-        // 第一遍：外侧柔光（粗、低 alpha）
-        //   这里是**陆地填充的第二次覆盖**（同一色值），必须与上面的 F2 值同步改，
-        //   否则第二遍又会把陆地刷回旧色 —— 症状是"改了颜色但屏幕没变"。
-        painter.setBrush(QColor(0x44, 0x4e, 0x61));
-        painter.setPen(QPen(QColor(0x52, 0x60, 0x78, 55), 2.6));
+        // 第一遍：外侧柔光（粗、低 alpha）。
+        // 填充与柔光都取自主题，避免"改了主题但第二遍又刷回旧色"。
+        painter.setBrush(theme.mapLand);
+        painter.setPen(QPen(theme.mapGlow, 2.6));
         QVector<QPolygonF> screenLand;
         screenLand.reserve(m_land.size());
         for (const QPolygonF &land : m_land) {
@@ -375,10 +610,17 @@ void MapView::paintEvent(QPaintEvent *event)
 
         // 第二遍：清晰的海岸线（细、高 alpha）
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(0x5e, 0x70, 0x91), 0.9));
+        painter.setPen(QPen(theme.mapCoast, 0.9));
         for (const QPolygonF &polygon : screenLand)
             painter.drawPolygon(polygon);
     }
+
+    // 连接线路：铺在节点标记下方，保证标记圆点始终压在线上。
+    // 开启跳点模式时只画跳点线 + 起终点标记，不再画默认曲线（避免两条线重叠）。
+    if (m_showHopRoute)
+        drawHopRoute(painter, theme);
+    if (m_routeEnabled)
+        drawRoute(painter, theme, !m_showHopRoute);
 
     // 位置标记
     //   环绕模式下同一经纬度可能同时出现在多个副本里，但只需画"离视口最近"
@@ -426,8 +668,8 @@ void MapView::paintEvent(QPaintEvent *event)
         }
 
         // 实心圆点：活跃 = 强调色圆点 + 提亮环；非活跃 = 灰点 + 中灰环
-        painter.setBrush(m_markerActive ? accent : QColor(0x6E, 0x73, 0x82));
-        painter.setPen(QPen(m_markerActive ? ringColor : QColor(0x8a, 0x8f, 0x9e),
+        painter.setBrush(m_markerActive ? accent : theme.textTertiary);
+        painter.setPen(QPen(m_markerActive ? ringColor : theme.textTertiary.lighter(120),
                             1.5));
         painter.drawEllipse(center, 4.5, 4.5);
 
@@ -450,12 +692,12 @@ void MapView::paintEvent(QPaintEvent *event)
                        textRect.width(), textRect.height());
 
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(0x22, 0x27, 0x31, 230));
-            painter.drawRoundedRect(box, 4, 4);
-            painter.setPen(QPen(QColor(0x43, 0x4c, 0x5c), 1.0));
+            painter.setBrush(theme.mapLabelBg);
+            painter.drawRoundedRect(box, 6, 6);
+            painter.setPen(QPen(theme.mapLabelBorder, 1.0));
             painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(box, 4, 4);
-            painter.setPen(m_markerActive ? QColor(0xe4, 0xe6, 0xea) : QColor(0x8a, 0x8f, 0x9e));
+            painter.drawRoundedRect(box, 6, 6);
+            painter.setPen(m_markerActive ? theme.mapLabelText : theme.mapLabelTextDim);
             painter.drawText(box, Qt::AlignCenter, markerText);
         }
     }

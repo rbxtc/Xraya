@@ -97,6 +97,31 @@ public:
     void cancel();
     bool isBusy() const { return m_busy; }
 
+    // ---- 测试缝（仅测试用，产品路径不调用）----
+    //
+    // 为什么要开这个口子（@后端 2026-11-28 提的具体请求）：
+    //   "预算在换候选后仍会触发"这个坑，**没有它就没法测**。
+    //   原因是候选来自真实 DNS，而拒绝连接是毫秒级返回 —— 走不到预算路径。
+    //   要触发预算，必须有**多个都会挂住**的候选，而这只能靠注入。
+    //
+    // 只注入候选、不替换 socket：替换 socket 要引入工厂接口、改动面大；
+    // 而"多候选"这一件事就足够复现那个坑。注入 TEST-NET 地址
+    // （192.0.2.1/2/3，RFC 5737 保证不可路由）即可让每个候选都挂住。
+    //
+    // 语义：设置后 probe() **跳过 DNS**，直接用这份候选。
+    void setCandidatesForTest(const QList<QHostAddress> &candidates);
+    void clearCandidatesForTest();
+
+    // ---- 可单测的纯函数（不碰网络）----
+    //
+    // 把"IPv6 优先排序"抽成静态纯函数，是为了让这条**用户明确要求的
+    // 语义**能被单测钉住 —— 否则只能靠起真 socket 验证，而那样每个用例
+    // 都会依赖本机网络环境（今天已经因为"环境不同"返工过三次）。
+    //
+    // 语义是 prefer 而非 only：v6 在前、v4 在后，**绝不丢弃** v4 ——
+    // 大量机场节点域名只有 A 记录，丢弃 v4 等于让它们永远测不出来。
+    static QList<QHostAddress> preferIpv6(const QList<QHostAddress> &in);
+
     // 上一次成功测量用的是哪个地址族（供界面标注）。未测过时无效。
     enum class Family { Unknown, IPv4, IPv6 };
     Family lastFamily() const { return m_lastFamily; }
@@ -113,6 +138,7 @@ signals:
 
 private:
     void onResolved(const QHostInfo &info);
+    void startBudgetTimer();
     void startAttempt();
     void onConnected();
     void onSocketError();
@@ -134,6 +160,9 @@ private:
     QString m_host;
     int m_port = 0;
     Family m_lastFamily = Family::Unknown;
+    // 测试用候选（非空时 probe() 跳过 DNS）。见 setCandidatesForTest()。
+    QList<QHostAddress> m_testCandidates;
+
     // 异步解析的令牌：解析回来时若已经不是当前这次测量，直接丢弃结果。
     // 用单调递增计数而不是布尔量 —— 连点三次也能区分"哪个回调是最后一次的"。
     int m_lookupId = -1;

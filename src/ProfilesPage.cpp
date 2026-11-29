@@ -3,6 +3,7 @@
 #include "Profile.h"
 #include "ProfileStore.h"
 #include "Subscription.h"
+#include "Theme.h"
 #include "UriParser.h"
 
 #include <QAction>
@@ -25,6 +26,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QSet>
+#include <QStackedWidget>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QUrl>
@@ -56,13 +58,13 @@ constexpr int kIconPixels = 16;
 // Qt 的 SVG 渲染不解析 currentColor，绝大多数情况按黑色画 —— 深色底上等于隐形。
 // 这里先把 SVG 渲染成 pixmap，再用 CompositionMode_SourceIn 把非透明像素
 // 无条件染成目标色。副作用是同一个 SVG 能出多种颜色（常态灰 / 危险红 / 主按钮白）。
-QIcon themedIcon(const QString &resourcePath, const QColor &color)
+QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = kIconPixels)
 {
     const QIcon source(resourcePath);
     if (source.isNull())
         return source;   // 资源没挂上：返回空图标，不崩（与 MainWindow 同策略）
 
-    QPixmap glyph = source.pixmap(QSize(kIconPixels, kIconPixels), QIcon::Normal, QIcon::Off);
+    QPixmap glyph = source.pixmap(QSize(pixels, pixels), QIcon::Normal, QIcon::Off);
     if (glyph.isNull())
         return source;
     glyph.setDevicePixelRatio(1.0);
@@ -91,13 +93,12 @@ QString shortTime(const QDateTime &utc)
     return local.toString(QStringLiteral("MM-dd"));
 }
 
-// 内核不支持的节点的前景色。取值与 app.qss 的 `QListWidget::item:disabled`
-// （#4C5060）一致：换成树之后，禁用项的默认色来自 QPalette::Disabled::Text
-// （#959BA5），只比正常文字暗一点，"灰显"这件事根本看不出来。
-const QColor kDisabledText(0x4C, 0x50, 0x60);
-const QColor kProfileText(0xC9, 0xCC, 0xD6);
-const QColor kGroupText(0xED, 0xEE, 0xF2);
-const QColor kMetaText(0x8A, 0x8F, 0x9E);
+// 树的四档前景色全部从主题现取（深色 / 浅色各一套），
+// 不在文件里写死第二份色值 —— 否则切主题后分组树仍是旧配色。
+QColor disabledText() { return Theme::palette().textDisabled; }
+QColor profileText() { return Theme::palette().onSurfaceVariant; }
+QColor groupText() { return Theme::palette().onSurface; }
+QColor metaText() { return Theme::palette().textTertiary; }
 
 } // namespace
 
@@ -112,10 +113,10 @@ ProfilesPage::~ProfilesPage() = default;
 void ProfilesPage::buildUi()
 {
     auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 4, 0, 0);
-    layout->setSpacing(8);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(14);
 
-    // ---- 顶部：页标题 + 导入按钮 ----
+    // ---- 顶部：页标题 + 说明 + 导入按钮 ----
     auto *topRow = new QHBoxLayout;
     topRow->setSpacing(12);
     auto *title = new QLabel(QStringLiteral("节点"), this);
@@ -123,18 +124,30 @@ void ProfilesPage::buildUi()
     topRow->addWidget(title);
     topRow->addStretch(1);
 
-    auto *importButton = new QPushButton(QStringLiteral("导入订阅"), this);
+    auto *importButton = new QPushButton(this);
     importButton->setObjectName(QStringLiteral("primaryButton"));
-    importButton->setToolTip(QStringLiteral("粘贴机场订阅链接，或直接粘贴分享链接文本"));
-    // 主按钮是渐变底，图标必须纯白（浅色图标在深色渐变上看不见了才需要改）
-    importButton->setIcon(themedIcon(QStringLiteral(":/icons/refresh.svg"),
-                                     QColor(QStringLiteral("#FFFFFF"))));
-    importButton->setIconSize(QSize(kIconPixels, kIconPixels));
+    importButton->setText(QString());
+    importButton->setToolTip(QStringLiteral("导入订阅：粘贴机场订阅链接，或直接粘贴分享链接文本"));
+    importButton->setProperty("iconOnly", true);
+    importButton->setFixedSize(40, 40);
+    m_importButton = importButton;
+    // 主按钮是实色强调底，图标用 onPrimary（浅色强调色上会自动变深）。
+    importButton->setIcon(themedIcon(QStringLiteral(":/icons/download.svg"),
+                                     Theme::palette().onPrimary, 20));
+    importButton->setIconSize(QSize(20, 20));
     // 导入是**窗口级**流程（要弹 QInputDialog、发 HTTP、写日志、更新订阅元信息），
     // 不属于这一页的职责，所以只发信号；页面本身对"怎么导入"一无所知。
     connect(importButton, &QPushButton::clicked, this, &ProfilesPage::importRequested);
     topRow->addWidget(importButton);
-    layout->addLayout(topRow);
+
+    auto *header = new QVBoxLayout;
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(2);
+    header->addLayout(topRow);
+    auto *subtitle = new QLabel(QStringLiteral("按订阅分组管理节点，可搜索、多选与批量删除。"), this);
+    subtitle->setObjectName(QStringLiteral("pageSubtitle"));
+    header->addWidget(subtitle);
+    layout->addLayout(header);
 
     // ---- 搜索行：输入框 + 右侧 N/M 命中计数 ----
     //
@@ -164,21 +177,13 @@ void ProfilesPage::buildUi()
     m_countLabel->setMinimumWidth(56);
     m_countLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_countLabel->setToolTip(QStringLiteral("命中数 / 节点总数"));
-    // 控件级样式补色：resources/app.qss 不在本任务的写权限内，而 QLabel 没有
-    // 兜底的通用规则，不加这一句会落到调色板默认色 —— 深色底上偏亮，
-    // 比节点名还抢眼，正好把"辅助信息"的层次做反。
-    // 色值取 app.qss 已有的 text-tertiary #8A8F9E（不新造色）。
-    m_countLabel->setStyleSheet(QStringLiteral(
-        "QLabel#profileCount { color: #8A8F9E; font-size: 12px;"
-        " font-family: \"JetBrains Mono\", \"Fira Code\", \"DejaVu Sans Mono\", monospace; }"));
+    // 颜色与等宽字体由 app.qss 的 QLabel#profileCount 统一给（跟随主题）。
     searchRow->addWidget(m_countLabel);
     layout->addLayout(searchRow);
 
     // ---- 订阅流量/到期行（没有元信息时整行隐藏）----
     m_subscriptionInfoLabel = new QLabel(this);
     m_subscriptionInfoLabel->setObjectName(QStringLiteral("subscriptionInfo"));
-    m_subscriptionInfoLabel->setStyleSheet(
-        QStringLiteral("QLabel#subscriptionInfo { color: #8A8F9E; font-size: 11px; }"));
     m_subscriptionInfoLabel->setVisible(false);
     layout->addWidget(m_subscriptionInfoLabel);
 
@@ -202,7 +207,78 @@ void ProfilesPage::buildUi()
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     m_tree->header()->setStretchLastSection(false);
-    layout->addWidget(m_tree, 1);
+
+    // ---- 空状态：与树共用同一块区域 ----
+    //
+    // 用 QStackedWidget 切换而不是把空状态浮在树上面：
+    //   浮层要自己跟 resize 挪几何，而且树在"看不见"的时候仍然会吃键盘
+    //   与滚轮事件（焦点还在它身上），空状态就变成了"看起来空、按上下键
+    //   却在操作一个不存在的列表"。栈切换从结构上避免这两件事。
+    //
+    // 文案分两种：①一个节点都没有 → 给导入入口；②搜索无命中 → 只提示换词。
+    // 两者都不是错误，所以不使用 danger 色。
+    m_stage = new QStackedWidget(this);
+    m_stage->setObjectName(QStringLiteral("profileStage"));
+    m_stage->addWidget(m_tree);
+
+    auto *empty = new QWidget(m_stage);
+    empty->setObjectName(QStringLiteral("emptyState"));
+    auto *emptyLayout = new QVBoxLayout(empty);
+    emptyLayout->setContentsMargins(32, 32, 32, 32);
+    emptyLayout->setSpacing(8);
+    emptyLayout->addStretch(1);
+
+    auto *emptyIcon = new QLabel(empty);
+    emptyIcon->setObjectName(QStringLiteral("emptyStateIcon"));
+    emptyIcon->setAlignment(Qt::AlignCenter);
+    m_emptyIcon = emptyIcon;
+    // 图标与侧栏同源（nodes.svg），用主题的 tertiary 色：
+    // 空状态里它只是"这里本来应该有内容"的提示，不该比下面的主按钮更抢眼。
+    emptyIcon->setPixmap(themedIcon(QStringLiteral(":/icons/nodes.svg"),
+                                    Theme::palette().textTertiary, 44)
+                             .pixmap(44, 44));
+    emptyLayout->addWidget(emptyIcon);
+
+    m_emptyTitle = new QLabel(empty);
+    m_emptyTitle->setObjectName(QStringLiteral("emptyStateTitle"));
+    m_emptyTitle->setAlignment(Qt::AlignCenter);
+    emptyLayout->addWidget(m_emptyTitle);
+
+    m_emptyHint = new QLabel(empty);
+    m_emptyHint->setObjectName(QStringLiteral("emptyStateHint"));
+    m_emptyHint->setAlignment(Qt::AlignCenter);
+    m_emptyHint->setWordWrap(true);
+    // 限宽：一句话拉满 1000px 会断成几个词一行，读起来像报错弹窗。
+    m_emptyHint->setMaximumWidth(360);
+    m_emptyHint->setMinimumWidth(200);
+    // ⚠️ 不能在 addWidget 上带 Qt::AlignHCenter：
+    //   带对齐标志时布局按 sizeHint（单行 18px）给高度，而 wordWrap 实际
+    //   需要两行 36px，实测两行会叠在一起、完全不可读。
+    //   改为「HBox + 两侧 stretch」居中：布局会按 heightForWidth 正确分配高度。
+    auto *hintRow = new QHBoxLayout;
+    hintRow->setContentsMargins(0, 0, 0, 0);
+    hintRow->setSpacing(0);
+    hintRow->addStretch(1);
+    hintRow->addWidget(m_emptyHint, 0);
+    hintRow->addStretch(1);
+    emptyLayout->addLayout(hintRow);
+
+    m_emptyAction = new QPushButton(QStringLiteral("导入订阅"), empty);
+    m_emptyAction->setObjectName(QStringLiteral("primaryButton"));
+    m_emptyAction->setCursor(Qt::PointingHandCursor);
+    m_emptyAction->setIcon(themedIcon(QStringLiteral(":/icons/refresh.svg"),
+                                      Theme::palette().onPrimary));
+    m_emptyAction->setIconSize(QSize(kIconPixels, kIconPixels));
+    connect(m_emptyAction, &QPushButton::clicked, this, &ProfilesPage::importRequested);
+    emptyLayout->addSpacing(8);
+    emptyLayout->addWidget(m_emptyAction, 0, Qt::AlignHCenter);
+    emptyLayout->addStretch(1);
+
+    m_stage->addWidget(empty);
+    layout->addWidget(m_stage, 1);
+    // 首帧（store 还没注入）先落在空状态：否则用户先看到一块空树，
+    // 等 setStore() 之后才"闪"成空状态。
+    updateEmptyState();
 
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &ProfilesPage::onSelectionChanged);
     connect(m_tree, &QWidget::customContextMenuRequested,
@@ -212,21 +288,28 @@ void ProfilesPage::buildUi()
     auto *buttonRow = new QHBoxLayout;
     buttonRow->setSpacing(8);
 
-    auto *addButton = new QPushButton(QStringLiteral("新增"), this);
+    auto *addButton = new QPushButton(this);
     addButton->setObjectName(QStringLiteral("addButton"));
-    addButton->setToolTip(QStringLiteral("粘贴一条（或多条）分享链接，加入「手动添加」"));
+    addButton->setText(QString());
+    addButton->setToolTip(QStringLiteral("新增节点：粘贴一条（或多条）分享链接，加入「手动添加」"));
+    addButton->setProperty("iconOnly", true);
+    addButton->setFixedSize(40, 40);
+    m_addButton = addButton;
     addButton->setIcon(themedIcon(QStringLiteral(":/icons/plus.svg"),
-                                  QColor(QStringLiteral("#A2A6B2"))));
-    addButton->setIconSize(QSize(kIconPixels, kIconPixels));
+                                  Theme::palette().onPrimaryContainer, 20));
+    addButton->setIconSize(QSize(20, 20));
     connect(addButton, &QPushButton::clicked, this, &ProfilesPage::onAddClicked);
 
-    auto *removeButton = new QPushButton(QStringLiteral("删除"), this);
+    auto *removeButton = new QPushButton(this);
     removeButton->setObjectName(QStringLiteral("dangerButton"));
+    removeButton->setText(QString());
     removeButton->setToolTip(QStringLiteral("删除选中的节点（可按住 Ctrl/Shift 多选）"));
-    // 危险按钮的图标色与 QSS 里 #dangerButton 的文字色一致（danger #FF5D6C）
+    removeButton->setProperty("iconOnly", true);
+    removeButton->setFixedSize(40, 40);
+    m_removeButton = removeButton;
     removeButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
-                                     QColor(QStringLiteral("#FF5D6C"))));
-    removeButton->setIconSize(QSize(kIconPixels, kIconPixels));
+                                     Theme::palette().danger, 20));
+    removeButton->setIconSize(QSize(20, 20));
     connect(removeButton, &QPushButton::clicked, this, &ProfilesPage::onRemoveClicked);
 
     buttonRow->addWidget(addButton);
@@ -255,9 +338,39 @@ void ProfilesPage::setStore(ProfileStore *store)
     rebuild();
 }
 
-void ProfilesPage::setConnectedProfileIdProvider(std::function<QString()> provider)
+void ProfilesPage::applyTheme()
 {
-    // 只存"怎么问"，不存"答案"：连接目标随时会变，缓存一份就是第二份真相。
+    const Theme::Palette &theme = Theme::palette();
+
+    if (m_emptyIcon) {
+        m_emptyIcon->setPixmap(themedIcon(QStringLiteral(":/icons/nodes.svg"),
+                                          theme.textTertiary, 44)
+                                   .pixmap(44, 44));
+    }
+    if (m_importButton) {
+        m_importButton->setIcon(themedIcon(QStringLiteral(":/icons/download.svg"),
+                                           theme.onPrimary, 20));
+    }
+    if (m_emptyAction) {
+        m_emptyAction->setIcon(themedIcon(QStringLiteral(":/icons/refresh.svg"),
+                                          theme.onPrimary));
+    }
+    if (m_addButton) {
+        m_addButton->setIcon(themedIcon(QStringLiteral(":/icons/plus.svg"),
+                                        theme.onPrimaryContainer, 20));
+    }
+    if (m_removeButton) {
+        m_removeButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
+                                           theme.danger, 20));
+    }
+
+    // 树项的前景色是构造时写进 QTreeWidgetItem 的，不是 QSS 管的 ——
+    // 必须重建一遍才能换成新主题的色。选中 id 会被 rebuild() 保留。
+    rebuild();
+}
+
+void ProfilesPage::setConnectedProfileIdProvider(std::function<QString()> provider)
+{    // 只存"怎么问"，不存"答案"：连接目标随时会变，缓存一份就是第二份真相。
     m_connectedProfileIdProvider = std::move(provider);
 }
 
@@ -347,6 +460,7 @@ void ProfilesPage::buildTree()
     if (!m_store) {
         m_rebuilding = false;
         updateCountLabel(0, 0);
+        updateEmptyState();
         return;
     }
 
@@ -425,8 +539,8 @@ void ProfilesPage::buildTree()
         QFont bold = group->font(0);
         bold.setBold(true);
         group->setFont(0, bold);
-        group->setForeground(0, kGroupText);
-        group->setForeground(1, kMetaText);
+        group->setForeground(0, groupText());
+        group->setForeground(1, metaText());
 
         for (const QString &id : visibleIds) {
             const auto it = byId.constFind(id);
@@ -474,8 +588,8 @@ void ProfilesPage::buildTree()
             QFont bold = group->font(0);
             bold.setBold(true);
             group->setFont(0, bold);
-            group->setForeground(0, kGroupText);
-            group->setForeground(1, kMetaText);
+            group->setForeground(0, groupText());
+            group->setForeground(1, metaText());
             for (const QString &id : visibleIds) {
                 const auto it = byId.constFind(id);
                 if (it == byId.constEnd())
@@ -518,8 +632,8 @@ void ProfilesPage::buildTree()
             QFont bold = group->font(0);
             bold.setBold(true);
             group->setFont(0, bold);
-            group->setForeground(0, kGroupText);
-            group->setForeground(1, kMetaText);
+            group->setForeground(0, groupText());
+            group->setForeground(1, metaText());
             for (const QString &id : visibleIds) {
                 const auto it = byId.constFind(id);
                 if (it == byId.constEnd())
@@ -535,6 +649,7 @@ void ProfilesPage::buildTree()
 
     restoreSelection(previousId);
     updateCountLabel(visibleCount, m_store->count());
+    updateEmptyState();
     updateSubscriptionInfoLabel();
 }
 
@@ -588,14 +703,14 @@ QTreeWidgetItem *ProfilesPage::makeProfileItem(QTreeWidgetItem *group, const Pro
         // （QTreeWidget::itemAt() 对禁用项照样返回它）—— 右键菜单里有"删除这个节点"，
         // 所以"不能用的节点删不掉"这个死角被堵上了。
         item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
-        item->setForeground(0, kDisabledText);
-        item->setForeground(1, kDisabledText);
+        item->setForeground(0, disabledText());
+        item->setForeground(1, disabledText());
         tip += QStringLiteral("\n\n该协议内核不支持，只能显示不能连接。\n右键可删除这个节点。");
         if (!p.unsupportedReason.isEmpty())
             tip += QStringLiteral("\n原因：%1").arg(p.unsupportedReason);
     } else {
-        item->setForeground(0, kProfileText);
-        item->setForeground(1, kMetaText);
+        item->setForeground(0, profileText());
+        item->setForeground(1, metaText());
     }
     item->setToolTip(0, tip);
     item->setToolTip(1, tip);
@@ -748,6 +863,51 @@ void ProfilesPage::updateCountLabel(int visible, int total)
     // 信号，不需要额外加一个"没有匹配"的占位行（那会把树撑高、还要管清空）。
     m_countLabel->setText(total > 0 ? QStringLiteral("%1/%2").arg(visible).arg(total)
                                     : QString());
+}
+
+void ProfilesPage::updateEmptyState()
+{
+    if (!m_stage)
+        return;
+
+    // 判据是"树里有没有顶层项"，不是"节点数为 0"。
+    //   订阅可以存在但节点数为 0：buildTree() 在**没有过滤**时刻意保留空分组，
+    //   让用户还能右键「删除订阅」。如果按节点数判定，这棵树会被整块换成空状态，
+    //   空订阅从此没有入口可删 —— 这是 QA 抓到的真实回归。
+    const bool hasRows = m_tree != nullptr && m_tree->topLevelItemCount() > 0;
+    if (hasRows) {
+        if (m_stage->currentIndex() != 0)
+            m_stage->setCurrentIndex(0);
+        return;
+    }
+
+    if (!m_emptyTitle || !m_emptyHint || !m_emptyAction)
+        return;
+
+    // 先判"是否在搜索"再判"有没有数据"：
+    // 用户已经输入了关键词，此时最相关的解释是"没匹配上"，
+    // 即使库里本来就是空的 —— 清空搜索后自然会看到带导入按钮的空状态。
+    const bool filtering = !needle().isEmpty();
+    const int total = m_store ? m_store->count() : 0;
+    if (filtering) {
+        m_emptyTitle->setText(QStringLiteral("没有匹配的节点"));
+        m_emptyHint->setText(QStringLiteral("换个更短的关键词试试，或清空搜索查看全部。"));
+        m_emptyAction->setVisible(false);
+    } else if (total <= 0) {
+        // 一个节点都没有（也没有可保留的分组）：给出唯一有价值的下一步动作。
+        m_emptyTitle->setText(QStringLiteral("还没有节点"));
+        m_emptyHint->setText(QStringLiteral("导入订阅链接，或手动粘贴分享链接添加节点。"));
+        m_emptyAction->setVisible(true);
+    } else {
+        // 有节点但树里一行都没有（理论上只会在内部不一致时出现，兜底）：
+        // 不再给导入按钮，避免用户的搜索状态被一个新动作打断。
+        m_emptyTitle->setText(QStringLiteral("没有可显示的节点"));
+        m_emptyHint->setText(QStringLiteral("清空搜索或切换分组后再试。"));
+        m_emptyAction->setVisible(false);
+    }
+
+    if (m_stage->currentIndex() != 1)
+        m_stage->setCurrentIndex(1);
 }
 
 void ProfilesPage::updateSubscriptionInfoLabel()

@@ -28,56 +28,6 @@ MapPane::MapPane(QWidget *parent)
     layoutChildren();
 }
 
-void MapPane::setTopCard(QWidget *card)
-{
-    if (m_topCard && m_topCard != card) {
-        m_topCard->hide();
-        m_topCard->deleteLater();
-    }
-    m_topCard = card;
-    if (!m_topCard)
-        return;
-    m_topCard->setParent(this);
-    // 关键：sizeHint() 在 setParent 之后、样式生效之前可能还是很小，
-    // 直接 adjustSize() 会得到一个 0 高度的卡片（实测：完全看不见）。
-    // 这里给一个最小尺寸兜底，再让 positionTopCard 按 sizeHint 取更大值。
-    m_topCard->setMinimumHeight(84);
-    m_topCard->adjustSize();
-    m_topCard->show();
-    m_topCard->raise();
-    positionTopCard();
-
-    // 时序陷阱：setTopCard() 通常在 MainWindow::buildUi() 里调用，
-    // 此时本控件的 width() 还是构造期的默认值（100x30 之类），
-    // 算出来的右上角坐标是错的（实测卡片被摆到 @0,0 且只有 128px 宽）。
-    // 用单次 queued 调用在事件循环第一轮重新定位 —— 那时布局已经跑完，
-    // width() 是真实值。不用 resizeEvent 兜底是因为它只在尺寸"变化"时触发，
-    // 如果 setTopCard 之后尺寸恰好没变，就永远不会定位。
-    QMetaObject::invokeMethod(this, [this] { positionTopCard(); }, Qt::QueuedConnection);
-}
-
-void MapPane::positionTopCard()
-{
-    if (!m_topCard || !m_topCard->isVisible())
-        return;
-    // 右上角内边距 16px；宽度限制在父宽度的 38%（避免遮挡地图中心），
-    // 高度由卡片自身 sizeHint 决定（内容自适应）。
-    //
-    // 为什么从 42% 收到 38%（F6 后半，UI-STYLE.md §5.3 / §1.2）：
-    //   地图是等比墨卡托，窗口宽 1280 时 42% = 538px，卡片右边缘贴在 x=1264，
-    //   于是它的**视觉重心**落在画面右半的 1063 附近 —— 与"地图中心"这个
-    //   用户视线的第一落点错开，读起来像一块贴在角上的补丁。
-    //   38% = 486px，重心左移一格后仍不压住大陆轮廓的中轴，同时给
-    //   标题（节点名，可能很长）留下足够宽度。
-    const int margin = 16;
-    const int maxWidth = qMax(240, width() * 38 / 100);
-    // sizeHint 可能小于内容实际需要的宽度（QSS 的 padding 在 sizeHint 之后才生效），
-    // 因此宽度取 "sizeHint 与最小 280 的较大者"，再被 maxWidth 夹住。
-    const int cardWidth = qMin(maxWidth, qMax(280, m_topCard->sizeHint().width()));
-    const int cardHeight = qMax(84, m_topCard->sizeHint().height());
-    m_topCard->setGeometry(width() - cardWidth - margin, margin, cardWidth, cardHeight);
-}
-
 void MapPane::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
@@ -158,7 +108,6 @@ void MapPane::layoutChildren()
     // 宿主尺寸变了，抽屉要按新的百分比重算档位高度，然后重新贴底。
     m_sheet->syncGeometry();
     positionSheet();
-    positionTopCard();
     m_sheet->raise();
 }
 
@@ -173,15 +122,4 @@ void MapPane::positionSheet()
     const int sheetWidth = qMax(0, width() - m_overlayLeftInset);
     m_sheet->move(m_overlayLeftInset, qMax(0, height() - sheetHeight));
     m_sheet->resize(sheetWidth, sheetHeight);
-}
-
-void MapPane::setTopCardVisible(bool visible)
-{
-    if (!m_topCard)
-        return;
-    m_topCard->setVisible(visible);
-    if (visible) {
-        m_topCard->raise();
-        positionTopCard();
-    }
 }

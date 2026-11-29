@@ -1,5 +1,7 @@
 #include "WallpaperLayer.h"
 
+#include "Theme.h"
+
 #include <QLinearGradient>
 #include <QPainter>
 #include <QPaintEvent>
@@ -88,10 +90,11 @@ void WallpaperLayer::ensureCache(const QSize &deviceSize, qreal dpr) const
 
 void WallpaperLayer::paintFallback(QPainter *painter, const QSize &size)
 {
-    // 无图兜底：深色渐变，避免大片纯黑显得像渲染失败。
+    // 无图兜底：跟随主题的柔和渐变，避免大片纯黑/纯白显得像渲染失败。
+    const Theme::Palette &theme = Theme::palette();
     QLinearGradient gradient(0, 0, 0, size.height());
-    gradient.setColorAt(0.0, QColor(0x1a, 0x1d, 0x21));
-    gradient.setColorAt(1.0, QColor(0x0e, 0x10, 0x13));
+    gradient.setColorAt(0.0, theme.wallpaperTop);
+    gradient.setColorAt(1.0, theme.wallpaperBottom);
     painter->fillRect(QRect(QPoint(0, 0), size), gradient);
 }
 

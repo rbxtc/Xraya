@@ -1,25 +1,29 @@
 #include "SettingsPage.h"
 
+#include "CoreLocator.h"
 #include "Paths.h"
 #include "Profile.h"
 #include "Settings.h"
+#include "Theme.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QColor>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
-#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPainter>
+#include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
-// QResizeEvent：resizeEvent() 里要读 event->size()（见 applyColumnMode 的说明）。
-// 头文件只前向声明它（避免把 QtGui 的重头文件拖进 .h），完整定义在这里取。
+// QResizeEvent：resizeEvent() 只夹单列宽度（见头文件，不切换列数）。
 #include <QResizeEvent>
 #include <QSettings>
 #include <QScrollArea>
@@ -34,30 +38,39 @@
 namespace {
 
 // 单列内容的最大宽度：设置页最怕横向拉满到 1200px，眼睛要来回扫。
-// 720 是"标签 + 控件"两列都舒服的宽度。
+// 720 是"标签 + 控件"一行都舒服的宽度。
 //
-// 本轮重构（抽屉 → 整页）后这个常量**不再直接**决定页面宽度：整页宽度下
-// 布局改成"两列并排"（见 kColumnMinWidth / rebuildColumns），每列各自
-// 用 720 作为上限。这样：
-//   · 窗口宽（≥ 约 900px 可用宽度）→ 两列，首屏能放下全部设置项，不用滚；
-//   · 窗口窄 → 退回单列（就是上一版的样子），保证极窄时不会把控件压成一条缝。
-// 为什么不是"把 720 直接改成 1040 就完事"：单列拉到 1040 时，
-// "地图透明度 [====滑块====] 100%"这一行里滑块会长到 900px，
-// 拖动 1px 只变 0.1%——精确到没有意义，反而更难调到想要的值。
+// 布局约束（2026-11-29）：本页**严格单列**，这个常量决定单列的内容宽度上限；
+// 超宽窗口下多余空间留在右侧，不再切换成并排两列。
 constexpr int kFormMaxWidth = 720;
 
-// 两列布局的触发阈值：可用宽度 ≥ 2×kColumnMinWidth + 列间距才切两列。
-// 360 是"每列至少能放下 96px 标签 + 一个像样的控件"的下限（360−96−12 = 252
-// 给控件，滑块/输入框/下拉框都够用）。
-// 取 360 而不是 380：900 宽的窗口下本页可用宽度是 788，阈值 380 时差 4px
-// 就退回单列（实测 vscroll 0 → 234），而 360 的阈值是 752，能稳稳落在两列。
-constexpr int kColumnMinWidth = 360;
-// 两列之间的间距（16 = space-4，与组间距同档）。
-constexpr int kColumnSpacing = 32;
-
 // 标签列固定宽度（QSS 里 #settingsLabel 没有宽度，靠这里定死）。
-// 96 是"内核 / 地图透明度 / 自动连接"这几个最长标签的两列对齐值。
-constexpr int kLabelWidth = 96;
+// 80 是"地图透明度 / 界面透明度 / 本地端口"这些最长标签在 13px 下的
+// 对齐值；窄窗口下 96 会把输入控件挤出可视区。
+constexpr int kLabelWidth = 80;
+
+// icon-only 按钮的图标染色：QIcon 不跟随 QSS 的 color，必须按当前主题预先染色。
+QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 20)
+{
+    const QIcon source(resourcePath);
+    if (source.isNull())
+        return source;
+
+    QPixmap glyph = source.pixmap(QSize(pixels, pixels));
+    if (glyph.isNull())
+        return source;
+    glyph.setDevicePixelRatio(1.0);
+
+    QPixmap canvas(glyph.size());
+    canvas.fill(Qt::transparent);
+    {
+        QPainter painter(&canvas);
+        painter.drawPixmap(0, 0, glyph);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(canvas.rect(), color);
+    }
+    return QIcon(canvas);
+}
 
 QLabel *sectionLabel(const QString &text, QWidget *parent)
 {
@@ -97,13 +110,13 @@ QWidget *formRow(const QString &labelText, QWidget *field, QWidget *parent)
     return row;
 }
 
-// 分组卡容器（F10）：组内行数超过 6 时套一层半透明底板，让"这一组到哪结束"
-// 一眼可见。QSS 用 `QWidget#settingsGroup`（app.qss:1324）。
+// 分组卡容器（F10）：每个设置分组都套一层半透明底板，让"这一组从哪到哪"
+// 一眼可见。QSS 用 `QWidget#settingsGroup`（app.qss 的「设置分组卡」一节）。
 //
 // 为什么同样要 WA_StyledBackground：理由同上 —— 不设属性 = QSS 的
 // background-color 静默失效，分组卡会变成"只有边框没有底"的怪东西。
 // 内边距 12 与圆角 12 对齐 app.qss 里 #settingsGroup 的 radius。
-[[maybe_unused]] QWidget *settingsGroup(QWidget *parent)
+QWidget *settingsGroup(QWidget *parent)
 {
     auto *box = new QWidget(parent);
     box->setObjectName(QStringLiteral("settingsGroup"));
@@ -112,12 +125,13 @@ QWidget *formRow(const QString &labelText, QWidget *field, QWidget *parent)
 }
 
 // 给分组卡里加行的统一入口：外层 QVBoxLayout 由调用方持有。
-[[maybe_unused]] QVBoxLayout *groupLayout(QWidget *box, QVBoxLayout *root)
+QVBoxLayout *groupLayout(QWidget *box, QVBoxLayout *root)
 {
     auto *inner = new QVBoxLayout(box);
-    inner->setContentsMargins(12, 10, 12, 10);
-    // 组内行距 8：比组间的 16 小一档，读者的"同组"感知来自这个差值。
-    inner->setSpacing(8);
+    inner->setContentsMargins(16, 12, 16, 12);
+    // 组内行距 4：行本身有 40px 最小高度与 hover 底色，靠行高形成节奏；
+    // 组间 20 才是"换了一组"的感知来源。
+    inner->setSpacing(4);
     root->addWidget(box);
     return inner;
 }
@@ -128,12 +142,19 @@ SettingsPage::SettingsPage(QWidget *parent)
     : QWidget(parent)
 {
     auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 4, 0, 0);
+    outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
 
+    auto *header = new QVBoxLayout;
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(2);
     auto *title = new QLabel(QStringLiteral("设置"), this);
     title->setObjectName(QStringLiteral("pageTitle"));
-    outer->addWidget(title);
+    header->addWidget(title);
+    auto *subtitle = new QLabel(QStringLiteral("外观、连接与数据管理。改动即时生效并自动保存。"), this);
+    subtitle->setObjectName(QStringLiteral("pageSubtitle"));
+    header->addWidget(subtitle);
+    outer->addLayout(header);
 
     // 可滚动：设置项会越来越多，小窗口下不能把底部的项挤出去。
     auto *scroll = new QScrollArea(this);
@@ -141,76 +162,47 @@ SettingsPage::SettingsPage(QWidget *parent)
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
-    // ---- 整页之后的布局：一列 or 两列（自适应）----
+    // ---- 整页布局：严格单列纵向排列 ----
     //
-    // 上一版这一页活在抽屉里，可用宽度 320~600，只能是单列 + 纵向滚动。
-    // 升为整页后（见 MainWindow::wrapFullPage）宽度到了 1100+，
-    // 若还是单列，用户会看到"左边一窄条设置、右边一大片空"，
-    // 而且全部设置项加起来 875px 高，仍要滚 164px 才看得到「关于」——
-    // 这正是"整页之后能放下所有设置项，不用滚动"要解决的问题。
-    //
-    // 做法：把 5 个分组按**语义**分到两列（不是按顺序硬劈一半）：
-    //   左列 = 「外观」+「连接」（用户最常改的、需要看主窗口实时效果的）
-    //   右列 = 「数据」+「关于」（配置一次就很少动的）
-    // 这样两列高度接近（≈440 / ≈420），视觉上不会一列很长一列很短。
-    //
-    // 为什么用 QGridLayout 而不是两个并排 QVBoxLayout + resizeEvent 切换：
-    //   resizeEvent 里 addWidget/removeWidget 会在拖动窗口时反复重排，
-    //   而且重排过程中控件的父子关系变化会引起焦点丢失（用户正在编辑的
-    //   QLineEdit 会在一次 resize 中失焦）。QGridLayout 的"同一批控件
-    //   放 1 列或 2 列"只是换一个布局项的位置，控件本身不重建、不失焦。
-    m_columns = new QGridLayout;
-    m_columns->setContentsMargins(0, 8, 0, 8);
-    // 列间距 32（两列之间的呼吸），行间距 16（组与组的呼吸，沿用 F9 的 16）。
-    m_columns->setHorizontalSpacing(kColumnSpacing);
-    m_columns->setVerticalSpacing(16);
+    // 用户明确要求（2026-11-29）：设置页禁止多列 / 网格 / 左右并排。
+    // 所以这里不再按宽度在两列与单列之间切换，而是一条固定的纵向流：
+    //   外观 → 连接 → 数据 → 关于
+    // 每个分组自身也是一张卡、组内行继续纵向排列。
+    // 单列的内容宽度仍受 kFormMaxWidth 约束，超宽窗口下多余空间留在右侧。
+    auto *column = new QWidget;
+    column->setObjectName(QStringLiteral("settingsColumn"));
+    // 初始给一个最小可用宽度；真实宽度在第一次 resizeEvent 里按页面宽度夹取。
+    column->setFixedWidth(360);
+    m_column = column;
 
-    auto *leftColumn = new QWidget;
-    auto *leftRoot = new QVBoxLayout(leftColumn);
-    leftRoot->setContentsMargins(0, 0, 0, 0);
-    leftRoot->setSpacing(16);
-    buildAppearance(leftRoot);
-    buildConnection(leftRoot);
-    leftRoot->addStretch(1);
+    auto *root = new QVBoxLayout(column);
+    root->setContentsMargins(0, 12, 0, 12);
+    // 组与组的间距 20：分组卡内部行距只有 4，
+    // 组间留白是"换了一组"的感知来源。
+    root->setSpacing(20);
+    buildAppearance(root);
+    buildConnection(root);
+    buildData(root);
+    buildAbout(root);
+    root->addStretch(1);
 
-    auto *rightColumn = new QWidget;
-    auto *rightRoot = new QVBoxLayout(rightColumn);
-    rightRoot->setContentsMargins(0, 0, 0, 0);
-    rightRoot->setSpacing(16);
-    buildData(rightRoot);
-    buildAbout(rightRoot);
-    rightRoot->addStretch(1);
-
-    m_leftColumn = leftColumn;
-    m_rightColumn = rightColumn;
-
-    // QGridLayout 不能直接当 scroll->setWidget() 的实参（那是 QWidget*），
-    // 所以挂到一个容器上。容器自身不限宽 —— 宽度约束落在两个列容器上。
-    //
-    // 外层再套一层 QHBoxLayout + addStretch：**左对齐**而不是把两列撑满。
-    // 没有这一层时，超宽窗口（1600+）上 QGridLayout 会把多余空间分给列，
-    // 实测两个列标题会分别落在 x=5 与 x=762 —— 内容整体居中偏右，
-    // 与侧栏形成的竖线断掉（x=5 那一列还压到了侧栏留白的边上）。
-    // 有了 stretch，多出来的宽度留在右边（交给页面底板），
-    // 两列始终贴着左边那条竖线，与主界面的抽屉左边界对齐。
+    // QScrollArea 需要 QWidget 作为内容；外层 QHBoxLayout + 尾部 stretch
+    // 让单列**贴左**。列宽由 resizeEvent 夹到 min(720, 可用宽度)。
     auto *host = new QWidget;
     host->setObjectName(QStringLiteral("settingsContent"));
     auto *hostLayout = new QHBoxLayout(host);
     hostLayout->setContentsMargins(0, 0, 0, 0);
     hostLayout->setSpacing(0);
-    hostLayout->addLayout(m_columns, 0);
+    hostLayout->addWidget(column, 0, Qt::AlignTop);
     hostLayout->addStretch(1);
 
-    // 首帧先按单列摆好（此时 width() 还是构造期默认值）。真正的两列判定
-    // 由第一次 resizeEvent 触发 —— 那时页面已经拿到了整页宽度。
-    applyColumnMode(false);
     scroll->setWidget(host);
 
     // ⚠️ 这行必须在 scroll->setWidget(host) **之后**（顺序是会踩坑的，别调换）：
     //   QScrollArea::setWidget() 会把塞进去的控件**强制设成
     //   autoFillBackground(true)**（它认为"内容控件应该自己刷底"）。
-    //   于是整块设置内容用 QPalette::Window（Theme 里是 #1e2024 的旧窗口灰）
-    //   刷一遍，把整页面板（#0C0D12）盖住 —— 实测症状正是
+    //   于是整块设置内容用 QPalette::Window（当前主题的窗口色）刷一遍，
+    //   把整页底板（Theme::palette().pageSurface）盖住 —— 实测症状正是
     //   "设置页是一整块比其它页亮一档的灰底"。
     //   app.qss 那边用 `QScrollArea QWidget#qt_scrollarea_viewport` 只把
     //   viewport 刷透明了，**内容控件**这一层不在它的管辖内（那段注释里也写了：
@@ -223,56 +215,16 @@ SettingsPage::SettingsPage(QWidget *parent)
     reload();
 }
 
-void SettingsPage::applyColumnMode(bool twoColumns)
-{
-    if (!m_columns || !m_leftColumn || !m_rightColumn)
-        return;
-    // 模式没变就什么都不做：resizeEvent 在拖动窗口时每帧都会来，
-    // 无条件的 remove/add 会让布局每帧重算一次（并可能引起闪烁）。
-    if (m_columnsReady && m_twoColumns == twoColumns)
-        return;
-    m_twoColumns = twoColumns;
-    m_columnsReady = true;
-
-    // 先把两列从布局里摘下来（不销毁控件，只是移出布局管理）——
-    // 控件本身不重建，所以正在编辑的输入框不会因为一次窗口 resize 而失焦。
-    m_columns->removeWidget(m_leftColumn);
-    m_columns->removeWidget(m_rightColumn);
-
-    // 每列都受 kFormMaxWidth 约束（窄窗口下它不会再起作用，因为拿不到那么宽）。
-    m_leftColumn->setMaximumWidth(kFormMaxWidth);
-    m_rightColumn->setMaximumWidth(kFormMaxWidth);
-
-    if (twoColumns) {
-        // 两列并排：左列第 0 列、右列第 1 列，各占一半宽度。
-        m_columns->addWidget(m_leftColumn, 0, 0, Qt::AlignTop);
-        m_columns->addWidget(m_rightColumn, 0, 1, Qt::AlignTop);
-        m_columns->setColumnStretch(0, 1);
-        m_columns->setColumnStretch(1, 1);
-    } else {
-        // 单列：两列上下堆在同一列（左列在上 → 视觉顺序与上一版完全一致：
-        // 外观 → 连接 → 数据 → 关于）。
-        m_columns->addWidget(m_leftColumn, 0, 0, Qt::AlignTop);
-        m_columns->addWidget(m_rightColumn, 1, 0, Qt::AlignTop);
-        m_columns->setColumnStretch(0, 1);
-        m_columns->setColumnStretch(1, 0);
-    }
-    m_columns->invalidate();
-}
-
 void SettingsPage::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
 
-    // 自适应：可用宽度够两列就两列，否则单列。
-    //
-    // 阈值取 "2×列下限 + 列间距" 而不是写死 900：
-    //   两列的每列都必须至少 kColumnMinWidth 宽（96px 标签 + 一个还能用的
-    //   输入框/滑块），否则两列会比单列更难读 —— 那就不如老老实实单列。
-    // 用 event->size().width() 而不是 this->width()：前者是本帧的真实尺寸，
-    // 后者在 resizeEvent 里可能与 event 一致但语义更含糊。
-    const int need = kColumnMinWidth * 2 + kColumnSpacing;
-    applyColumnMode(event->size().width() >= need);
+    // 严格单列：这里只改宽度，不改变列数 / 不搬动任何分组。
+    // 预留 16px 给纵向滚动条与描边，避免出现横向滚动。
+    if (m_column) {
+        const int available = qMax(320, event->size().width() - 16);
+        m_column->setFixedWidth(qMin(kFormMaxWidth, available));
+    }
 }
 
 SettingsPage::~SettingsPage()
@@ -290,6 +242,48 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
 {
     root->addWidget(sectionLabel(QStringLiteral("外观"), this));
 
+    // 每个分组用一张半透明卡片兜住：分组标题留在卡片外，
+    // 卡片负责"这一组从哪到哪"的视觉边界。理由见 settingsGroup() 的注释。
+    auto *card = settingsGroup(this);
+    auto *g = groupLayout(card, root);
+
+    // ---- 主题（深色 / 浅色）----
+    // 分段按钮而不是下拉框：只有两个选项，分段一眼可见当前值，
+    // 也符合 Material 3 的 segmented button 语言。
+    auto *themeRow = new QWidget(this);
+    auto *themeLayout = new QHBoxLayout(themeRow);
+    themeLayout->setContentsMargins(0, 0, 0, 0);
+    themeLayout->setSpacing(8);
+
+    auto *segment = new QWidget(themeRow);
+    segment->setObjectName(QStringLiteral("themeSegment"));
+    auto *segmentLayout = new QHBoxLayout(segment);
+    segmentLayout->setContentsMargins(4, 4, 4, 4);
+    segmentLayout->setSpacing(2);
+
+    m_themeGroup = new QButtonGroup(segment);
+    m_themeGroup->setExclusive(true);
+    struct ThemeOption { const char *text; int mode; };
+    static const ThemeOption kThemeOptions[] = {{"深色", 0}, {"浅色", 1}};
+    for (const ThemeOption &option : kThemeOptions) {
+        auto *button = new QToolButton(segment);
+        button->setObjectName(QStringLiteral("segmentButton"));
+        button->setText(QString::fromUtf8(option.text));
+        button->setCheckable(true);
+        button->setCursor(Qt::PointingHandCursor);
+        m_themeGroup->addButton(button, option.mode);
+        segmentLayout->addWidget(button);
+        connect(button, &QToolButton::clicked, this, [this, mode = option.mode] {
+            emit themeModeChanged(mode);
+            QSettings().setValue(QStringLiteral("ui/themeMode"), mode);
+        });
+    }
+    m_themeGroup->button(0)->setChecked(true);
+
+    themeLayout->addWidget(segment);
+    themeLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral("主题"), themeRow, this));
+
     // ---- 地图透明度 ----
     auto *mapSliderRow = new QWidget(this);
     auto *mapLayout = new QHBoxLayout(mapSliderRow);
@@ -305,7 +299,7 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
 
     mapLayout->addWidget(m_mapOpacity, 1);
     mapLayout->addWidget(m_mapOpacityValue);
-    root->addWidget(formRow(QStringLiteral("地图透明度"), mapSliderRow, this));
+    g->addWidget(formRow(QStringLiteral("地图透明度"), mapSliderRow, this));
 
     connect(m_mapOpacity, &QSlider::valueChanged, this, [this](int v) {
         m_mapOpacityValue->setText(QStringLiteral("%1%").arg(v));
@@ -328,7 +322,7 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
 
     uiLayout->addWidget(m_uiOpacity, 1);
     uiLayout->addWidget(m_uiOpacityValue);
-    root->addWidget(formRow(QStringLiteral("界面透明度"), uiSliderRow, this));
+    g->addWidget(formRow(QStringLiteral("界面透明度"), uiSliderRow, this));
 
     connect(m_uiOpacity, &QSlider::valueChanged, this, [this](int v) {
         m_uiOpacityValue->setText(QStringLiteral("%1%").arg(v));
@@ -340,7 +334,7 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
         QStringLiteral("最低 %1%%：再低面板几乎看不见，会无法点回设置。").arg(kMinUiOpacity), this);
     uiHint->setObjectName(QStringLiteral("settingsHint"));
     uiHint->setWordWrap(true);
-    root->addWidget(formRow(QString(), uiHint, this));
+    g->addWidget(formRow(QString(), uiHint, this));
 
     // ---- 强调色 ----
     m_accentRow = new QWidget(this);
@@ -349,33 +343,35 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     accentLayout->setSpacing(8);
 
     struct Preset { const char *name; const char *hex; };
+    // 全部选择"白字可读"的深度档位：强调色还会被用作实心按钮底色，
+    // 过浅的色（旧版的浅琥珀）会让白字对比度掉到 2:1 以下。
     static const Preset kPresets[] = {
-        {"紫罗兰", "#7A6CFF"},   // 默认
-        {"天青",   "#3B9EF5"},
-        {"翠绿",   "#2FBF71"},
-        {"琥珀",   "#E8A33D"},
-        {"玫红",   "#E8558A"},
-        {"石墨",   "#8E93A3"},
+        {"靛蓝", "#4C8DF6"},   // 默认（Google 蓝）
+        {"天青", "#0E8FA8"},
+        {"翠绿", "#1E9E63"},
+        {"琥珀", "#B26A00"},
+        {"玫红", "#C4316B"},
+        {"石墨", "#5B6472"},
     };
 
     const QString currentAccent = QSettings()
-        .value(QStringLiteral("ui/accentColor"), QStringLiteral("#7A6CFF")).toString();
+        .value(QStringLiteral("ui/accentColor"), Theme::defaultAccent()).toString();
 
     auto *group = new QButtonGroup(m_accentRow);
     group->setExclusive(true);
     for (const Preset &preset : kPresets) {
         auto *swatch = new QToolButton(m_accentRow);
+        swatch->setObjectName(QStringLiteral("accentSwatch"));
         swatch->setFixedSize(26, 26);
         swatch->setCursor(Qt::PointingHandCursor);
         swatch->setToolTip(QString::fromUtf8(preset.name));
         swatch->setCheckable(true);
         const QString hex = QString::fromLatin1(preset.hex);
         swatch->setChecked(hex.compare(currentAccent, Qt::CaseInsensitive) == 0);
+        // 只写底色；边框 / 选中环交给 app.qss（带 @ON_SURFACE@ token），
+        // 这样换主题时不用重建色板按钮。
         swatch->setStyleSheet(QStringLiteral(
-            "QToolButton { border: 2px solid transparent; border-radius: 13px;"
-            "  background-color: %1; }"
-            "QToolButton:hover { border-color: rgba(255,255,255,120); }"
-            "QToolButton:checked { border-color: #FFFFFF; }").arg(hex));
+            "QToolButton#accentSwatch { background-color: %1; }").arg(hex));
         group->addButton(swatch);
         accentLayout->addWidget(swatch);
         connect(swatch, &QToolButton::clicked, this, [this, hex] {
@@ -384,7 +380,7 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
         });
     }
     accentLayout->addStretch(1);
-    root->addWidget(formRow(QStringLiteral("强调色"), m_accentRow, this));
+    g->addWidget(formRow(QStringLiteral("强调色"), m_accentRow, this));
 
     // ---- 壁纸 ----
     auto *wallpaperRow = new QWidget(this);
@@ -395,10 +391,29 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     m_wallpaperName = new QLabel(wallpaperRow);
     m_wallpaperName->setObjectName(QStringLiteral("settingsValue"));
     m_wallpaperName->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    // 允许换行：窄窗口下"（未选择，使用默认渐变）"这类长文案会把
+    // 后面的选择/清除按钮挤出可视区（520px 实测）。
+    m_wallpaperName->setWordWrap(true);
 
-    auto *pickButton = new QPushButton(QStringLiteral("选择…"), wallpaperRow);
+    auto *pickButton = new QPushButton(wallpaperRow);
+    pickButton->setObjectName(QStringLiteral("settingsWallpaperPick"));
+    pickButton->setText(QString());
+    pickButton->setToolTip(QStringLiteral("选择壁纸图片"));
+    pickButton->setProperty("iconOnly", true);
+    pickButton->setFixedSize(40, 40);
+    pickButton->setIcon(themedIcon(QStringLiteral(":/icons/image.svg"),
+                                   Theme::palette().onSurfaceVariant));
+    pickButton->setIconSize(QSize(20, 20));
     connect(pickButton, &QPushButton::clicked, this, &SettingsPage::pickWallpaper);
-    auto *clearButton = new QPushButton(QStringLiteral("清除"), wallpaperRow);
+    auto *clearButton = new QPushButton(wallpaperRow);
+    clearButton->setObjectName(QStringLiteral("settingsWallpaperClear"));
+    clearButton->setText(QString());
+    clearButton->setToolTip(QStringLiteral("清除壁纸"));
+    clearButton->setProperty("iconOnly", true);
+    clearButton->setFixedSize(40, 40);
+    clearButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
+                                    Theme::palette().onSurfaceVariant));
+    clearButton->setIconSize(QSize(20, 20));
     connect(clearButton, &QPushButton::clicked, this, [this] {
         QSettings().remove(QStringLiteral("ui/wallpaperPath"));
         emit wallpaperCleared();
@@ -408,12 +423,15 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     wallpaperLayout->addWidget(m_wallpaperName, 1);
     wallpaperLayout->addWidget(pickButton);
     wallpaperLayout->addWidget(clearButton);
-    root->addWidget(formRow(QStringLiteral("壁纸"), wallpaperRow, this));
+    g->addWidget(formRow(QStringLiteral("壁纸"), wallpaperRow, this));
 }
 
 void SettingsPage::buildConnection(QVBoxLayout *root)
 {
     root->addWidget(sectionLabel(QStringLiteral("连接"), this));
+
+    auto *group = settingsGroup(this);
+    auto *g = groupLayout(group, root);
 
     // ---- 内核路径 ----
     auto *coreRow = new QWidget(this);
@@ -425,12 +443,20 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
     m_corePath->setPlaceholderText(QStringLiteral("xray 可执行文件路径"));
     m_corePath->setReadOnly(true);
 
-    auto *browseButton = new QPushButton(QStringLiteral("浏览…"), coreRow);
+    auto *browseButton = new QPushButton(coreRow);
+    browseButton->setObjectName(QStringLiteral("settingsCoreBrowse"));
+    browseButton->setText(QString());
+    browseButton->setToolTip(QStringLiteral("浏览、选择 xray 可执行文件"));
+    browseButton->setProperty("iconOnly", true);
+    browseButton->setFixedSize(40, 40);
+    browseButton->setIcon(themedIcon(QStringLiteral(":/icons/folder-open.svg"),
+                                     Theme::palette().onSurfaceVariant));
+    browseButton->setIconSize(QSize(20, 20));
     connect(browseButton, &QPushButton::clicked, this, &SettingsPage::pickCore);
 
     coreLayout->addWidget(m_corePath, 1);
     coreLayout->addWidget(browseButton);
-    root->addWidget(formRow(QStringLiteral("内核"), coreRow, this));
+    g->addWidget(formRow(QStringLiteral("内核"), coreRow, this));
 
     // ---- 本地端口 ----
     // 用户要知道代理挂在哪个端口，否则浏览器/系统代理没处填。
@@ -444,20 +470,25 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
     m_socksPort = new QSpinBox(portRow);
     m_socksPort->setRange(1024, 65535);
     m_socksPort->setValue(10808);
+    // 窄窗口下限宽：默认 sizeHint 会把「SOCKS + HTTP」两行挤出可视区。
+    m_socksPort->setMinimumWidth(72);
+    m_socksPort->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
     auto *httpLabel = new QLabel(QStringLiteral("HTTP"), portRow);
     httpLabel->setObjectName(QStringLiteral("settingsValue"));
     m_httpPort = new QSpinBox(portRow);
     m_httpPort->setRange(1024, 65535);
     m_httpPort->setValue(10809);
+    m_httpPort->setMinimumWidth(72);
+    m_httpPort->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
     portLayout->addWidget(socksLabel);
     portLayout->addWidget(m_socksPort);
-    portLayout->addSpacing(16);
+    portLayout->addSpacing(12);
     portLayout->addWidget(httpLabel);
     portLayout->addWidget(m_httpPort);
     portLayout->addStretch(1);
-    root->addWidget(formRow(QStringLiteral("本地端口"), portRow, this));
+    g->addWidget(formRow(QStringLiteral("本地端口"), portRow, this));
 
     connect(m_socksPort, &QSpinBox::valueChanged, this, [this](int v) {
         // 本页只负责「控件 → 信号」和「界面回显用的 QSettings」。
@@ -479,12 +510,15 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
                        "若端口被占用，会自动向后顺延尝试。"), this);
     portHint->setObjectName(QStringLiteral("settingsHint"));
     portHint->setWordWrap(true);
-    root->addWidget(formRow(QString(), portHint, this));
+    g->addWidget(formRow(QString(), portHint, this));
 }
 
 void SettingsPage::buildData(QVBoxLayout *root)
 {
     root->addWidget(sectionLabel(QStringLiteral("数据"), this));
+
+    auto *group = settingsGroup(this);
+    auto *g = groupLayout(group, root);
 
     // ---- 地理定位方式 ----
     // 三档：名称启发式（离线、零请求）/ 离线 GeoIP 库 / 在线 API。
@@ -494,7 +528,7 @@ void SettingsPage::buildData(QVBoxLayout *root)
     m_geoMode->addItem(QStringLiteral("离线 GeoIP 库"));
     m_geoMode->addItem(QStringLiteral("在线 API（ip-api.com）"));
     m_geoMode->setCurrentIndex(0);
-    root->addWidget(formRow(QStringLiteral("定位方式"), m_geoMode, this));
+    g->addWidget(formRow(QStringLiteral("定位方式"), m_geoMode, this));
 
     connect(m_geoMode, &QComboBox::currentIndexChanged, this, [this](int idx) {
         // 同上：这里只广播 + 写回显用的 QSettings；
@@ -509,7 +543,7 @@ void SettingsPage::buildData(QVBoxLayout *root)
         this);
     geoHint->setObjectName(QStringLiteral("settingsHint"));
     geoHint->setWordWrap(true);
-    root->addWidget(formRow(QString(), geoHint, this));
+    g->addWidget(formRow(QString(), geoHint, this));
 
     // ---- GeoIP 库更新 ----
     auto *geoRow = new QWidget(this);
@@ -522,7 +556,7 @@ void SettingsPage::buildData(QVBoxLayout *root)
 
     geoLayout->addWidget(updateButton);
     geoLayout->addStretch(1);
-    root->addWidget(formRow(QStringLiteral("GeoIP 库"), geoRow, this));
+    g->addWidget(formRow(QStringLiteral("GeoIP 库"), geoRow, this));
 }
 
 void SettingsPage::buildAbout(QVBoxLayout *root)
@@ -537,8 +571,11 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     //   不是"操作"，混进操作按钮会让它变成又一个功能区块。
     root->addWidget(sectionLabel(QStringLiteral("关于"), this));
 
-    // 组内 3 行 ≤ 6，按 F10 的口径不必套 #settingsGroup（那层底板是给
-    // 长分组用的，3 行套上去会显得"框比内容还重"）。
+    // 虽然只有 3 行，仍然套分组卡：整页四个分组若三个有卡、一个没有，
+    // 读者会以为「关于」是漏排的散行。一致的结构比"按行数省一层框"重要。
+    auto *group = settingsGroup(this);
+    auto *g = groupLayout(group, root);
+
     auto *versionRow = new QWidget(this);
     auto *versionLayout = new QHBoxLayout(versionRow);
     versionLayout->setContentsMargins(0, 0, 0, 0);
@@ -549,7 +586,7 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     m_appVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
     versionLayout->addWidget(m_appVersion);
     versionLayout->addStretch(1);
-    root->addWidget(formRow(QStringLiteral("应用版本"), versionRow, this));
+    g->addWidget(formRow(QStringLiteral("应用版本"), versionRow, this));
 
     auto *coreVersionRow = new QWidget(this);
     auto *coreVersionLayout = new QHBoxLayout(coreVersionRow);
@@ -561,7 +598,7 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     // 可选中复制：用户报 bug 时要把版本号贴给开发者，不能选中就得手抄。
     m_coreVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
     coreVersionLayout->addWidget(m_coreVersion, 1);
-    root->addWidget(formRow(QStringLiteral("内核版本"), coreVersionRow, this));
+    g->addWidget(formRow(QStringLiteral("内核版本"), coreVersionRow, this));
 
     // 项目路径：用户说"项目路径"，这里给**数据目录**（配置 / 日志 / 节点都在其中）。
     // 显示的是静态文本，避免只读 QLineEdit 的"像一个输入框"的误导。
@@ -577,8 +614,15 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     // 这里不给横向滚动条，宁可截断 —— 完整值在 tooltip 与"打开"按钮里。
     m_projectPath->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
-    auto *openDirButton = new QPushButton(QStringLiteral("打开"), pathRow);
+    auto *openDirButton = new QPushButton(pathRow);
+    openDirButton->setObjectName(QStringLiteral("settingsOpenDir"));
+    openDirButton->setText(QString());
     openDirButton->setToolTip(QStringLiteral("在文件管理器中打开数据目录"));
+    openDirButton->setProperty("iconOnly", true);
+    openDirButton->setFixedSize(40, 40);
+    openDirButton->setIcon(themedIcon(QStringLiteral(":/icons/folder.svg"),
+                                      Theme::palette().onSurfaceVariant));
+    openDirButton->setIconSize(QSize(20, 20));
     // 点击用 QDesktopServices 交给系统，不自己拼 `xdg-open`：
     // 跨平台、且不阻塞 UI 线程。
     connect(openDirButton, &QPushButton::clicked, this, [this] {
@@ -589,14 +633,14 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
 
     pathLayout->addWidget(m_projectPath, 1);
     pathLayout->addWidget(openDirButton);
-    root->addWidget(formRow(QStringLiteral("数据目录"), pathRow, this));
+    g->addWidget(formRow(QStringLiteral("数据目录"), pathRow, this));
 
     auto *aboutHint = new QLabel(
         QStringLiteral("内核版本由当前内核路径执行 `xray version` 得到（只读）。"),
         this);
     aboutHint->setObjectName(QStringLiteral("settingsHint"));
     aboutHint->setWordWrap(true);
-    root->addWidget(formRow(QString(), aboutHint, this));
+    g->addWidget(formRow(QString(), aboutHint, this));
 }
 
 void SettingsPage::probeCoreVersion(const QString &corePath)
@@ -608,7 +652,7 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
     // "未设置"与"检测失败"是两件事，文案必须分开 —— 前者是用户没配，
     // 后者是配了但跑不起来（权限、架构不对、选错了文件），对排障意义完全不同。
     if (corePath.isEmpty() || !QFileInfo::exists(corePath)) {
-        m_coreVersion->setText(QStringLiteral("未设置内核路径"));
+        m_coreVersion->setText(QStringLiteral("未检测到内核"));
         m_coreVersion->setToolTip(QString());
         return;
     }
@@ -687,17 +731,21 @@ void SettingsPage::reloadAbout()
         m_projectPath->setToolTip(dir);
     }
 
-    // 内核版本：优先用已存的（避免每次打开设置页都起一个进程），
-    // 没存过或路径变了才去探测一次。
+    // 内核版本：路径口径与上面完全一致 —— 直接问 CoreLocator 要"可用路径"，
+    // 不读 m_corePath 控件里的展示文本（那里可能是"未检测到内核"或一个
+    // 存在但不可执行的错误路径）。这样就不存在第二套路径判断。
     if (!m_coreVersion)
         return;
-    const QString corePath = m_corePath ? m_corePath->text() : QString();
+    const CoreLocator::Result located = CoreLocator::locate(
+        Settings::instance().corePath(),
+        QSettings().value(QStringLiteral("core/path")).toString());
+    const QString usableCorePath = located.path;   // 未命中时为空
     const QString stored = Settings::instance().coreVersion();
-    if (!stored.isEmpty()) {
+    if (!usableCorePath.isEmpty() && !stored.isEmpty()) {
         m_coreVersion->setText(stored);
         return;
     }
-    probeCoreVersion(corePath);
+    probeCoreVersion(usableCorePath);
 }
 
 void SettingsPage::pickWallpaper()
@@ -750,30 +798,65 @@ void SettingsPage::reload()
     m_mapOpacityValue->setText(QStringLiteral("%1%").arg(m_mapOpacity->value()));
     m_uiOpacityValue->setText(QStringLiteral("%1%").arg(m_uiOpacity->value()));
 
+    // 主题分段按钮跟随持久化值（外部切主题后再打开本页也能对上）。
+    if (m_themeGroup) {
+        const int themeMode = qs.value(QStringLiteral("ui/themeMode"), 0).toInt();
+        if (auto *button = m_themeGroup->button(themeMode == 1 ? 1 : 0))
+            button->setChecked(true);
+    }
+
     const QString wallpaper = qs.value(QStringLiteral("ui/wallpaperPath")).toString();
     m_wallpaperName->setText(wallpaper.isEmpty()
-                                 ? QStringLiteral("（未选择，使用深色渐变）")
+                                 ? QStringLiteral("（未选择，使用默认渐变）")
                                  : QFileInfo(wallpaper).fileName());
     m_wallpaperName->setToolTip(wallpaper);
 
-    // 内核路径同样以 Settings 为准，只在这边也为空时回落到 QSettings 里
-    // 用户上次手选的路径（老版本只写 QSettings，升级后不该丢掉那个选择）。
-    QString core = settings.corePath();
-    if (core.isEmpty())
-        core = qs.value(QStringLiteral("core/path")).toString();
-    // 第三级回落：MainWindow 启动时若两边都为空、且 /usr/bin/xray 存在，
-    // 会把它当作内核路径使用（见 MainWindow 的 m_corePath 初始化）。
-    // 本页必须跟同一口径，否则会出现"实际连的是 /usr/bin/xray，
-    // 设置页却显示未设置、关于里也显示未设置"这种最典型的界面/实际分裂。
-    // 注意这**不是** SPEC 决策 9 禁止的"扫 PATH"：那说的是遍历 PATH 找内核，
-    // 这里是 MainWindow 已采用的唯一固定已知路径，只是一个显示回落，不写盘。
-    if (core.isEmpty() && QFileInfo::exists(QStringLiteral("/usr/bin/xray")))
-        core = QStringLiteral("/usr/bin/xray");
-    m_corePath->setText(core);
+    // 内核路径：与 MainWindow 用同一套自动定位（CoreLocator）。
+    // explicit = Settings（权威），legacy = QSettings（旧版本兼容）。
+    // 本页不再自行回落 /usr/bin/xray —— 候选顺序只存在于 CoreLocator 一处，
+    // 否则会出现"实际连的路径"与"这里显示的路径"分裂。
+    const QString explicitCore = settings.corePath();
+    const QString legacyCore = qs.value(QStringLiteral("core/path")).toString();
+    const CoreLocator::Result located = CoreLocator::locate(explicitCore, legacyCore);
+
+    if (located.found) {
+        m_corePath->setText(located.path);
+        m_corePath->setToolTip(located.path);
+    } else if (!explicitCore.trimmed().isEmpty() && QFileInfo::exists(explicitCore)) {
+        // explicit 存在但不可执行：把路径显示出来，让用户看到自己配错了；
+        // 但它**不算可用内核**，「关于」里的版本探测不会拿它去跑。
+        m_corePath->setText(explicitCore);
+        m_corePath->setToolTip(QStringLiteral(
+            "该路径存在，但不是可执行文件（或没有执行权限），不能作为内核使用。"));
+    } else {
+        m_corePath->setText(QStringLiteral("未检测到内核"));
+        m_corePath->setToolTip(QStringLiteral(
+            "请将 xray 放到应用目录或应用目录下的 bin 目录，或点「浏览…」手动选择。"));
+    }
 
     // 「关于」组：必须在 m_corePath 填好之后再刷 —— 它要用内核路径决定
     // 是回显已存版本、还是去起一次 `xray version` 探测。
     reloadAbout();
+
+    // 图标是预先染色的位图：任何 reload（含构造 / 切主题）都按当前色板重刷。
+    applyTheme();
+}
+
+void SettingsPage::applyTheme()
+{
+    const QColor iconColor = Theme::palette().onSurfaceVariant;
+    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsWallpaperPick"))) {
+        button->setIcon(themedIcon(QStringLiteral(":/icons/image.svg"), iconColor));
+    }
+    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsWallpaperClear"))) {
+        button->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"), iconColor));
+    }
+    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsCoreBrowse"))) {
+        button->setIcon(themedIcon(QStringLiteral(":/icons/folder-open.svg"), iconColor));
+    }
+    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsOpenDir"))) {
+        button->setIcon(themedIcon(QStringLiteral(":/icons/folder.svg"), iconColor));
+    }
 }
 
 void SettingsPage::pickCore()

@@ -87,7 +87,7 @@ protected:
 
 private:
     QVector<double> m_samples;
-    QColor m_accentColor{0x7a, 0x6c, 0xff};   // 与 app.qss 的默认紫罗兰同一个值
+    QColor m_accentColor{0x4c, 0x8d, 0xf6};   // 与 Theme::defaultAccent() 同值
     bool m_running = false;
     int m_capacity = 40;
 };

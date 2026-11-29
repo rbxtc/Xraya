@@ -26,12 +26,6 @@ public:
     MapView *mapView() const { return m_map; }
     BottomSheet *bottomSheet() const { return m_sheet; }
 
-    // 顶部浮动信息卡（Proton VPN 风格）：贴在右上角，不参与布局高度计算，
-    // 只是浮在地图之上。传 nullptr 表示不显示。
-    // 为什么做成"插槽"而不是固定内容：卡片里放什么由 MainWindow 决定，
-    // MapPane 只管位置与层级。
-    void setTopCard(QWidget *card);
-
     // 抽屉左侧让位（F4：侧栏改成浮层后，抽屉不能压在侧栏下方）。
     //
     // 为什么需要这个接口：
@@ -55,9 +49,6 @@ public:
     // 不用 hide() 而用透明度过渡：hide() 会让抽屉下面的壁纸直接露出来，
     // 从"地图"切到"纯色"太跳；淡出到 0 是同一套视觉语言的延续。
     void setMapVisible(bool visible, bool animate = true);
-    // 顶部卡片跟着地图一起显隐：它挂在 MapPane 上而不是 MapView 里，
-    // 所以 setMapVisible 不会自动带上它。
-    void setTopCardVisible(bool visible);
     bool isMapVisible() const { return m_mapVisible; }
 
 protected:
@@ -66,11 +57,9 @@ protected:
 private:
     void layoutChildren();
     void positionSheet();
-    void positionTopCard();   // 顶部浮动卡片的定位（右上角，随窗口尺寸重算）
 
     MapView *m_map = nullptr;
     BottomSheet *m_sheet = nullptr;
-    QWidget *m_topCard = nullptr;
     bool m_mapVisible = true;
     qreal m_animOpacity = 1.0;
     QVariantAnimation *m_opacityAnim = nullptr;

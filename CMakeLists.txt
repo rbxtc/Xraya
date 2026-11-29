@@ -149,6 +149,17 @@ if(TARGET Qt6::Svg)
     target_link_libraries(xraya_core PUBLIC Qt6::Svg)
 endif()
 
+# 预编译头：Qt 伞形头在每个编译单元里都要重新解析，PCH 把它们的状态
+# 缓存一次（g++ + ccache + mold 下收益最明显）。只加在业务静态库上：
+# 主程序与 GUI 测试各只有一个 .cpp，单独生成 PCH 反而更慢；
+# xraya_tests 是 QCoreApplication 的纯逻辑测试，不应被拖进 QtWidgets 伞形头。
+#
+# 为什么用文件而不是 target_precompile_headers(... <QString> ...)：
+# 头清单集中在一处、带说明，新增模块时不必再翻 CMakeLists。
+target_precompile_headers(xraya_core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h
+)
+
 # 版本号对所有使用方可见（main.cpp 通过它注入 XRAYA_VERSION）。
 target_compile_definitions(xraya_core PUBLIC
     XRAYA_VERSION="${PROJECT_VERSION}"
@@ -172,6 +183,22 @@ if(EXISTS ${XRAYA_ICON_DIR})
         # 用相对路径 + QT_RESOURCE_ALIAS 保留文件名 → 资源路径是 :/icons/<name>.svg
         set_property(SOURCE ${_icon} PROPERTY QT_RESOURCE_ALIAS ${_icon_name})
         list(APPEND _xraya_icon_files ${_icon})
+    endforeach()
+endif()
+
+# 字体文件清单（.otf/.ttf），alias 取文件名 → 资源路径是 :/fonts/<name>。
+# 目录不存在时同样静默跳过。
+set(XRAYA_FONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts)
+set(_xraya_font_files "")
+if(EXISTS ${XRAYA_FONT_DIR})
+    file(GLOB _xraya_fonts CONFIGURE_DEPENDS
+        ${XRAYA_FONT_DIR}/*.otf
+        ${XRAYA_FONT_DIR}/*.ttf
+    )
+    foreach(_font ${_xraya_fonts})
+        get_filename_component(_font_name ${_font} NAME)
+        set_property(SOURCE ${_font} PROPERTY QT_RESOURCE_ALIAS ${_font_name})
+        list(APPEND _xraya_font_files ${_font})
     endforeach()
 endif()
 
@@ -213,6 +240,19 @@ function(xraya_attach_ui_resources target)
         message(STATUS "Xraya: 为 ${target} 挂载 ${_xraya_icon_count} 个图标资源")
     else()
         message(STATUS "Xraya: resources/icons 尚不存在，${target} 跳过图标资源（UI 产出后自动生效）")
+    endif()
+
+    # 自带字体（Noto Sans SC / JetBrains Mono）：同样编进二进制，
+    # 避免落到系统字体。字体目录尚不存在时静默跳过，不让构建失败。
+    if(_xraya_font_files)
+        qt_add_resources(${target} "fonts"
+            PREFIX "/fonts"
+            FILES ${_xraya_font_files}
+        )
+        list(LENGTH _xraya_font_files _xraya_font_count)
+        message(STATUS "Xraya: 为 ${target} 挂载 ${_xraya_font_count} 个字体资源")
+    else()
+        message(STATUS "Xraya: resources/fonts 尚不存在，${target} 跳过字体资源")
     endif()
 endfunction()
 

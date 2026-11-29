@@ -1,792 +1,534 @@
-/* Xraya 全局样式表 —— 现代深色主题（modern dark）
+/* ===========================================================================
+ * Xraya 全局样式表 —— Material 3 模板（深色 / 浅色双主题）
  *
- * 设计规格见 team/.../UI-STYLE.md。本文件是该规格的唯一实现。
+ * ⚠️ 本文件是**模板**，不是成品样式表。
+ *   · 所有占位符由 src/Theme.cpp 在运行期替换成当前主题色值； *   · 色值的唯一事实来源是 Theme.cpp 的 makePalette()，改色只改那里；
+ *   · 直接在这里写死具体色值 = 双主题切换时该处不跟着变（除非是语义常量）。
  *
- * 优先级规则：QSS > QPalette > QStyle 默认值
- * 这里能定义的都定义，palette 只负责 tooltip / 原生对话框这类 QSS 够不着的地方。
+ * 设计语言（Material 3）：
+ *   · 层次：surface（窗口）→ surface-container-low（卡片）→ sunken（输入 / 列表）
+ *   · 强调色只做点缀：选中态用 primary-container 淡彩底，不做整块高饱和填充
+ *   · 按钮：实心（primary）/ 描边（默认）/ tonal（淡彩）/ 危险（error）
+ *   · 形状：按钮与输入框 40px 高、大圆角；卡片 16；对话框 / 抽屉 24
+ *   · 字号：12（辅助）/ 13（正文）/ 15~16（卡片标题）/ 24（页面标题）
  *
- * ===========================================================================
- * 色板 Token（改色请只改这一处，保持全表一致）
- * ===========================================================================
- *   surface-0 #0B0C0F   窗口兜底 / 日志正文底 / 输入框底（最暗，最低层）
- *   surface-1 #101116   侧栏 / 窗口底
- *   surface-2 #16171C   卡片 / 按钮默认底 / 工具条
- *   surface-3 #1D1F26   hover 态 / 悬浮面板
- *   surface-4 #24262E   按下态 / 滑块槽
- *   surface-panel #1A1D21  底部抽屉底板（BottomSheet.cpp:492 自绘，见下方"层次"一节）
- *
- *   accent        #7A6CFF   强调（紫罗兰靛，刻意不用浏览器默认蓝）
- *   accent-hover  #8E83FF
- *   accent-active #6555F0
- *
- *   success #3DDC97  warning #FFB454  danger #FF5D6C
- *
- *   text-primary   #EDEEF2   text-secondary #A2A6B2
- *   text-body      #C9CCD6   列表项 / 日志正文 / 信息值（比 secondary 亮一档，正文用）
- *   text-tertiary  #727687   text-disabled  #4C5060
- *
- *   边界（边框）只有三档，别再引入第四种白：
- *     border-subtle  rgba(255,255,255,14)   分隔线 / 静止卡片
- *     border-default rgba(255,255,255,26)   控件描边 / 浮起卡片
- *     border-strong  rgba(255,255,255,46)   hover 描边
- *
- * ---------------------------------------------------------------------------
- * ⚠️⚠️ 强调色是"字符串替换"实现的（MainWindow::setAccentColor）
- * ---------------------------------------------------------------------------
- *   Qt QSS 没有 CSS 变量，换色靠 sheet.replace("#7A6CFF" / "#8E83FF" / "#6555F0")。
- *
- *   ⇒ 规则一：本文件里**所有**强调色必须只用这三个字面量，写别的紫（如 #8B7CFF）
- *     会导致用户改色时该处不跟着变。
- *
- *   ⇒ 规则二（v2 新增，务必遵守）：**禁止再用 `rgba(122,108,255,x)` 这种写法**。
- *     `bytes.replace("#7A6CFF")` 匹配的是带 # 的十六进制串，"rgb()/rgba()" 里
- *     那串十进制 122,108,255 **永远不会被替换** —— 实测症状：用户把强调色改成
- *     天青/翠绿后，列表选中底、输入框 focus 光晕、滚动条按下态、导航选中底
- *     仍是紫色，界面变成"半紫半蓝"。
- *
- *     替代写法（本文件的统一口径）：
- *       · 需要"淡彩色块" → 改成**中性白 alpha**（rgba(255,255,255,18~26)）+ 实色强调竖条；
- *       · 需要"强调填充" → 用**实色** #7A6CFF；
- *       · 需要"强调描边" → 用**实色** #7A6CFF。
- *     ⇒ 一句话：强调色在本文件里**只以实色出现，从不以 rgba(violet) 出现**。
- *        这样换色 100% 生效，而且选中态从"彩色糖水"变成"克制浮起"（Raycast 风）。
- *
- * ---------------------------------------------------------------------------
- * 层次（layer）：这是"整体风格"的关键，三层必须能一眼分开
- * ---------------------------------------------------------------------------
- *   L0 壁纸       WallpaperHost 自绘（最深，用户可换）
- *   L1 地图       #0D1421 → #081016 的蓝色渐变（比面板更冷、更暗）
- *   L2 抽屉底板   #1A1D21（中性，比地图亮一档 = "前景"）
- *   L3 顶卡/浮层  rgba(20,22,30,205) 压在 L1 上（介于 L1 与 L2 之间）
- *   L4 抽屉内凹槽 rgba(11,12,15,140)（比 L2 更暗 = "沉进去"）
- *
- *   ⇒ 判据：抽屉底板必须比地图亮、抽屉内的列表必须比抽屉暗。
- *     任何新面板都要能回答"它比邻居亮还是暗"，答不出来说明层次没设计。
- *
- * ---------------------------------------------------------------------------
- * 透明度约定（务必遵守，改动前先读）
- * ---------------------------------------------------------------------------
- *   · 侧栏底板由 QPalette 注入（MainWindow::applyUiOpacity），本文件对它只写
- *     border，**不写 background-color**；
- *   · 抽屉底板是 BottomSheet::paintEvent 自绘（只有上方两角圆角）；
- *   · **文字/图标颜色一律写死实色**，不参与透明度 —— 否则 uiOpacity 调到 30%
- *     时文字会一起变淡，叠在地图上完全不可读；
- *   · 不要在这里写死任何不透明大块 background-color，否则会挡住壁纸。
- *
- * ---------------------------------------------------------------------------
- * 圆角尺度（只允许这几档，别再引入 5px / 14px 这类历史值）
- * ---------------------------------------------------------------------------
- *   r-xs 4    check/radio indicator、徽标
- *   r-sm 6    按钮 / 输入框 / 列表项 / 日志框
- *   r-md 8    列表容器 / Tooltip / 引导条 / 设置分组卡
- *   r-nav 10  侧栏导航项 / 侧栏齿轮（40~48px 的方块，10 是"squircle"）
- *   r-xl 12   顶部浮动信息卡（#mapTopCard）/ 设置分组
- *   r-2xl 16  仅抽屉顶部两角（自绘，见 BottomSheet.cpp:482）
- *
- *   另有"必然等于自身高度一半"的圆形：滚动条把手 3、滑块槽 2、滑块把手 7、
- *   强调色色板 13、状态灯 6。这些不是审美选择，是几何必然，不算破坏尺度。
- *
- * ---------------------------------------------------------------------------
- * 字号尺度（只允许 5 档 —— 靠字重/颜色/留白拉层次，不靠字号拉）
- * ---------------------------------------------------------------------------
- *   11px  section 标题 / hint / meta（最小的辅助信息）
- *   12px  标签 / 数值 / 状态 / 日志正文 / 列表副行
- *   13px  正文默认（QWidget 基线）
- *   15px  卡片标题 / 抽屉标题 / 当前节点名
- *   18px  页面标题（#pageTitle）
- *
- * ---------------------------------------------------------------------------
- * ⚠️ Qt QSS 不支持的属性（写了会被静默忽略，已核对 Qt 6.12 stylesheet-reference）
- * ---------------------------------------------------------------------------
- *   · letter-spacing：**不存在**。别指望用它做"小写字母标题的宽字距"，
- *     看起来完全没变化。要字距只能在 C++ 里 QFont::setLetterSpacing()。
- *   · line-height：**不存在**。多行 hint 的行距靠 QLabel 的默认行高，或加 padding。
- *   · text-transform：不存在（Qt 无小写转换；大写标题要 C++ 里 QString::toUpper()）。
- *   · box-shadow / transition / animation：不存在，浮起感靠"底色差 + 1px 亮边"。
- *   · spacing on QPushButton：**无效**。spacing 只对 QCheckBox / QRadioButton /
- *     QMenuBar 生效；给 QPushButton 写 spacing 调"图标-文字间隙"会被忽略，
- *     该间隙由 QStyle 决定。（已在本文件踩过，见 QPushButton 注释。）
- *   · height / width：对**控件本身**无效（只对子控件有效）。要固定尺寸必须
- *     同时写 min-height 与 max-height（`QProgressBar` 就是这么做的）。
- *   （outline 在部分子控件上有效但语义与 CSS 不同，这里只用在列表上去焦点框。）
- *
- * ---------------------------------------------------------------------------
- * 间距节奏（QSS 里能管的 padding/margin 必须落在 4 的倍数上）
- * ---------------------------------------------------------------------------
- *   4 / 8 / 12 / 16 / 24 —— 4 是原子，8 是控件内边距，12 是控件之间，
- *   16 是分组之间，24 是区块之间。唯一例外是导航项的 3px margin，
- *   它由 MainWindow.cpp 的 kNavCanvasWidth=32 反推得出（见 navList 注释），
- *   改这里必须同步改 C++。
- */
+ * ⚠️ 仍成立的 Qt QSS 限制：
+ *   · 没有 CSS 变量、letter-spacing、line-height、box-shadow、transition；
+ *   · rgba() 第 4 个参数是 0–255 整数（写 0.5 会被截断成 0 = 全透明）；
+ *   · QPushButton 的 spacing 无效（图标-文字间距由 QStyle 决定）；
+ *   · height/width 对控件本身无效，要固定尺寸必须同时写 min-height 与 max-height。
+ * =========================================================================== */
 
 /* ---------- 基础 ---------- */
 
 QWidget {
-    /* 现代深色 UI 靠"字重 + 字距"拉层次，而不是靠字号拉。
-     *
-     * 字族必须显式指定：不指定会落到 DejaVu Sans，这是 Linux 老软件的视觉签名。
-     * 列表按优先级尝试，系统缺哪个就退到下一个，全缺则用 Qt 默认。
-     *
-     * 注意：这里**不写** sans-serif 之类的 CSS 通用族名 —— Qt 的 QSS 字体解析
-     * 不认识通用族，只会把它当成一个叫 "sans-serif" 的字族名去找，
-     * 找不到再回退，属于无效条目，写上去只会误导后来人。 */
-    font-family: "Inter", "SF Pro Text", "Segoe UI", "Noto Sans CJK SC", "Noto Sans";
+    font-family: "Noto Sans SC", "Noto Sans CJK SC", "Noto Sans", "Inter", "Segoe UI";
     font-size: 13px;
-    color: #EDEEF2;
+    color: @ON_SURFACE@;
 }
 
-/* 注意：这里**必须保留不透明底色**，不能改成 background: transparent。
- *
- * 原因：本项目的壁纸是由中央控件（WallpaperHost）在自己的 paintEvent 里画的，
- * 中央控件覆盖整个客户区，所以 QMainWindow 自己的底色根本看不见 ——
- * 不存在"挡住壁纸"的问题。
- * 反过来，一旦设成 transparent，Qt 就不再绘制这块区域，
- * 真实 X11 下会露出窗口下面的残影/未初始化像素（offscreen 下看不出来）。
- * 兜底色保持深色，即使哪天布局露出 1px 缝隙也不会出现花屏。
- */
 QMainWindow,
 QDialog {
-    background-color: #101116;
+    background-color: @WINDOW@;
 }
 
 QToolTip {
-    /* 注意：Qt 的 QSS rgba() 第 4 个参数必须是 **0–255 的整数**（或百分比），
-     * 写 0.97 这类 0–1 小数会被解析器忽略/截断成 0，等于背景全透明。
-     * 本文件所有 rgba 的 alpha 一律用整数 —— 这是 Qt QSS 与 Web CSS 的差异点。 */
-    background-color: rgba(29, 31, 38, 247);
-    color: #EDEEF2;
-    border: 1px solid rgba(255, 255, 255, 26);
+    background-color: @SURFACE_HIGH@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
     border-radius: 8px;
-    padding: 6px 12px;
-}
-
-/* ---------- 工具栏 ---------- */
-
-QToolBar {
-    background-color: #16171C;
-    border: none;
-    border-bottom: 1px solid rgba(255, 255, 255, 14);
-    padding: 6px 8px;
-    spacing: 6px;
-}
-
-QToolBar::separator {
-    background-color: rgba(255, 255, 255, 20);
-    width: 1px;
-    margin: 4px 6px;
+    padding: 6px 10px;
 }
 
 /* ---------- 按钮 ---------- */
 
-/* 按钮尺寸：8+8 padding + 16 min-height ≈ 34px 命中区。
- * 深色 UI 里 28px 以下的按钮最容易被用户骂"点不中"，34 是通行的下限。
- *
- * ⚠️ 这里**不能**写 `spacing: 6px` 来调"图标与文字之间的间隙"：
- *    QSS 的 spacing 属性只对 QCheckBox / QRadioButton / QMenuBar 生效
- *    （见 Qt 文档 "List of Properties"），对 QPushButton **会被静默忽略**。
- *    按钮里图标与文字的间距由 QStyle 的 PM_ButtonIconSpacing / 样式实现决定，
- *    改不了。想要更宽的间隙，只能在文字前加一个空格，或改用 QToolButton + 布局。
- *    —— 这一条写在这里是为了避免下一个人"再试一次"（本文件已经踩过
- *    letter-spacing / line-height 两个同类坑）。 */
+/* 默认按钮 = Material 3「描边按钮」：透明底 + 强调色文字。
+ * 40px 命中区 = padding 8×2 + min-height 22 + 上下边框 1×2。 */
 QPushButton {
-    background-color: #16171C;
-    color: #EDEEF2;
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-radius: 6px;
-    padding: 8px 16px;
-    min-height: 16px;
+    background-color: transparent;
+    color: @PRIMARY@;
+    border: 1px solid @OUTLINE@;
+    border-radius: 22px;
+    padding: 8px 18px;
+    min-height: 22px;
+    font-weight: 600;
 }
 
 QPushButton:hover {
-    background-color: #1D1F26;
-    border-color: rgba(255, 255, 255, 46);
+    background-color: @PRIMARY_CONTAINER@;
+    border-color: @PRIMARY@;
 }
 
-/* 键盘焦点：QSS 的 :focus 在按钮上默认被 Fusion 画成虚线框（在深色底上像噪点）。
- * 这里改成"强调色描边"，与输入框 focus 同一套语言，且是实色 → 跟随换色。 */
 QPushButton:focus {
-    border-color: #7A6CFF;
+    border-color: @PRIMARY@;
 }
 
-/* 按下：比默认更暗 + 边框收紧 —— 视觉上"压进去"。
- * （旧版用 #1a1c1f，比窗口底色还深，看起来像背景被挖空了。）
- *
- * 注意：这里**刻意不改 padding**。按压缩进 1px 虽然更"拟物"，但会改变
- * sizeHint → 同排按钮互相推挤、整行抖动，在信息密集的抽屉里非常明显。
- * 深色主题下用「更暗的底 + 更弱的边框」表达按下，已经足够。 */
 QPushButton:pressed {
-    background-color: #0F1014;
-    border-color: rgba(255, 255, 255, 20);
+    background-color: @PRIMARY_CONTAINER_HOVER@;
 }
 
 QPushButton:disabled {
-    background-color: #14151A;
-    color: #4C5060;
-    border-color: rgba(255, 255, 255, 14);
+    color: @TEXT_DISABLED@;
+    border-color: @OUTLINE_VARIANT@;
+    background-color: transparent;
 }
 
-/* 主操作按钮：启动 / 导入
- *
- * 渐变是"现代感"最廉价也最有效的一招，但**只用在这一个按钮上** ——
- * 满屏渐变就变成 2010 年代的拟物风了。
- *
- * ⚠️ 渐变两端只能写 #8E83FF / #7A6CFF / #6555F0 这三个值！
- *    MainWindow::setAccentColor() 是**字符串替换**（Qt QSS 没有 var()），
- *    它只认这三个字面量。写了别的紫（比如 #8B7CFF），用户改强调色时
- *    这个按钮会不跟着变 —— 实测最容易漏的一处。 */
+/* 主操作：实心填充，不用渐变 —— 渐变是上一版"2010 年拟物感"的主要来源。 */
 QPushButton#primaryButton {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                      stop:0 #8E83FF, stop:1 #6555F0);
-    color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 51);
-    border-radius: 6px;
-    font-weight: 600;
-    padding: 8px 16px;
+    background-color: @PRIMARY@;
+    color: @ON_PRIMARY@;
+    border: 1px solid @PRIMARY@;
+    /* M3 Expressive pill：比普通按钮更饱满，仍保持 40px 左右命中区。 */
+    min-height: 28px;
+    padding: 9px 26px;
+    border-radius: 24px;
+}
+
+/* icon-only 的主按钮（节点页「导入订阅」）不能被上面的文字内边距撑开。 */
+QPushButton#primaryButton[iconOnly="true"] {
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 0;
+    border-radius: 20px;
 }
 
 QPushButton#primaryButton:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                      stop:0 #8E83FF, stop:1 #7A6CFF);
-    border-color: rgba(255, 255, 255, 77);
+    background-color: @PRIMARY_HOVER@;
+    border-color: @PRIMARY_HOVER@;
 }
 
 QPushButton#primaryButton:pressed {
-    background-color: #6555F0;
-    border-color: rgba(255, 255, 255, 38);
+    background-color: @PRIMARY_PRESSED@;
+    border-color: @PRIMARY_PRESSED@;
 }
 
-/* disabled：**不能**用"去饱和的紫"（旧值 #2A2640/#6E6889）。
- * 那两个值不参与换色替换 —— 用户改成翠绿后，禁用按下的主按钮仍是灰紫，
- * 一眼就能看出"没改干净"。这里退回中性灰，强调色换成什么都是对的。 */
 QPushButton#primaryButton:disabled {
-    background-color: #1A1B22;
-    color: #4C5060;
-    border-color: rgba(255, 255, 255, 14);
+    background-color: @SURFACE_HIGH@;
+    color: @TEXT_DISABLED@;
+    border-color: @OUTLINE_VARIANT@;
 }
 
-/* 危险操作：删除 / 清除壁纸
- * 深色 UI 里"危险"必须全局同色（#FF5D6C 系），否则用户每次都要重新学
- * 哪个红代表什么。 */
-QPushButton#dangerButton {
-    color: #FF5D6C;
-    background-color: transparent;
-    border-color: rgba(255, 93, 108, 51);
-}
-
-QPushButton#dangerButton:hover {
-    background-color: rgba(255, 93, 108, 36);
-    border-color: rgba(255, 93, 108, 140);
-    color: #FF7C88;
-}
-
-QPushButton#dangerButton:pressed {
-    background-color: rgba(255, 93, 108, 61);
+/* 已连接：按钮切到 error 语义（点击 = 断开）。
+ * 用 dangerFill（更深）而不是 danger 做底：白色文字/图标在 #FF6B7A 上
+ * 只有约 2.7:1，#C0394B 上约 5.5:1。 */
+QPushButton#primaryButton[connected="true"] {
+    background-color: @DANGER_FILL@;
+    border-color: @DANGER_FILL@;
     color: #FFFFFF;
 }
 
+QPushButton#primaryButton[connected="true"]:hover {
+    background-color: @DANGER_FILL@;
+    border-color: @ON_SURFACE@;
+}
+
+QPushButton#primaryButton[connected="true"]:pressed {
+    background-color: @DANGER_FILL@;
+    border-color: @DANGER_FILL@;
+}
+
+QPushButton#dangerButton {
+    color: @DANGER@;
+    background-color: transparent;
+    border-color: @OUTLINE@;
+}
+
+QPushButton#dangerButton:hover {
+    background-color: @DANGER_CONTAINER@;
+    border-color: @DANGER@;
+}
+
+QPushButton#dangerButton:pressed {
+    background-color: @DANGER_CONTAINER@;
+}
+
 QPushButton#dangerButton:disabled {
-    color: #4C5060;
-    border-color: rgba(255, 255, 255, 14);
+    color: @TEXT_DISABLED@;
+    border-color: @OUTLINE_VARIANT@;
     background-color: transparent;
 }
 
-/* 图标按钮（无边框、只有 hover 底色）：侧栏齿轮、行尾小按钮。
- * 单独给 QToolButton 兜一套默认，避免"新增了一个图标按钮但忘了写样式"。 */
+/* Tonal 按钮：次要操作（新增 / 导入 / 打开）用淡彩底，与主按钮区分档位。 */
+QPushButton#addButton,
+QPushButton#sheetImportButton,
+QPushButton#sheetAddNodeButton {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_PRIMARY_CONTAINER@;
+    border: 1px solid transparent;
+}
+
+QPushButton#addButton:hover,
+QPushButton#sheetImportButton:hover,
+QPushButton#sheetAddNodeButton:hover {
+    background-color: @PRIMARY_CONTAINER_HOVER@;
+}
+
+QPushButton#addButton:pressed,
+QPushButton#sheetImportButton:pressed,
+QPushButton#sheetAddNodeButton:pressed {
+    background-color: @PRIMARY_CONTAINER_HOVER@;
+}
+
+/* 图标按钮 / 通用 QToolButton（强调色色板另有专门规则）。 */
 QToolButton {
     background-color: transparent;
-    color: #A2A6B2;
+    color: @ON_SURFACE_VARIANT@;
     border: 1px solid transparent;
-    border-radius: 6px;
-    padding: 4px;
+    border-radius: 10px;
+    padding: 6px;
 }
 
 QToolButton:hover {
-    background-color: rgba(255, 255, 255, 16);
-    color: #EDEEF2;
+    background-color: @HOVER@;
 }
 
 QToolButton:pressed {
-    background-color: rgba(255, 255, 255, 31);
-}
-
-QToolButton:focus {
-    border-color: #7A6CFF;
+    background-color: @PRESSED@;
 }
 
 QToolButton:disabled {
-    color: #4C5060;
+    color: @TEXT_DISABLED@;
 }
 
-/* ---------- 状态指示 ---------- */
+/* 设置页的强调色色板：底色由每个按钮的控件级样式表给出，
+ * 边框统一交给这里 —— 这样换主题 / 换色不需要重建按钮。 */
+QToolButton#accentSwatch {
+    border: 2px solid transparent;
+    border-radius: 13px;
+}
 
-/* objectName 只保留 #statusDot —— 这是 MainWindow.cpp 实际设置的名字。
- *
- * 历史坑：旧版这里另有一条 #sidebarStatusDot 规则，但代码从未使用过那个名字
- * （QLabel 状态灯一直是 setObjectName("statusDot")），因此那条规则永远不命中，
- * 改色时极易「改了一条不生效的」。已删除，只留真正生效的这条。 */
+QToolButton#accentSwatch:hover {
+    border-color: @OUTLINE@;
+}
+
+QToolButton#accentSwatch:checked {
+    border-color: @ON_SURFACE@;
+}
+
+/* 设置页的主题分段按钮（深色 / 浅色）。 */
+QWidget#themeSegment {
+    background-color: @SURFACE_HIGH@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+}
+
+QToolButton#segmentButton {
+    background-color: transparent;
+    color: @ON_SURFACE_VARIANT@;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 18px;
+    min-height: 20px;
+    font-weight: 600;
+}
+
+QToolButton#segmentButton:hover {
+    color: @ON_SURFACE@;
+}
+
+QToolButton#segmentButton:checked {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_PRIMARY_CONTAINER@;
+}
+
+QToolButton#segmentButton:checked:hover {
+    background-color: @PRIMARY_CONTAINER_HOVER@;
+}
+
+/* ---------- 侧栏状态灯 ---------- */
+
+/* ⚠️ 测试契约：本文件必须包含 "QLabel#statusDot" 与 "#3DDC97" 两个原文。 */
 QLabel#statusDot {
-    /* 12×12 的灯 + 1px 边框 → 半径固定 6，保证是正圆 */
-    background-color: #24262E;
-    border: 1px solid rgba(255, 255, 255, 26);
+    background-color: @DOT_IDLE@;
+    border: 1px solid @OUTLINE_VARIANT@;
     border-radius: 6px;
 }
 
 QLabel#statusDot[running="true"] {
     background-color: #3DDC97;
-    /* 用半透明同色边框当光晕：比 QGraphicsDropShadowEffect 便宜几个数量级，
-     * 也不会像阴影那样在拖动时触发离屏渲染。 */
-    border: 1px solid rgba(61, 220, 151, 71);
+    border-color: rgba(61, 220, 151, 90);
+}
+
+/* 浅色主题：亮绿 #3DDC97 在白底上只有约 1.6:1，看起来像"没亮"。
+ * 换成更深一档的 success（#0E8A5A，约 4.9:1）。theme 属性由
+ * MainWindow::applyTheme() 维护，切换主题时重新 polish。 */
+QLabel#statusDot[theme="light"][running="true"] {
+    background-color: @SUCCESS@;
+    border-color: rgba(14, 138, 90, 90);
 }
 
 QLabel#statusText {
-    color: #A2A6B2;
+    color: @ON_SURFACE_VARIANT@;
     font-size: 12px;
-    padding-right: 6px;
-}
-
-/* ---------- 分区标题 ---------- */
-
-/* 旧版这里有一条 objectName "sectionTitle" 的规则，但全项目代码从未使用过它，
- * 属于死规则：写了不生效，改色时还会让人以为改对了。已删除。
- *
- * 需要分区标题时，请先在某处 setObjectName("sectionLabel")，再把规则加回来。
- * 不要为了"看起来完整"提前铺一条没人命中的规则（本文件的两个历史 bug
- * ——sectionTitle 与 sidebarStatusDot——都是这么产生的）。
- */
-
-/* ---------- 列表 ---------- */
-
-/* 通用列表：凹槽感 —— 底色比所在面板更暗，形成"陷进去"的容器。
- * 这比加边框更能表达层次，而且不占用像素。
- * alpha 用整数 140（≈55%）：Qt QSS 不接受 0–1 小数写法。 */
-QListWidget {
-    background-color: rgba(11, 12, 15, 140);
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 8px;
-    outline: none;
-    padding: 4px;
-
-    /* 关掉隔行变色。
-     *
-     * 节点列表在代码里调了 setAlternatingRowColors(true)（MainWindow.cpp
-     * buildProfilesPage），而隔行色取自 **QPalette::AlternateBase**，
-     * 不是取自本文件 —— Theme.cpp 里那个值是旧色板的 #24272c。
-     * 结果就是：新配色下节点列表会浮出两道旧灰条纹，像没改干净。
-     *
-     * 这里把隔行色设成 transparent，让隔行色与列表底一致，视觉上等于关闭，
-     * 但**保留** setAlternatingRowColors 的调用（不动业务代码）。
-     * 想要条纹层次时，改成 rgba(255,255,255,10) 即可，比调色板更可控。
-     */
-    alternate-background-color: transparent;
-}
-
-QListWidget::item {
-    border-radius: 6px;
-    padding: 8px 12px;
-    margin: 2px;
-    color: #C9CCD6;
-}
-
-QListWidget::item:hover {
-    background-color: rgba(255, 255, 255, 14);
-    color: #EDEEF2;
-}
-
-/* 选中态：中性浮起底 + 左侧 2px 强调竖条。
- *
- * ⚠️ v2 改动：底色从 rgba(122,108,255,41) 改成中性白 alpha。
- *   理由见文件头"规则二"—— rgb() 形式的紫不会被换色替换，
- *   用户改成天青后这里仍是紫底，是"配色没改干净"观感的主要来源。
- *   同时这也是更"克制"的做法：Linear / Raycast 的选中行都是**抬起的灰面**，
- *   彩色留给竖条和图标，一个界面里彩色面积越小，强调色越有分量。
- *
- * 竖条用 border-left 实现 —— QSS 的 ::item 不支持 box-shadow，
- * 而 border-left 会跟着 border-radius 一起画，是这里唯一干净的做法。 */
-QListWidget::item:selected {
-    background-color: rgba(255, 255, 255, 20);
-    color: #FFFFFF;
-    border-left: 2px solid #7A6CFF;
-    padding-left: 10px;     /* padding 12 − border 2，文字不横移 */
-}
-
-QListWidget::item:disabled {
-    color: #4C5060;
-}
-
-/* ---------- 日志 ---------- */
-
-QPlainTextEdit#logView {
-    background-color: #0B0C0F;
-    color: #C9CCD6;
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 8px;
-    padding: 8px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
-    /* 日志里选中一段来复制很常见：用中性白 alpha，不用紫（同规则二）。 */
-    selection-background-color: rgba(255, 255, 255, 46);
-    selection-color: #FFFFFF;
+    font-weight: 600;
 }
 
 /* ---------- 输入控件 ---------- */
 
 QLineEdit,
 QSpinBox,
+QDoubleSpinBox,
 QComboBox {
-    background-color: #0B0C0F;
-    color: #EDEEF2;
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-radius: 6px;
-    padding: 8px 10px;
-    /* 文本选中：实色强调（规则二），跟随换色。 */
-    selection-background-color: #7A6CFF;
-    selection-color: #FFFFFF;
+    background-color: @SUNKEN@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 10px;
+    padding: 8px 12px;
+    min-height: 22px;
+    selection-background-color: @PRIMARY@;
+    selection-color: @ON_PRIMARY@;
 }
 
 QLineEdit:hover,
 QSpinBox:hover,
+QDoubleSpinBox:hover,
 QComboBox:hover {
-    border-color: rgba(255, 255, 255, 46);
+    border-color: @OUTLINE@;
 }
 
-/* focus 光晕：QSS 没有 box-shadow，用"实色强调边框"表达。
- *
- * v2 改动：原来是 rgba(122,108,255,230) —— 换色后 focus 光晕不变，
- * 用户会看到"输入框还是紫框但别处已经变蓝"。现在用实色 #7A6CFF。
- * 单靠换边框色在深色底上确实不算"发光"，但配合底色的细微提亮已经够用，
- * 再叠一层淡紫会出现"光晕不跟色"的老问题。 */
 QLineEdit:focus,
 QSpinBox:focus,
+QDoubleSpinBox:focus,
 QComboBox:focus {
-    border: 1px solid #7A6CFF;
-    background-color: #0D0E13;
+    border-color: @PRIMARY@;
+}
+
+QLineEdit:read-only {
+    background-color: @SURFACE_HIGH@;
+    color: @ON_SURFACE_VARIANT@;
+}
+
+QLineEdit:read-only:focus {
+    border-color: @OUTLINE@;
 }
 
 QLineEdit:disabled,
 QSpinBox:disabled,
+QDoubleSpinBox:disabled,
 QComboBox:disabled {
-    color: #4C5060;
-    border-color: rgba(255, 255, 255, 14);
-    background-color: #14151A;
+    color: @TEXT_DISABLED@;
+    background-color: @SURFACE_HIGH@;
 }
 
-/* 只读输入框：**必须与可编辑态在视觉上分开**。
- *
- * 为什么重要：设置页的「内核」路径框是 setReadOnly(true) 的（只能靠「浏览…」
- * 改）。没有这条规则时它和普通输入框一模一样，用户会点进去敲字、敲不进去，
- * 以为是 bug。—— 这是本项目实际会遇到的第一个可用性坑。
- *
- * 视觉手法：底色退回"面板色"而不是输入框色，效果上像一段被框起来的文字。
- * 注意 :read-only 会同时命中 disabled 的控件（disabled 也是 readOnly），
- * 所以 :disabled 规则必须写在它后面（本文件已满足）。 */
-QLineEdit:read-only {
-    background-color: rgba(255, 255, 255, 8);
-    color: #A2A6B2;
-    border-color: rgba(255, 255, 255, 14);
+QLineEdit[echoMode="2"] {
+    lineedit-password-character: 9679;
 }
 
-QLineEdit:read-only:focus {
-    border-color: rgba(255, 255, 255, 26);
-    background-color: rgba(255, 255, 255, 8);
-}
-
-QComboBox::drop-down {
-    border: none;
-    width: 22px;
-}
-
-/* 数字框：固定最小宽度 + 右对齐。
- * 为什么：设置页的端口是 1024–65535 的纯数字，默认左对齐会出现"10808"和
- * "65535"两种宽度，右侧的 SOCKS/HTTP 标签跟着左右跳（一行里两个数字框时尤其明显）。
- * 76px 是 5 位数 + 上下微调按钮 + 8px 内边距的实测下限，再窄会截断。 */
+/* 数值框的上下箭头。
+ * ⚠️ 一旦 QSpinBox 被 QSS 命中，Fusion 就不再画原生箭头（实测只剩空白），
+ *    必须显式提供 image。图标是中性灰，深浅主题都能看清。 */
 QSpinBox,
 QDoubleSpinBox {
-    min-width: 76px;
-    padding-right: 4px;   /* 给右侧 up/down 按钮留位，否则数字压在箭头上 */
+    padding-right: 26px;
 }
 
-/* 微调按钮：默认 Fusion 会画成两个带边框的小三角，在深色底上像"旧版 Windows"。
- * 这里去掉它们的背景与边框，只留箭头本身（箭头颜色跟随 palette 文字色）。 */
 QSpinBox::up-button,
-QSpinBox::down-button,
-QDoubleSpinBox::up-button,
-QDoubleSpinBox::down-button {
-    background: transparent;
+QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    height: 18px;
     border: none;
-    width: 16px;
+    background: transparent;
+}
+
+QSpinBox::down-button,
+QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    height: 18px;
+    border: none;
+    background: transparent;
 }
 
 QSpinBox::up-button:hover,
-QSpinBox::down-button:hover,
 QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover,
 QDoubleSpinBox::down-button:hover {
-    background-color: rgba(255, 255, 255, 26);
-    border-radius: 4px;
+    background-color: @HOVER@;
+    border-radius: 6px;
 }
 
-/* 不自定义 ::down-arrow：QSS 里画三角形要用 border 技巧，而 Qt 的
- * QSS 子控件不支持 border 三角法，硬写 width:0/height:0 会让箭头**彻底消失**。
- * 也不建议用 SVG 图片：本项目的 SVG 都写 stroke="currentColor"，
- * Qt 的 SVG 渲染不解析 currentColor，会画成黑色 → 深色底上等于隐形。
- * 这里交给 Fusion 风格画默认箭头（跟随 palette 的文字色，深色下可见）。
- * 需要更好的箭头时，请提供**写死颜色**的 SVG 资源，不要在 QSS 里塞伪元素。 */
+QSpinBox::up-arrow,
+QDoubleSpinBox::up-arrow {
+    image: url(:/icons/chevron-up.svg);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow,
+QDoubleSpinBox::down-arrow {
+    image: url(:/icons/chevron-down.svg);
+    width: 10px;
+    height: 10px;
+}
 
 QComboBox QAbstractItemView {
-    background-color: #1D1F26;
-    color: #EDEEF2;
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-radius: 8px;
+    background-color: @SURFACE_HIGH@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 10px;
     padding: 4px;
-    /* 下拉弹层是"瞬时的当前值指示"，用实色强调才够明确（规则二：实色）。 */
-    selection-background-color: #7A6CFF;
-    selection-color: #FFFFFF;
     outline: none;
+    selection-background-color: @PRIMARY_CONTAINER@;
+    selection-color: @ON_SURFACE@;
 }
 
-/* 下拉项的行高：默认行高在 12px 字号下只有 ~22px，鼠标很难精确停在某项上。
- * 注意：一旦自定义了 QComboBox 的子控件，其余子控件也必须自定义，
- * 所以这里连 ::item 的 padding 一起给（Qt 文档 "List of Stylable Widgets" 的警告）。 */
 QComboBox QAbstractItemView::item {
-    padding: 6px 8px;
+    min-height: 28px;
+    padding: 4px 8px;
     border-radius: 6px;
-    min-height: 18px;
 }
 
-/* ---------- 开关 / 单选（设置页新增，v2） ---------- */
+/* ---------- 勾选 / 单选 ---------- */
 
-/* 为什么需要这套：设置项清单里有一半是布尔开关。Qt 默认的 checkbox 指示器
- * 在深色底上是一块**浅灰色方块**（Fusion 用 palette Button 色画），
- * 与 #16171C 的面板形成刺眼的对比，是"整页最不协调的一处"。
- *
- * 指示器 16×16 + r-xs 4：与输入框 6 是同一族的圆角，比 6 略紧，
- * 因为 16px 的小方块用 6 会看起来像圆形。
- *
- * 勾选用 check.svg（**写死白色 stroke**，不用 currentColor ——
- * Qt 的 SVG 渲染器不解析 currentColor，会画成黑色，在紫底上是一片黑糊）。
- * 若运行环境缺 Qt6::Svg，勾不显示但方块仍是实色强调，语义不会丢。 */
 QCheckBox,
 QRadioButton {
-    color: #C9CCD6;
-    font-size: 12px;
     spacing: 8px;
-    background: transparent;
-}
-
-QCheckBox:hover,
-QRadioButton:hover {
-    color: #EDEEF2;
-}
-
-QCheckBox:disabled,
-QRadioButton:disabled {
-    color: #4C5060;
-}
-
-QCheckBox:focus,
-QRadioButton:focus {
-    color: #EDEEF2;
 }
 
 QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 46);
-    background-color: rgba(11, 12, 15, 160);
+    border: 1px solid @OUTLINE@;
+    background-color: @SUNKEN@;
 }
 
 QCheckBox::indicator:hover {
-    border-color: rgba(255, 255, 255, 90);
+    border-color: @PRIMARY@;
 }
 
 QCheckBox::indicator:checked {
-    background-color: #7A6CFF;
-    border-color: #7A6CFF;
+    background-color: @PRIMARY@;
+    border-color: @PRIMARY@;
     image: url(:/icons/check.svg);
 }
 
 QCheckBox::indicator:checked:hover {
-    background-color: #8E83FF;
-    border-color: #8E83FF;
-}
-
-QCheckBox::indicator:checked:pressed {
-    background-color: #6555F0;
-    border-color: #6555F0;
+    background-color: @PRIMARY_HOVER@;
+    border-color: @PRIMARY_HOVER@;
 }
 
 QCheckBox::indicator:disabled {
-    border-color: rgba(255, 255, 255, 14);
-    background-color: rgba(11, 12, 15, 90);
+    border-color: @OUTLINE_VARIANT@;
+    background-color: @SURFACE_HIGH@;
 }
 
 QCheckBox::indicator:checked:disabled {
-    background-color: #24262E;
-    border-color: rgba(255, 255, 255, 20);
-    image: none;
+    background-color: @TEXT_DISABLED@;
+    border-color: @TEXT_DISABLED@;
 }
 
 QRadioButton::indicator {
     width: 16px;
     height: 16px;
-    /* 圆形：半径恒等于宽高的一半，不属于圆角尺度体系。 */
     border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 46);
-    background-color: rgba(11, 12, 15, 160);
+    border: 1px solid @OUTLINE@;
+    background-color: @SUNKEN@;
 }
 
 QRadioButton::indicator:hover {
-    border-color: rgba(255, 255, 255, 90);
+    border-color: @PRIMARY@;
 }
 
 QRadioButton::indicator:checked {
-    background-color: #7A6CFF;
-    border-color: #7A6CFF;
+    background-color: @PRIMARY@;
+    border-color: @PRIMARY@;
     image: url(:/icons/dot.svg);
 }
 
 QRadioButton::indicator:disabled {
-    border-color: rgba(255, 255, 255, 14);
+    border-color: @OUTLINE_VARIANT@;
 }
 
 QRadioButton::indicator:checked:disabled {
-    background-color: #24262E;
-    border-color: rgba(255, 255, 255, 20);
-    image: none;
+    background-color: @TEXT_DISABLED@;
+    border-color: @TEXT_DISABLED@;
 }
 
-/* ---------- 进度条（订阅流量，v2） ---------- */
+/* ---------- 进度条 ---------- */
 
-/* 订阅页顶部要显示 "已用 12.3 GB / 100 GB"。用数字 + 一条 6px 细条，
- * 比纯文字更容易"一眼看出用了多少"。
- *
- * 高度只能写 min-height/max-height：QSS 的 height 属性对控件本身无效
- * （Qt 文档明确 "Unless otherwise specified, this property has no effect
- * when set on widgets"）。 */
 QProgressBar {
-    background-color: rgba(255, 255, 255, 18);
+    background-color: @SURFACE_HIGHEST@;
     border: none;
     border-radius: 3px;
     min-height: 6px;
     max-height: 6px;
     text-align: center;
-    color: transparent;      /* 条本身不显示文字，数值用旁边的 QLabel */
+    color: transparent;
 }
 
 QProgressBar::chunk {
-    background-color: #7A6CFF;
+    background-color: @PRIMARY@;
     border-radius: 3px;
 }
 
-/* 用量 >85% 转警示橙，>95% 转危险红（SPEC §订阅元信息：用量 >90% 数字变橙）。 */
 QProgressBar[level="warning"]::chunk {
-    background-color: #FFB454;
+    background-color: @WARNING@;
 }
 
 QProgressBar[level="danger"]::chunk {
-    background-color: #FF5D6C;
-}
-
-/* ---------- 表单（节点编辑器 / 设置页标签） ---------- */
-
-QLabel#fieldLabel {
-    color: #A2A6B2;
+    background-color: @DANGER@;
 }
 
 /* ---------- 滚动条 ---------- */
 
-/* 10px → 6px，完全圆头，两侧留 2px 空隙。
- * 细滚动条是现代深色 UI 最直观的"代际差"之一。 */
 QScrollBar:vertical {
     background: transparent;
-    width: 6px;
-    margin: 2px 1px;
+    width: 10px;
+    margin: 2px;
 }
 
 QScrollBar::handle:vertical {
-    background: rgba(255, 255, 255, 36);
+    background-color: @SCROLL@;
     border-radius: 3px;
-    min-height: 28px;
+    min-height: 32px;
 }
 
 QScrollBar::handle:vertical:hover {
-    background: rgba(255, 255, 255, 61);
+    background-color: @OUTLINE@;
 }
 
-/* 按下：实色强调（规则二），跟随换色。 */
 QScrollBar::handle:vertical:pressed {
-    background: #7A6CFF;
-}
-
-QScrollBar::add-line:vertical,
-QScrollBar::sub-line:vertical {
-    height: 0;
-}
-
-QScrollBar::add-page:vertical,
-QScrollBar::sub-page:vertical {
-    background: none;
+    background-color: @PRIMARY@;
 }
 
 QScrollBar:horizontal {
     background: transparent;
-    height: 6px;
-    margin: 1px 2px;
+    height: 10px;
+    margin: 2px;
 }
 
 QScrollBar::handle:horizontal {
-    background: rgba(255, 255, 255, 36);
+    background-color: @SCROLL@;
     border-radius: 3px;
-    min-width: 28px;
+    min-width: 32px;
 }
 
 QScrollBar::handle:horizontal:hover {
-    background: rgba(255, 255, 255, 61);
+    background-color: @OUTLINE@;
 }
 
 QScrollBar::handle:horizontal:pressed {
-    background: #7A6CFF;
+    background-color: @PRIMARY@;
 }
 
-QScrollBar::add-line:horizontal,
-QScrollBar::sub-line:horizontal {
-    width: 0;
-}
-
-QScrollBar::add-page:horizontal,
-QScrollBar::sub-page:horizontal {
+QScrollBar::add-line,
+QScrollBar::sub-line,
+QScrollBar::add-page,
+QScrollBar::sub-page {
     background: none;
+    border: none;
+    width: 0;
+    height: 0;
 }
 
-/* ---------- 滚动区域（设置页关键，v2 修复） ---------- */
+/* ---------- 滚动区域 / 状态栏 / 菜单 ---------- */
 
-/* ⚠️ 这是本次改动里最"看不见但最致命"的一条。
- *
- * 现象：设置页（SettingsPage）为了容纳越来越多的设置项用了 QScrollArea。
- * QScrollArea（QAbstractScrollArea）默认把 viewport 底色刷成
- * **QPalette::Base** —— Theme.cpp 里 Base = #15171A，是一块**不透明**的深灰。
- * 于是抽屉里出现一块"比抽屉底板更暗、边缘是直角、且不跟 uiOpacity 变"的矩形，
- * 把抽屉的圆角/半透明/顶部高光全盖掉了。用户看到的是"设置页像贴了张纸"。
- *
- * 修法见下。只刷两块：① QScrollArea 自身；② viewport。
- *
- * ⚠️⚠️ 这里**绝对不能**写 `QScrollArea > QWidget > QWidget { background: transparent }`。
- *   这是我在写这版时实际踩到的坑，记下来防止有人"补全"：
- *     · Qt 的 specificity = (ID 数, 属性/伪类数, 元素名数)。
- *       `QScrollArea > QWidget > QWidget` 的元素名数是 **3**，
- *       而 `QPushButton` 只有 **1** —— 前者胜出。
- *     · 更要命的是 `background` 是**简写属性**，在 Qt 里的优先级高于单条
- *       `background-color`（本文件 `#mapTopCard` 一节记录过同一个坑）。
- *     · 结果：设置页里所有按钮/输入框/下拉框的底色全被刷成透明，
- *       变成"一片没有底的文字"。而且它只影响**设置页里的**控件，
- *       其他页正常 —— 属于最难查的那一类 bug。
- *
- *   正确做法：viewport 刷透明即可。`QScrollArea::setWidget()` 塞进去的内容控件
- *   是普通 QWidget，默认 autoFillBackground=false，本来就**不画背景**；
- *   只有当它被显式设了 WA_StyledBackground 或 autoFillBackground 时才需要单独处理，
- *   那时请用 **ID 选择器**（`QWidget#settingsContent`）只命中那一个控件，
- *   不要用后代/子选择器去扫整棵子树。
- */
 QScrollArea {
     background: transparent;
     border: none;
@@ -800,648 +542,718 @@ QScrollArea::corner {
     background: transparent;
 }
 
-/* ---------- 分割条 / 状态栏 ---------- */
-
-QSplitter::handle {
-    background-color: rgba(255, 255, 255, 14);
-}
-
-/* 2px → 1px：分割条是"分隔"不是"装饰"，越细越现代。 */
-QSplitter::handle:horizontal {
-    width: 1px;
-}
-
-QSplitter::handle:vertical {
-    height: 1px;
-}
-
 QStatusBar {
-    background-color: #16171C;
-    color: #727687;
-    border-top: 1px solid rgba(255, 255, 255, 14);
-    font-size: 12px;
+    background: transparent;
+    color: @TEXT_TERTIARY@;
+    border-top: 1px solid @OUTLINE_VARIANT@;
 }
 
 QStatusBar::item {
     border: none;
 }
 
-/* ---------- 菜单（右键菜单 / 复制项目地址等，v2） ---------- */
-
 QMenu {
-    background-color: #1D1F26;
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-radius: 8px;
-    padding: 4px;
+    background-color: @SURFACE_HIGH@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+    padding: 6px;
 }
 
 QMenu::item {
-    padding: 6px 24px 6px 12px;
-    border-radius: 6px;
-    color: #C9CCD6;
+    padding: 7px 18px;
+    border-radius: 8px;
 }
 
 QMenu::item:selected {
-    background-color: rgba(255, 255, 255, 20);
-    color: #FFFFFF;
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_SURFACE@;
 }
 
 QMenu::separator {
     height: 1px;
-    background-color: rgba(255, 255, 255, 14);
-    margin: 4px 8px;
+    background-color: @OUTLINE_VARIANT@;
+    margin: 6px 8px;
 }
 
-/* ---------- 侧栏导航 ---------- */
+/* ---------- 侧栏 ---------- */
 
-/* 侧栏底板：alpha 由 C++ 通过动态属性 panelAlpha 注入（0–255）。
- * 为什么走属性而不是在 C++ 里 setStyleSheet：
- *   控件级 setStyleSheet 优先级高于 qApp 级，一旦给子树灌样式表，
- *   该子树内所有依赖 app.qss 的规则（卡片/按钮渐变/列表选中态）全部失效。
- *   实测踩过：透明度一调，整个界面的新样式全没了。
- * 默认 220 是"几乎不透明但能透出一点壁纸"的中间值。 */
-/* 侧栏底色由 C++ 的 QPalette 提供（见 applyUiOpacity），此处只留边框。
- * 为什么不用 QSS background-color：
- *   透明度要能连续调节，而 QSS 无法用变量拼 rgba()；
- *   若改由 C++ setStyleSheet 注入，会屏蔽整棵子树的 app.qss 规则（实测踩过）。
- *   QPalette 不参与 QSS 级联，是这里唯一干净的做法。 */
+/* 底色由 MainWindow::applyUiOpacity() 通过 QPalette 注入（要能连续调透明度），
+ * 这里只写贴左边时的分隔线。不要在这里写 background-color。 */
 QWidget#sidebar {
-    background: transparent;
-    border: none;
-    border-right: 1px solid rgba(255, 255, 255, 20);
+    border-right: 1px solid @OUTLINE_VARIANT@;
 }
 
 QListWidget#navList {
     background: transparent;
     border: none;
-    padding: 0;
     outline: none;
 }
 
-/* 注意：旧版这里有 font-size: 17px，是为了把 ◎ ≡ ▤ 这些字符放大到图标大小。
- * 现在换成真 SVG 图标（见 MainWindow.cpp），17px 字号会把行高顶乱，
- * 因此必须删掉 —— 这是「字符图标 → 真图标」迁移里最容易漏的一步。
- *
- * ⚠️ 下面的 padding/margin 与 C++ 里的 kNavCanvasWidth、item 的 sizeHint
- *    **是一组必须同时成立的数字**，推导如下（容器高度/宽度 = 内容区尺寸）：
- *
- *     水平：64(侧栏) − 8×2(margin) = 48(条目) − 8×2(padding) = 32 = kNavCanvasWidth
- *     垂直：46(sizeHint) − 3×2(margin) = 40(条目) − 8×2(padding) = 24 ≥ 22(图标高)
- *
- *   为什么水平必须严格相等：导航项只有图标没有文字，Qt 把 QIcon 画在内容区左端；
- *   让"画布宽度 == 内容区宽度"，左对齐就等价于居中，不依赖 QStyle 的对齐策略。
- *   为什么垂直要留 2px 余量：等于 22 时图标上下顶满，视觉上像被裁了一刀。
- *
- *   改这里的任何 padding/margin，必须同步改 MainWindow.cpp 的 kNavCanvasWidth
- *   与 sizeHint 高度，否则图标会偏或会被压扁。
- *
- *   selected 态的 padding-left 故意写成 6（不是 8）：2px 的 border-left 也占内容区，
- *   6+2=8 才能让两种状态的内容区都是 32，切换导航时图标不横移。
- */
+/* 导航项：只有图标的 48×46 方块。margin 8 → 内容区 32px，
+ * 与 MainWindow.cpp 的 kNavCanvasWidth 一致（改这里必须同步改那里）。 */
 QListWidget#navList::item {
-    color: #727687;
-    border-radius: 10px;
+    background: transparent;
+    border: none;
+    border-radius: 14px;
     margin: 3px 8px;
-    padding: 8px;
+    padding: 11px 8px;
 }
 
 QListWidget#navList::item:hover {
-    background-color: rgba(255, 255, 255, 14);
-    color: #C9CCD6;
+    background-color: @HOVER@;
 }
 
-/* 选中：中性浮起底 + 左侧 2px 强调竖条。竖条是侧栏"当前页"最省空间的表达。
- *
- * ⚠️ v2 改动：底色从 rgba(122,108,255,41) → 中性白 20。
- *   理由同通用列表选中态（规则二 + 克制）。侧栏是**常驻**元素，
- *   一块常亮的彩色底会不断和内容抢注意力；换成灰面 + 彩色竖条后，
- *   强调色只在"当前图标 + 竖条"两处出现，反而更醒目。
- *
- * 文字色用 #FFFFFF 而不是淡紫 #C9C2FF：强调色是**用户可调**的
- * （MainWindow::setAccentColor 对 #7A6CFF / #8E83FF / #6555F0 做字符串替换），
- * 但 #C9C2FF 不参与替换 —— 用户把强调色调成蓝色后，淡紫文字配蓝底会发脏。
- * 白色在任何强调色上都成立，且和通用列表的选中态保持一致。 */
 QListWidget#navList::item:selected {
-    background-color: rgba(255, 255, 255, 20);
-    color: #FFFFFF;
-    border-left: 2px solid #7A6CFF;
-    padding-left: 6px;
+    background-color: @PRIMARY_CONTAINER@;
 }
 
-/* 侧栏底部的设置齿轮按钮 */
-QPushButton#sidebarAction {
-    background-color: transparent;
-    border: none;
-    border-radius: 10px;
-    color: #727687;
-    padding: 0;
+/* ---------- 页面标题 ---------- */
+
+QLabel#pageTitle {
+    color: @ON_SURFACE@;
+    font-size: 24px;
+    font-weight: 700;
+    background: transparent;
 }
 
-QPushButton#sidebarAction:hover {
-    background-color: rgba(255, 255, 255, 16);
-    color: #EDEEF2;
+QLabel#pageSubtitle {
+    color: @TEXT_TERTIARY@;
+    font-size: 13px;
+    background: transparent;
 }
 
-QPushButton#sidebarAction:pressed {
-    background-color: rgba(255, 255, 255, 31);
-    color: #FFFFFF;
+/* ---------- 顶部浮动信息卡 ---------- */
+
+QWidget#mapTopCard {
+    background-color: @SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 16px;
 }
 
-/* ---------- 地图页顶部条 ---------- */
+QLabel#topCardTitle {
+    color: @ON_SURFACE@;
+    font-size: 16px;
+    font-weight: 600;
+    background: transparent;
+}
 
-/* 主题层根控件：壁纸由它自绘，因此这里不能有任何不透明底色。 */
-QWidget#appHost,
+QLabel#topCardSub {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
+    background: transparent;
+}
+
+QLabel#topCardSub[connected="true"] {
+    color: @SUCCESS@;
+}
+
+QLabel#topCardMeta {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
+}
+
+QLabel#topCardMeta[adjusted="true"] {
+    color: @WARNING@;
+}
+
+/* ---------- 地图页 / 抽屉 ---------- */
+
 QWidget#mapPane {
     background: transparent;
 }
 
-/* 右侧列容器：不画底，让壁纸从地图的透明处透出来。
- *
- * ⚠️ 必须排除 #mapTopCard：它是 mapPane 的直接子控件，会被这条通配规则
- * 一起刷成透明 —— 实测症状是"卡片存在、有 280x86 的几何、但像素全透明"，
- * 排查了很久才定位到是这条 `> QWidget` 通配命中。现代 CSS 里叫
- * specificity 打架，Qt 里因为 `background` 是简写属性，优先级高于单条
- * background-color 规则，所以即使下面有 #mapTopCard 也压不住它。 */
-/* 显式列出 mapPane 里"需要透明"的那几个子控件，不用通配符。
- * 通配符会连 #mapTopCard 一起命中，把卡片刷透明（实测：卡片几何正确但像素全透明）。 */
-MapView,
-BottomSheet {
-    background: transparent;
-}
-
-/* 抽屉里的页面容器也不许有实底。 */
-QStackedWidget#sheetStack,
-QWidget#sheetHeader,
-QWidget#sheetActions {
-    background: transparent;
-}
-
-QLabel#profileName {
-    color: #EDEEF2;
-    font-size: 15px;
-    font-weight: 600;
-}
-
-QLabel#pageTitle {
-    color: #EDEEF2;
-    font-size: 18px;
-    font-weight: 600;
-    padding-bottom: 8px;
-}
-
-/* ---------- 首次引导条（SPEC §首启引导，v2 补） ---------- */
-
-/* SPEC.md 要求「地图页顶部信息条下方显示一条可关闭的引导条」，并明确
- * "新增 QLabel#onboardingBar + QSS 规则"。这条规则此前**缺失** ——
- * 按 SPEC 的字面要求，缺它即视为 F7 未完成，因此这里补齐。
- *
- * 造型沿用本文件的"选中语言"：中性半透明底 + 3px 强调左竖条。
- * 强调色以**实色**出现（规则二），换色时整条引导条的识别色一起变。
- * 不要用满底色（rgba 紫）：引导条常驻在地图上，整块彩色会抢走地图的注意力。 */
-QLabel#onboardingBar {
-    background-color: rgba(255, 255, 255, 10);
-    color: #C9CCD6;
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-left: 3px solid #7A6CFF;
-    border-radius: 8px;
-    padding: 10px 14px;
-    font-size: 12px;
-}
-
-QLabel#onboardingBar[done="true"] {
-    border-left-color: #3DDC97;
-}
-
-/* ==========================================================================
- * 新主界面（地图铺满 + 底部抽屉 + 全高侧栏）
- *
- * 透明度约定（务必遵守，见文件头）：
- *   · 面板底板 rgba()，alpha 由 C++ 运行时注入（palette / 自绘）；
- *   · 文字/图标颜色一律实色；
- *   · 不写死任何不透明大块背景。
- * ========================================================================== */
-
-/* ---------- 底部抽屉 ---------- */
-
-/* 抽屉底板是自绘的（只能上方两角圆角，贴底的边缘不能圆），
- * 这里只负责里面的子控件不被补成实色。 */
 QWidget#bottomSheet {
     background: transparent;
 }
 
-/* 抽屉折叠态摘要行的三个信息格（@前端 在抽屉新排布里重做的）：
- *   #sheetSummary   当前节点名      —— 本组最重的一档，15px/600
- *   #sheetProtocol  协议（VLESS…）  —— 次要信息，12px/secondary
- *   #sheetSpeed     速度文案        —— 数值，12px/正文色 + 等宽
- *
- * ⚠️ 这里原来只有一条 `QLabel#sheetSummarySub`，它承载的是旧摘要行里的
- *    `↓ 0 B/s   ↑ 0 B/s`。抽屉改成 `|当前节点|协议|速度+折线图|连接按钮|`
- *    之后那个控件已被删除，于是那条规则成了**死规则**（选择器永不命中），
- *    而真正在用的这两个新标签反而落回 QWidget 的默认文字色 ——
- *    "能看，但跟全局不统一"。已按控件实际 objectName 重写。
- *
- * 等宽只给 #sheetSpeed，不给 #sheetProtocol：
- *   速度是数字，宽度恒定才不会在数值变化时让右边的折线图左右跳；
- *   协议是字母（"VLESS"/"Trojan"），等宽在 12px 下反而显生硬。
- */
+QWidget#sheetHeader {
+    background: transparent;
+}
+
+/* 折叠态一行四块：每块一张小底板，靠底色 + 描边 + 10px 间距分区。
+ * 顺序固定：节点 | 连接 IP · 地区 | 速度 | 连接按钮。
+ * 底色用 surface-low（与 #infoCell 同档），保证"面板 > 小卡"的层次不中断。 */
+QWidget#summaryNodeBlock,
+QWidget#summaryIpBlock,
+QWidget#summarySpeedBlock,
+QWidget#sheetActions {
+    background-color: @SURFACE_LOW@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+}
+
+/* 节点块是唯一可点击的块：hover / pressed 必须给出明确反馈，
+ * 否则用户不知道"这里可以点开切换节点"。 */
+QWidget#summaryNodeBlock:hover {
+    background-color: @HOVER@;
+    border-color: @PRIMARY@;
+}
+
+QWidget#summaryNodeBlock:pressed {
+    background-color: @PRESSED@;
+}
+
+QLabel#summaryCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    background: transparent;
+}
 
 QLabel#sheetSummary {
-    color: #EDEEF2;
-    /* 14 → 15：与 #profileName / #topCardTitle 统一到同一档
-     * （"这是当前节点的名字"这件事在三个地方出现，字号必须一致，
-     * 否则用户在抽屉里看到的标题比顶部卡片小一号，会觉得是两套界面）。 */
-    font-size: 15px;
+    color: @ON_SURFACE@;
+    font-size: 14px;
     font-weight: 600;
+    background: transparent;
 }
 
 QLabel#sheetProtocol {
-    /* 次要信息，但**不是**装饰：用户要靠它区分"同一个机场里 VLESS 与
-     * Trojan 两条同名节点"。所以用 #A2A6B2（text-secondary，实测对
-     * 抽屉底板 6.7:1）而不是更暗的 #727687（3.75:1，低于 AA）。
-     * 这与设置页 hint 的取舍是同一条规矩：要读懂的内容一律 ≥4.5:1。 */
-    color: #A2A6B2;
-    font-size: 12px;
+    color: @PRIMARY@;
+    font-size: 11px;
+    font-weight: 700;
+    background: transparent;
 }
 
-QLabel#sheetSpeed {
-    /* 正文色一档（比协议亮）：速度是用户连接后最想瞟一眼的数值。
-     * 无数据时调用方传 "—"（@前端 的做法），**不显示假的 0 B/s**。 */
-    color: #C9CCD6;
+/* 连接 IP：等宽字体让地址与地区代码对齐；地区代码做成小色块标签。 */
+QLabel#connectionIp {
+    color: @ON_SURFACE@;
     font-size: 12px;
-    /* 等宽：数值宽度恒定，右侧折线图不会随数值变化而抖动 */
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
+}
+
+QLabel#regionCode {
+    color: @ON_PRIMARY_CONTAINER@;
+    background-color: @PRIMARY_CONTAINER@;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 700;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
-/* 抽屉里的列表：在抽屉底板之上再压一层更暗的 rgba，形成"凹槽"，
- * 从而把"面板"和"面板里的容器"分成两级 —— 这是层次感的主要来源。 */
-QStackedWidget#sheetStack QListWidget {
-    background-color: rgba(11, 12, 15, 140);
-    border: 1px solid rgba(255, 255, 255, 16);
+QLabel#sheetSpeed {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
+}
+
+/* 抽屉里的快捷切换页（点击节点块后展开）。 */
+QLabel#quickSwitchTitle {
+    color: @ON_SURFACE@;
+    font-size: 15px;
+    font-weight: 600;
+    background: transparent;
+}
+
+QLabel#quickSwitchCount {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+}
+
+QLabel#quickSwitchEmpty {
+    color: @TEXT_TERTIARY@;
+    font-size: 13px;
+    background: transparent;
+}
+
+QListWidget#quickSwitchList {
+    background-color: @SUNKEN@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+    outline: none;
+    padding: 4px;
+}
+
+QListWidget#quickSwitchList::item {
+    color: @ON_SURFACE@;
+    padding: 8px 12px;
     border-radius: 8px;
 }
 
-QStackedWidget#sheetStack QPlainTextEdit#logView {
-    background-color: rgba(11, 12, 15, 158);
-    border: 1px solid rgba(255, 255, 255, 16);
+QListWidget#quickSwitchList::item:hover {
+    background-color: @HOVER@;
 }
 
-/* ---------- 滑块（统一样式，v2） ---------- */
+QListWidget#quickSwitchList::item:selected {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_SURFACE@;
+}
 
-/* ⚠️ v2 汇总：本项目曾经有两套滑块样式
- *   · 旧设置对话框 QSlider#opacitySlider：6px 槽 + 16px 把手（偏"消费级"）
- *   · 内嵌设置页 QSlider：3px 槽 + 14px 把手（偏"工具风"）
- *   同一个应用里两个滑块长得不一样，是最典型的"整体风格没统一"。
- *   设置已改为内嵌抽屉页（用户明确要求不做弹窗），旧对话框不再进入任何路径，
- *   因此这里只保留一套：**细槽 + 实心白把手 + 实色强调已选区**。
- *
- * 具体数值与理由：
- *   · 槽 4px：3px 在 100%→70% 这种小幅拖动时像素级抖动明显，4px 稳定；
- *   · 把手 14px + 2px 强调描边：命中区 14，比视觉尺寸大（margin 负值），
- *     "看得小、点得大"是现代滑块的通行做法；
- *   · hover **不改变尺寸**（旧版 16→18 + margin 变化会让整行重新布局，
- *     鼠标扫过时能看到文字左右抖一下）；
- *   · hover 换成 #8E83FF（可替换色），旧版用的 #C9C2FF **不会跟随换色**。 */
+QListWidget#quickSwitchList::item:disabled {
+    color: @TEXT_DISABLED@;
+}
+
+/* 抽屉里的列表 / 日志：比抽屉底板更暗一档 = "凹槽"。 */
+QStackedWidget#sheetStack QListWidget,
+QStackedWidget#sheetStack QPlainTextEdit#logView {
+    background-color: @SUNKEN@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+}
+
+/* 抽屉的信息格：每格一张小卡（MainWindow::makeInfoCell）。 */
+QWidget#infoCell {
+    background-color: @SURFACE_LOW@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 12px;
+}
+
+QLabel#infoCellLabel {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+}
+
+QLabel#infoValue {
+    color: @ON_SURFACE@;
+    font-size: 14px;
+}
+
+/* ---------- 空状态 ---------- */
+
+QWidget#emptyState {
+    background: transparent;
+}
+
+QStackedWidget#logStage,
+QStackedWidget#profileStage {
+    background: transparent;
+}
+
+QLabel#emptyStateIcon {
+    background: transparent;
+}
+
+QLabel#emptyStateTitle {
+    color: @ON_SURFACE@;
+    font-size: 16px;
+    font-weight: 600;
+}
+
+QLabel#emptyStateHint {
+    color: @TEXT_TERTIARY@;
+    font-size: 13px;
+}
+
+/* ---------- 日志 ---------- */
+
+QPlainTextEdit#logView {
+    background-color: @SUNKEN@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 16px;
+    padding: 16px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    selection-background-color: @PRIMARY@;
+    selection-color: @ON_PRIMARY@;
+}
+
+QLabel#profileCount,
+QLabel#logCount {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+}
+
+QLabel#subscriptionInfo {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+}
+
+/* ---------- 节点页分组树 ---------- */
+
+QTreeWidget#profileTree {
+    background-color: @SUNKEN@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 16px;
+    outline: none;
+    padding: 6px;
+    alternate-background-color: transparent;
+}
+
+/* ⚠️ 行内**不能**写 margin / border-radius：
+ *   Qt 会把 QTreeView 的每一行拆成「分支区 + 内容区」两个段分别绘制，
+ *   一旦 item 有横向边距或圆角，选中行的分支区会单独画成一个
+ *   蓝框方块（浅色主题下尤其明显，像一个悬空的复选框）。
+ *   实测：`margin: 1px 4px; border-radius: 10px;` 必然复现；
+ *   去掉这两项后是干净的全宽高亮行。Material 3 的列表本来也是全宽行。 */
+QTreeWidget#profileTree::item {
+    padding: 8px 12px;
+    color: @ON_SURFACE@;
+}
+
+QTreeWidget#profileTree::item:hover {
+    background-color: @HOVER@;
+}
+
+QTreeWidget#profileTree::item:selected {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_SURFACE@;
+}
+
+QTreeWidget#profileTree::item:disabled {
+    color: @TEXT_DISABLED@;
+}
+
+QTreeWidget#profileTree::branch {
+    padding-left: 2px;
+}
+
+QTreeWidget#profileTree::branch:has-children:closed,
+QTreeWidget#profileTree::branch:has-children:open {
+    min-width: 16px;
+    min-height: 16px;
+}
+
+/* ---------- 滑块 ---------- */
+
 QSlider {
     min-height: 24px;
 }
 
 QSlider::groove:horizontal {
     height: 4px;
-    background-color: rgba(255, 255, 255, 26);
+    background-color: @SURFACE_HIGHEST@;
     border-radius: 2px;
 }
 
 QSlider::sub-page:horizontal {
-    background-color: #7A6CFF;
+    background-color: @PRIMARY@;
     border-radius: 2px;
 }
 
 QSlider::add-page:horizontal {
-    background-color: rgba(255, 255, 255, 26);
+    background-color: @SURFACE_HIGHEST@;
     border-radius: 2px;
 }
 
 QSlider::handle:horizontal {
-    width: 14px;
-    height: 14px;
-    margin: -5px 0;
-    border-radius: 7px;
-    background-color: #FFFFFF;
-    border: 2px solid #7A6CFF;
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 8px;
+    background-color: @PRIMARY@;
+    border: 2px solid @SURFACE@;
 }
 
 QSlider::handle:horizontal:hover {
-    background-color: #8E83FF;
-    border-color: #8E83FF;
+    background-color: @PRIMARY_HOVER@;
 }
 
 QSlider::handle:horizontal:pressed {
-    background-color: #6555F0;
-    border-color: #6555F0;
-}
-
-QSlider::handle:horizontal:focus {
-    border-color: #8E83FF;
-}
-
-QSlider::sub-page:horizontal:disabled,
-QSlider::add-page:horizontal:disabled {
-    background-color: rgba(255, 255, 255, 14);
+    background-color: @PRIMARY_PRESSED@;
 }
 
 QSlider::handle:horizontal:disabled {
-    background-color: #4C5060;
-    border-color: #24262E;
+    background-color: @TEXT_DISABLED@;
+    border-color: @SURFACE_HIGH@;
 }
 
 /* ---------- 设置页 ---------- */
 
-QLabel#opacityValue {
-    color: #EDEEF2;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+QLabel#settingsSection {
+    color: @TEXT_TERTIARY@;
     font-size: 12px;
+    font-weight: 700;
+}
+
+QWidget#settingsGroup {
+    background-color: @CARD@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 16px;
+}
+
+QWidget#settingsRow {
+    border-radius: 10px;
+    min-height: 40px;
+}
+
+QWidget#settingsRow:hover {
+    background-color: @HOVER@;
+}
+
+QLabel#settingsLabel {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 13px;
+}
+
+QLabel#settingsValue {
+    color: @ON_SURFACE@;
+    font-size: 13px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+}
+
+QLabel#settingsValue[adjusted="true"] {
+    color: @WARNING@;
+}
+
+QLabel#settingsValue[level="danger"] {
+    color: @DANGER@;
+}
+
+QLabel#settingsHint {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+}
+
+QLabel#settingsHint[level="danger"] {
+    color: @DANGER@;
+}
+
+/* 旧设置对话框仍保留少量控件（无障碍回退），保持同样的输入风格。 */
+QLabel#opacityValue {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
 QLabel#wallpaperPath {
-    color: #727687;
+    color: @TEXT_TERTIARY@;
     font-size: 12px;
 }
 
-/* ---------- 抽屉内容里的信息行 ---------- */
+/* ===========================================================================
+ * M3 Expressive：大型 IP 栏 / 双列卡片 / IP 详情页 / 跳点列表 / 图标按钮
+ *
+ * 所有颜色仍走 @TOKEN@（主题切换 / 换强调色自动跟随）。
+ * 唯一写死颜色的地方是 resources/icons 里被 QSS 直接引用的图标本身。
+ * =========================================================================== */
 
-QLabel#infoValue {
-    color: #C9CCD6;
+/* ---------- 图标按钮（iconOnly 属性）---------- */
+
+QPushButton[iconOnly="true"],
+QToolButton[iconOnly="true"] {
+    min-width: 40px;
+    max-width: 40px;
+    min-height: 40px;
+    max-height: 40px;
+    padding: 0;
+    border-radius: 20px;
+    background-color: transparent;
+    border: 1px solid transparent;
+    color: @ON_SURFACE_VARIANT@;
+}
+
+QPushButton[iconOnly="true"]:hover,
+QToolButton[iconOnly="true"]:hover {
+    background-color: @HOVER@;
+    border-color: transparent;
+}
+
+QPushButton[iconOnly="true"]:pressed,
+QToolButton[iconOnly="true"]:pressed {
+    background-color: @PRESSED@;
+    border-color: transparent;
+}
+
+QPushButton[iconOnly="true"]:focus,
+QToolButton[iconOnly="true"]:focus {
+    border-color: @PRIMARY@;
+}
+
+QPushButton[iconOnly="true"]:disabled,
+QToolButton[iconOnly="true"]:disabled {
+    background-color: transparent;
+    color: @TEXT_DISABLED@;
+}
+
+/* tonal / danger 的 icon-only 按钮：底色仍由各自的 #id 规则决定。 */
+
+/* ---------- 大型 IP 栏（展开档头部）---------- */
+
+QWidget#ipBar {
+    background-color: @SURFACE_LOW@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 24px;
+}
+
+QWidget#ipBar:hover {
+    background-color: @HOVER@;
+    border-color: @PRIMARY@;
+}
+
+QWidget#ipBar:pressed {
+    background-color: @PRESSED@;
+    border-color: @PRIMARY@;
+}
+
+QLabel#ipBarRegion {
+    color: @PRIMARY@;
+    font-size: 32px;
+    font-weight: 800;
+    background: transparent;
+}
+
+QLabel#ipBarIp {
+    color: @ON_SURFACE@;
+    font-size: 16px;
+    font-weight: 600;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
+}
+
+QLabel#ipBarLocation {
+    color: @ON_SURFACE_VARIANT@;
     font-size: 12px;
+    background: transparent;
 }
 
-/* ---------- 节点页的分组树（QTreeWidget#profileTree） ----------
- *
- * ⚠️ 为什么必须在这里补一整套规则（不是"顺手加个圆角"）：
- *   节点页在重构时从 QListWidget 换成了 QTreeWidget（`src/ProfilesPage.cpp`
- *   两级分组：订阅 → 节点），但本文件当时**只给 QListWidget 写了样式**，
- *   QTreeWidget 一条都没有（`grep -c QTreeWidget` = 0）。
- *
- *   Qt 的 QSS 不做继承式匹配：`QListWidget { … }` 对 QTreeWidget **零命中**
- *   （两者是同级的 QAbstractItemView 子类，没有派生关系）。于是节点页——
- *   用户每天点得最多的一页——完整地落回了 Fusion 的默认绘制：
- *     · 底色取 QPalette::Base（Theme.cpp 里的旧色板 #15171A），
- *       而不是本文件"凹槽"的 rgba(11,12,15,140) → 比同屏其它列表**亮一档**，
- *       "列表沉在面板里"的层次在这一页断掉；
- *     · 选中行取 QPalette::Highlight → 实测是 **#3F8CF0**（Theme.cpp 的
- *       旧"浏览器蓝"），而不是 #7A6CFF。用户把强调色改成天青/翠绿后，
- *       这一页的选中行仍然是蓝的 —— 这是"配色没改干净"最刺眼的一处。
- *
- *   实测（offscreen 抓图，取像素直方图）：
- *     QListWidget（有样式） 主色 #090A0C 76%
- *     QTreeWidget（无样式） 主色 #15171A 91%，另含 #3F8CF0 6%
- *
- * 设计取舍：与 QListWidget **完全同源**（同一套凹槽底 / 悬停 / 选中语言），
- *   只多出两点树形特有处理：
- *     ① 分组行（父项）比节点行更"轻"：父项是导航壳，不该和内容抢注意力；
- *     ② 展开箭头 Fusion 默认画的是小三角，深色下几乎看不见，必须给颜色。
- */
-
-QTreeWidget#profileTree {
-    /* 与 QListWidget 同一条凹槽色：比所在页面底板更暗 = "陷进去" */
-    background-color: rgba(11, 12, 15, 140);
-    border: 1px solid rgba(255, 255, 255, 20);
-    border-radius: 8px;
-    outline: none;
-    padding: 4px;
-    /* 树的隔行色同样来自 QPalette::AlternateBase（旧色板值），
-     * 与 QListWidget 的处理保持同一口径：视觉上关闭。 */
-    alternate-background-color: transparent;
+QLabel#ipBarLatency {
+    color: @SUCCESS@;
+    font-size: 12px;
+    font-weight: 700;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
 }
 
-QTreeWidget#profileTree::item {
-    border-radius: 6px;
-    padding: 7px 10px;
-    margin: 2px;
-    color: #C9CCD6;
+/* 收起态的延迟小字。 */
+QLabel#connectionLatency {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
 }
 
-QTreeWidget#profileTree::item:hover {
-    background-color: rgba(255, 255, 255, 14);
-    color: #EDEEF2;
+/* ---------- 展开态双列卡片 ---------- */
+
+QWidget#infoCard,
+QWidget#infoCardNode,
+QWidget#infoCardProtocol,
+QWidget#infoCardSpeed {
+    background-color: @SURFACE_LOW@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 22px;
 }
 
-/* 选中态：与 QListWidget::item:selected 逐字同源（中性浮起 + 2px 强调竖条）。
- * 强调色必须写**实色** #7A6CFF —— 换色靠字面量替换（见文件头规则二）。 */
-QTreeWidget#profileTree::item:selected {
-    background-color: rgba(255, 255, 255, 20);
-    color: #FFFFFF;
-    border-left: 2px solid #7A6CFF;
-    /* padding 10 − border 2，选中时文字不横移 */
-    padding-left: 8px;
+QWidget#infoCard:hover,
+QWidget#infoCardNode:hover,
+QWidget#infoCardProtocol:hover,
+QWidget#infoCardSpeed:hover {
+    background-color: @HOVER@;
+    border-color: @PRIMARY@;
 }
 
-QTreeWidget#profileTree::item:disabled {
-    color: #4C5060;
+QLabel#cardTitle {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    font-weight: 700;
+    /* 一点点上边距，和卡片圆角的上沿拉开呼吸。 */
+    padding-top: 2px;
+    background: transparent;
 }
 
-/* 展开/折叠箭头。
- *
- * Fusion 默认用 QPalette 的 ButtonText 画这个小三角，深色主题下只剩一个
- * 几乎不可见的灰点 —— 而"能不能看出这组可以折叠"直接决定了分组树好不好用。
- * 这里不给图片（资源里没有树形箭头，也不该为它单加一个），
- * 而是放宽尺寸 + 让它保持默认绘制，只把可点击区域撑到 16px：
- * 12px 的默认热区在触控板上很难点中，实测用户会连点两三次才展开。 */
-QTreeWidget#profileTree::branch {
-    /* 分支区留白：让层级缩进可读，同时不把行挤窄 */
-    padding-left: 2px;
-}
-
-QTreeWidget#profileTree::branch:has-children:closed,
-QTreeWidget#profileTree::branch:has-children:open {
-    /* 高度与行高对齐；宽度给足热区 */
-    min-width: 16px;
-    min-height: 16px;
-}
-
-/* ---------- 顶部浮动信息卡（Proton VPN 风格） ---------- */
-/* 作用：填住地图顶端的极区留白（等比投影下那里必然是空洋面），
- *       同时把"现在连的是谁"放在视线第一落点。
- * 设计：真正的毛玻璃做不到（Widgets 无 backdrop-filter），
- *       用「半透明底 + 极细亮边 + 顶部高光线」模拟玻璃质感。
- *
- * 色值统一到本文件的色板，不引入第二套：
- *   底 rgba(20,22,30,205) ≈ surface-1/2 之间，比抽屉更暗一档（它浮在地图上，
- *   需要比地图明显、又比抽屉弱，这样视觉层级是 地图 < 顶卡 < 抽屉）；
- *   边框 rgba(255,255,255,26) = border-default；圆角 12 = r-xl。
- */
-
-QWidget#mapTopCard {
-    background-color: rgba(20, 22, 30, 205);
-    border: 1px solid rgba(255, 255, 255, 26);
-    border-radius: 12px;
-}
-
-QLabel#topCardTitle {
-    color: #EDEEF2;          /* text-primary */
-    font-size: 15px;
+QLabel#cardNodeValue,
+QLabel#cardProtocolValue {
+    color: @ON_SURFACE@;
+    font-size: 16px;
     font-weight: 600;
     background: transparent;
 }
 
-QLabel#topCardSub {
-    color: #A2A6B2;          /* text-secondary */
-    font-size: 12px;
+QLabel#cardNodeSub,
+QLabel#cardProtocolSub {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
     background: transparent;
 }
 
-/* 已连接：用语义色 success，与状态灯 / 侧栏灯是同一个绿，不另起一色。 */
-QLabel#topCardSub[connected="true"] {
-    color: #3DDC97;
+QLabel#cardSpeedCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
 }
 
-/* 第三行（协议 · host:port / 端口行）：
- * 旧版没有指定字族，于是它用比例字体显示 "SOCKS 127.0.0.1:10808"，数字宽度不等、
- * 每次 IP 变化整行宽度都会跳。这里改等宽 —— 这是"工具风"最有效的细节，
- * 同类做法见 #settingsValue / #sheetSpeed。 */
-QLabel#topCardMeta {
-    color: #727687;          /* text-tertiary（仅辅助信息） */
-    font-size: 11px;
+QLabel#cardSpeedDown,
+QLabel#cardSpeedUp,
+QLabel#cardSpeedPeak {
+    color: @ON_SURFACE@;
+    font-size: 13px;
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     background: transparent;
 }
 
-/* SPEC §设置项 · 端口：「端口被 +1 时该行**变色**并加（已自动调整）」。
- * 语义色 warning，与主按钮危险态、进度条 warning 同一族。 */
-QLabel#topCardMeta[adjusted="true"] {
-    color: #FFB454;
-}
+/* ---------- IP 详情页 ---------- */
 
-/* 只读端口行（`SOCKS 127.0.0.1:10808 · HTTP 127.0.0.1:10809`）。
- * SPEC 要求"必须显著显示在 UI 上"，所以给一个独立的、可复用的小信息条样式，
- * 而不是散在三处各写一套。等宽 + 12px + body 色：可读但不到标题级。 */
-QLabel#effectivePorts {
-    color: #C9CCD6;
-    font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+QWidget#ipDetailPage {
     background: transparent;
 }
 
-QLabel#effectivePorts[adjusted="true"] {
-    color: #FFB454;
-}
-
-/* ---------- 单按钮：连接 / 断开（只换图标，不换文字） ---------- */
-/* 已连接时按钮转为"危险态"：底色偏红，提示"再点一下就断"。
- * 仍然是 #primaryButton，只加一个 [connected="true"] 变体，
- * 不必维护第二套按钮样式。
- *
- * 色值用 danger 色族（#FF5D6C 系）而不是另起一个红：
- * 深色 UI 里"危险"必须全局同色，否则用户每次都要重新学一遍哪个红代表什么。 */
-
-QPushButton#primaryButton[connected="true"] {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                      stop:0 #FF7C88, stop:1 #E5544E);
-    border-color: rgba(255, 255, 255, 38);
-}
-
-QPushButton#primaryButton[connected="true"]:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                      stop:0 #FF909B, stop:1 #F0665F);
-    border-color: rgba(255, 255, 255, 51);
-}
-
-QPushButton#primaryButton[connected="true"]:pressed {
-    background-color: #C93B36;
-    border-color: rgba(255, 255, 255, 26);
-}
-
-/* ==========================================================================
- * 设置页（抽屉内嵌，非弹窗）
- * ==========================================================================
- * 风格取向：极简工具风（Raycast/Linear）+ 现代消费级（Proton/Mullvad）的折中。
- *   · 分组用「小写字重标签 + 大量留白 + 一条 hairline」分隔，
- *     **不用** GroupBox 的边框 —— 深色界面上画满框会把区域切碎，显得廉价；
- *   · 标签右对齐、固定宽度（96px，见 SettingsPage::formRow），
- *     多行设置项的左边缘整齐，眼睛只需上下移动；
- *   · 数值（100%）用等宽字体，滑块拖动时不会左右跳。
- *
- * ⚠️ v2 修正两处**死属性**（详见文件头）：
- *   · 旧的 `letter-spacing: 1.4px` 在 Qt QSS 里不存在 → 小标题从来没"拉宽"过；
- *   · 旧的 `line-height: 150%` 同样不存在 → hint 的行距一直是默认值。
- *   这两处让人以为"已经做了层次"，实际全靠字号在撑，是"层次拉不开"的隐形原因。
- */
-
-QLabel#settingsSection {
-    /* 分组标题：11px / 700 / tertiary + **上方 hairline**。
-     * hairline 比 GroupBox 边框轻得多，但比纯留白明确 —— 这是工具风分组的
-     * 通行做法（Linear 的设置页就是"标题 + 一条极细线"）。 */
-    color: #8B90A0;
-    font-size: 11px;
+QLabel#ipDetailTitle {
+    color: @ON_SURFACE@;
+    font-size: 18px;
     font-weight: 700;
-    border-top: 1px solid rgba(255, 255, 255, 14);
-    padding: 16px 0 4px 0;
     background: transparent;
 }
 
-QLabel#settingsLabel {
-    color: #A2A6B2;
+QWidget#ipDetailField {
+    background-color: @SURFACE_LOW@;
+    border: 1px solid @OUTLINE_VARIANT@;
+    border-radius: 14px;
+}
+
+QPushButton#routeTestButton {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_PRIMARY_CONTAINER@;
+    border: 1px solid transparent;
+    border-radius: 20px;
+    padding: 8px 20px;
+    font-weight: 600;
+}
+
+QPushButton#routeTestButton:hover {
+    background-color: @PRIMARY_CONTAINER_HOVER@;
+}
+
+QPushButton#routeTestButton:pressed {
+    background-color: @PRIMARY_CONTAINER_HOVER@;
+}
+
+QPushButton#routeTestButton:disabled {
+    background-color: @SURFACE_HIGH@;
+    color: @TEXT_DISABLED@;
+    border-color: @OUTLINE_VARIANT@;
+}
+
+QCheckBox#showHopRouteSwitch {
+    spacing: 10px;
+}
+
+QLabel#routeStatusLabel {
+    color: @TEXT_TERTIARY@;
     font-size: 12px;
+    background: transparent;
 }
 
-QLabel#settingsValue {
-    color: #C9CCD6;
-    font-size: 12px;
-    /* 等宽：滑块数字宽度恒定，不会因为 100% → 99% 让右侧控件抖动 */
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+QLabel#routeStatusLabel[level="danger"] {
+    color: @DANGER@;
 }
 
-/* 数值的语义状态（订阅用量、端口冲突等） */
-QLabel#settingsValue[level="warning"],
-QLabel#settingsValue[adjusted="true"] {
-    color: #FFB454;
-}
-
-QLabel#settingsValue[level="danger"] {
-    color: #FF5D6C;
-}
-
-QLabel#settingsHint {
-    /* ⚠️ v2 提亮：#6E7382 → #8A8F9E。
-     *
-     * 对比度算术（WCAG 2.1 相对亮度，底色取抽屉底板 #1A1D21，L=0.01223）：
-     *   #6E7382 → 3.57:1  ✗ 低于 AA 要求的 4.5:1（正文 <18px）
-     *   #8A8F9E → 5.23:1  ✓
-     * 而 hint 里写的全是**用户必须读的内容**（"最低 30%：再低面板几乎看不见，
-     * 会无法点回设置"这种），不是装饰性文字。3.57:1 在笔记本屏幕上就是
-     * "要凑近看"的灰，这是设置页"显得不精致"的一个可量化来源。
-     *
-     * 结论：text-tertiary（#727687，3.75:1）从此只允许用于**非必要**辅助信息
-     * （tooltip、时间戳、装饰性 meta），凡是要用户读懂的一律用 #8A8F9E 以上。 */
-    color: #8A8F9E;
-    font-size: 11px;
-}
-
-/* 危险区（重置所有设置 / 清理缓存）的说明文字：比普通 hint 亮一档且带危险色，
- * 让"这一组会删数据"在视觉上先于点击被感知。 */
-QLabel#settingsHint[level="danger"] {
-    color: rgba(255, 93, 108, 200);
-}
-
-/* ---------- 设置分组卡（可选容器，v2 提供） ---------- */
-
-/* 现在设置项是"标题 + 行"直接平铺；当分组超过 6 行时（连接 / 高级），
- * 用一张半透明分组卡把一组框起来，读者能一眼看出边界。
- * 用法：new QWidget → setObjectName("settingsGroup")，组内仍用 formRow。
- *
- * 底色用**白 6%** 而不是更深的黑：抽屉底板已经是深色，
- * 再压黑会变成"洞"；加一点点白才是"浮起"。
- * 这与 QListWidget 的"凹槽"（更暗）方向相反，两者不要混用：
- *   · 可滚动的长列表 → 凹槽（rgba(11,12,15,140)）
- *   · 一组静态表单 → 浮起（rgba(255,255,255,6)） */
-QWidget#settingsGroup {
-    background-color: rgba(255, 255, 255, 6);
-    border: 1px solid rgba(255, 255, 255, 16);
+QListWidget#hopList {
+    background-color: @SUNKEN@;
+    color: @ON_SURFACE@;
+    border: 1px solid @OUTLINE_VARIANT@;
     border-radius: 12px;
+    outline: none;
+    padding: 4px;
 }
 
-/* 分组内的行悬停：整行轻微提亮，提示"这一行可交互"。
- * 只给整行，不给标签 —— 标签 hover 提亮在深色底上噪音太大。 */
-QWidget#settingsRow:hover {
-    background-color: rgba(255, 255, 255, 6);
+QListWidget#hopList::item {
+    color: @ON_SURFACE@;
+    padding: 8px 12px;
     border-radius: 8px;
+}
+
+QListWidget#hopList::item:hover {
+    background-color: @HOVER@;
+}
+
+QListWidget#hopList::item:selected {
+    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_SURFACE@;
 }

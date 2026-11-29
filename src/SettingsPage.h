@@ -9,8 +9,9 @@ class QLineEdit;
 class QSpinBox;
 class QCheckBox;
 class QPushButton;
+class QToolButton;
+class QButtonGroup;
 class QVBoxLayout;
-class QGridLayout;
 class QProcess;
 class QResizeEvent;
 
@@ -26,10 +27,13 @@ class QResizeEvent;
 // 为什么从"抽屉里的一页"改成"整页"（本轮重构）：
 //   抽屉只有 320~600px 宽、最多 88% 高，设置项塞进去必须靠滚 ——
 //   用户的原话是"怎么所有界面都有那个抽屉"。改成整页后（MainWindow 的
-//   m_pageStack 页 3）可用宽度到 1100+，于是这里做**两列自适应布局**：
-//   宽了就左右两列（外观+连接 / 数据+关于），窄了退回单列 ——
-//   1280×800 下首屏能放下全部设置项，不用滚动。
-//   每列仍受 kFormMaxWidth（720）约束：设置项最怕横向拉满，眼睛要来回扫。
+//   m_pageStack 页 3）可用宽度到 1100+。
+//
+// 布局约束（用户明确要求，2026-11-29）：
+//   设置页必须**严格单列纵向排列**，任何窗口宽度下都不切换成两列 / 网格。
+//   所有分组按「外观 → 连接 → 数据 → 关于」从上到下依次排列；
+//   单列内容仍受 kFormMaxWidth（720）约束，超宽窗口下靠左对齐、右侧留白，
+//   避免设置项被横向拉满（眼睛要来回扫）。
 class SettingsPage : public QWidget
 {
     Q_OBJECT
@@ -47,12 +51,17 @@ public:
     // 从持久化存储 / Settings 单例载入当前值到控件（不触发信号）。
     void reload();
 
+    // 主题切换后刷新 icon-only 按钮的预染色图标。
+    void applyTheme();
+
     static constexpr int kMinUiOpacity = 30;
 
 signals:
     // —— 外观 ——
     void mapOpacityChanged(int percent);
     void uiOpacityChanged(int percent);
+    // 主题：0 = 深色，1 = 浅色（与 QSettings ui/themeMode 同值）。
+    void themeModeChanged(int mode);
     void accentColorChanged(const QString &hex);
     void wallpaperPicked(const QString &path);
     void wallpaperCleared();
@@ -67,9 +76,10 @@ signals:
     void geoUpdateRequested();
 
 protected:
-    // 自适应列数：宽了并排两列，窄了单列。
-    // 放在 resizeEvent 而不是在 MainWindow 里判断宽度再调接口 ——
-    // 本页自己的布局由它自己管，外面不该知道内部是几列。
+    // 只调整**单列的宽度**（min(720, 可用宽度)），不改变列数。
+    // 用 resize 驱动而不是让布局按 sizeHint 决定：QHBoxLayout 在
+    // "子项有 max-width + stretch" 时会把子项居中，而设置表单必须贴左；
+    // 固定宽度 + 右侧 stretch 才能同时满足"贴左"与"够宽"。
     void resizeEvent(QResizeEvent *event) override;
 
 private:
@@ -94,6 +104,7 @@ private:
     void pickCore();
 
     // 外观
+    QButtonGroup *m_themeGroup = nullptr;
     QSlider *m_mapOpacity = nullptr;
     QLabel *m_mapOpacityValue = nullptr;
     QSlider *m_uiOpacity = nullptr;
@@ -109,19 +120,8 @@ private:
     // 数据
     QComboBox *m_geoMode = nullptr;
 
-    // ---- 两列自适应布局（见 applyColumnMode）----
-    // m_leftColumn / m_rightColumn 是**固定**的两个列容器：切换列数时只把它们
-    // 在 QGridLayout 里换位置，控件本身不重建 —— 所以正在编辑的输入框
-    // 不会因为一次窗口 resize 而失焦（这是用 Grid 而不是动态搬控件的原因）。
-    QGridLayout *m_columns = nullptr;
-    QWidget *m_leftColumn = nullptr;
-    QWidget *m_rightColumn = nullptr;
-    bool m_twoColumns = false;
-    // 是否已经摆过一次列（首帧 applyColumnMode(false) 会置位）。
-    // 用它区分"初始状态"与"真的变了" —— 否则 resizeEvent 每帧都会重排。
-    bool m_columnsReady = false;
-
-    void applyColumnMode(bool twoColumns);
+    // 严格单列的列容器（宽度由 resizeEvent 夹到 min(720, 可用宽度)）。
+    QWidget *m_column = nullptr;
 
     // 关于（只读展示）
     QLabel *m_appVersion = nullptr;    // XRAYA_VERSION

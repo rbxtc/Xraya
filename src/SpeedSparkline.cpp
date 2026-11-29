@@ -1,5 +1,7 @@
 #include "SpeedSparkline.h"
 
+#include "Theme.h"
+
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
@@ -71,9 +73,10 @@ void SpeedSparkline::setSampleCapacity(int samples)
 
 QColor SpeedSparkline::baselineColor() const
 {
-    // 平底纹的颜色：连接时是中性的低对比线（它是"这里有一条曲线"的占位），
-    // 未连接时更淡 —— 没连接就没有速度可看，不该比连接时更醒目。
-    return m_running ? QColor(0x8a, 0x8f, 0x9e, 150) : QColor(0x5a, 0x5f, 0x6e, 120);
+    // 平底纹跟随主题：深色下是中灰，浅色下是浅灰；连接态比未连接态清晰一档。
+    QColor color = Theme::palette().textTertiary;
+    color.setAlpha(m_running ? 170 : 120);
+    return color;
 }
 
 void SpeedSparkline::paintEvent(QPaintEvent *event)

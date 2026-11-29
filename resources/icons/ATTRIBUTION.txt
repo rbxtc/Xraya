@@ -1,0 +1,16 @@
+Material Symbols Rounded icons
+================================
+
+The SVG icons in this directory (map, dns, article, settings, power_settings_new,
+close, refresh, add, delete, check, radio_button_checked, keyboard_arrow_up,
+keyboard_arrow_down, folder, network_check, arrow_back, download, folder_open,
+image) are from Google Material Design Icons / Material Symbols.
+
+Source: https://github.com/google/material-design-icons
+License: Apache License, Version 2.0 (see LICENSE.txt in this directory).
+
+The files were downloaded from the Material Symbols Rounded "24px" set and, for
+icons referenced directly by app.qss (check.svg, dot.svg, chevron-up.svg,
+chevron-down.svg), the natural width/height and fill color were set explicitly.
+
+"Material Symbols" is a trademark of Google LLC.

@@ -1,14 +1,18 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointF>
 #include <QString>
 #include <QStringList>
 #include <QRegion>
 #include <QVector>
 
+#include "IpGeoLookup.h"
+
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QListWidgetItem;
 class QPlainTextEdit;
 class QPushButton;
 class QStackedWidget;
@@ -21,6 +25,10 @@ class WallpaperHost;
 class ConnectionController;
 class StatsPoller;
 class LatencyProbe;
+class IpGeoLookup;
+class RouteProbe;
+class UserLocation;
+class SpeedSparkline;
 class SettingsPage;
 class ProfilesPage;
 class ProfileStore;
@@ -33,10 +41,9 @@ struct SubscriptionMeta;
 //   WallpaperHost（自绘壁纸，整个窗口的最底层）
 //   ├ QHBoxLayout
 //   │ └ QStackedWidget m_pageStack   铺满整个窗口（侧栏不切宽度）
-//   │    ├ [页0] MapPane             ← **主界面**：地图铺满 + 抽屉浮在底部 + 顶卡
+//   │    ├ [页0] MapPane             ← **主界面**：地图铺满 + 抽屉浮在底部
 //   │    │        ├ MapView
-//   │    │        ├ BottomSheet      抽屉只属于这一页（左边界让出侧栏 left = 64）
-//   │    │        └ mapTopCard
+//   │    │        └ BottomSheet      抽屉只属于这一页（左边界让出侧栏 left = 64）
 //   │    ├ [页1] ProfilesPage        全屏页面：节点列表
 //   │    ├ [页2] LogPage             全屏页面：日志
 //   │    └ [页3] SettingsPage        全屏页面：设置
@@ -73,11 +80,14 @@ public:
     // 透明度统一入口（0–100 百分比）：设置对话框实时预览也走这里。
     void setMapOpacity(int percent);
     void setUiOpacity(int percent);
+    // 主题：0 = 深色，1 = 浅色（与 QSettings ui/themeMode 同值）。
+    void setThemeMode(int mode);
+    int themeMode() const { return m_themeMode; }
     // 壁纸：空串表示清除（退回深色渐变）。
     void setWallpaper(const QString &path);
 
     int mapOpacity() const { return m_mapOpacity; }
-    // 强调色（十六进制，如 #7A6CFF）：默认紫罗兰，用户可在设置里改
+    // 强调色（十六进制，如 #4C8DF6）：默认 Google 蓝，用户可在设置里改
     void setAccentColor(const QString &hex);
     QString accentColor() const { return m_accentColor; }
     int uiOpacity() const { return m_uiOpacity; }
@@ -144,6 +154,10 @@ private:
     bool logLineMatches(const QString &line) const;
     void appendLogToView(const QString &line);    // 增量追加（逐条日志走这里）
     void rebuildLogView();                       // 全量重建（过滤串变化 / 清空时走这里）
+    // 日志为空时切到空状态页；有可见行时切回日志正文。
+    // 判定依据是"视图里当前有没有字"，不是 m_logLines.size()：
+    // 过滤到 0 行与本来就没有日志是两种不同的空状态，文案也不同。
+    void updateLogEmptyState();
 
 protected:
     // 监听壁纸宿主（m_host）的 resize：侧栏/抽屉的 overlay 几何依赖它。
@@ -156,9 +170,21 @@ private:
     // ---- 四个页面（索引与侧栏一一对应：0=主界面 1=节点 2=日志 3=设置）----
     //
     // 页 0 由 MapPane 自己构造（地图 + 抽屉），这里不再需要 buildOverviewPage()：
-    // 抽屉里的「概览」内容（节点摘要 / 协议 / 地址 / 传输）改由 buildSheetOverview()
-    // 产出，只装进 BottomSheet 的内容区 —— 它服务的是主界面，不是"第 0 页的整页内容"。
+    // 抽屉里的「概览」内容（状态行 + 节点/协议/速度双列卡片 + 操作行）改由
+    // buildSheetOverview() 产出，只装进 BottomSheet 的内容区 ——
+    // 它服务的是主界面，不是"第 0 页的整页内容"。
     QWidget *buildSheetOverview();
+    // 抽屉内容区的第 1 页：节点快捷切换（点击折叠态「节点块」后展开）。
+    // 归一页（概览）不同，它只负责"换一条节点"这一件事：搜索 + 列表，
+    // 点击即调用 ProfilesPage::selectProfile() 并同步窗口侧的所有展示位。
+    QWidget *buildQuickSwitchPage();
+    // 按 ProfileStore 当前数据 + 搜索词重建快捷切换列表。
+    // 选中项用加粗标出；store changed / loaded 后自动重跑。
+    void rebuildQuickSwitchList();
+    // 选中变化后，把列表高亮移到当前节点（不重建，避免滚动位置跳动）。
+    void syncQuickSwitchSelection();
+    // 点击折叠态「节点块」：切到快捷切换页并展开抽屉。
+    void showQuickSwitch();
     // 页 1/2/3 是**独立整页**，不再是抽屉里的内容。
     // 三者都会经 wrapFullPage() 套一层统一外框（左让位 64 / 上留 12 / 右 24 / 下 16），
     // 保证"整页"的边距节奏与抽屉的 12/16 一致，也让内容从侧栏右边开始。
@@ -191,22 +217,62 @@ private:
     void loadStoredAppearance();
     // 换强调色后重建侧栏图标（图标是按颜色预染色的位图，不重建会留旧色）
     void refreshNavIcons();
+    // 主题 / 强调色变化后，重刷所有**不走 QSS** 的东西：
+    // 预染色图标、自绘控件（地图 / 抽屉 / 折线图 / 壁纸）、页面底板 alpha。
+    void applyTheme();
     static QString iconResourceForRow(int row);
     void setRunningState(bool running);
+    // 「连接中… / 断开中…」这类中间态：同一按钮置灰 + 改文案，
+    // 防止用户在异步过程里重复点击（ConnectionController 会拒绝 BUSY，
+    // 但"点了没反应"比"按钮明确不可点"更糟）。
+    void setConnectButtonBusy(const QString &text);
+    // 当前**连接目标**（不是"用户刚点选的那条"）。未连接返回 nullptr。
+    // 为什么与 currentProfile() 分开：连接后用户仍可在节点页点别的节点，
+    // 那时"选中的节点"与"正在使用的 IP"不是同一台 —— IP 块必须跟连接走。
+    const Profile *connectionProfile() const;
 
-    // 抽屉「概览」四行（协议 / 地址 / 传输 / 内核）的取值。
-    //
-    // 抽成一个函数是因为有**三个**触发点：选中节点变化、连接态变化、
-    // 内核路径变化。写三遍必然漂移（"选了节点但协议还是横杠"就是这么来的）。
-    // 传 nullptr 时表示没有节点：四行一律退回中性文案。
+    // 抽屉「概览」双列卡片里的节点卡 / 协议卡（速度卡由 StatsPoller 驱动）。
+    // 传 nullptr 时表示没有节点：两卡退回中性文案。
     void updateSheetDetail(const Profile *profile);
-    // 「内核」那一行显示什么（路径 / "未选择"）。与选中节点无关，故单独抽。
-    QString corePathDisplay() const;
-    // 本地端口那一行：优先显示**连接后实际用的**端口（可能与设置值不同，
-    // 设置值被占用时内核会向后顺延），未连接时显示设置值。
-    QString localPortsDisplay() const;
-    // 订阅用量那一行（手工节点无订阅 → "—"）。
-    QString quotaDisplayFor(const Profile *profile) const;
+
+    // ---- 连接洞察（自动检测，无顶卡点击）----
+    // 一次连接 = 一轮查询：延迟 / 节点 IP 地理 / 本机位置三者并行，
+    // 结果统一写入抽屉的大 IP 栏、IP 详情页与地图。
+    void startConnectionInsight(const Profile *profile);
+    void clearConnectionInsight();
+    // 把当前展示字段灌进抽屉（大 IP 栏 + 详情页 + 折叠态摘要）。
+    void refreshIpPresentation();
+    // 只在已连接时绘制地图终点标记与「本机 → 节点」线路。
+    void updateMapInsight();
+    // 速度卡片的“本轮清零”：断开 / 新连接开始时调用。
+    void resetCardSpeed();
+
+    // ---- 线路测试（详情页「测试当前线路」）----
+    //
+    // 一跳的展示状态：RouteProbe 的原始字段 + 逐跳地理查询结果。
+    // 地理查询是**顺序**的（IpGeoLookup 单实例一次只能查一个），
+    // 所以这里把“已查到的坐标”和“是否查成功”一起存下来，等地全部查完
+    // 再统一灌给详情页与地图，避免列表边测边跳。
+    struct HopDisplay {
+        int ttl = 0;
+        QString address;
+        QString location;
+        QString rttText;
+        bool hasReply = false;
+        bool geoOk = false;
+        double lon = 0.0;
+        double lat = 0.0;
+    };
+
+    // 「测试当前线路」：清空旧结果并启动 RouteProbe。
+    void startRouteTest();
+    // 顺序地理队列：找到下一个需要查的应答跳并 lookup；到末尾则收尾。
+    void resolveNextHopGeo();
+    // 队列结束：灌详情页跳点列表 + 状态文案，并按开关决定是否画地图跳点。
+    void finishHopGeolocation();
+    // 用当前 m_hopDisplays 重建地图跳点线路并尝试开启显示。
+    // 有效点（含本机起点）不足 2 个时返回 false，不改地图。
+    bool applyHopRouteToMap();
 
     // 侧栏底部状态灯的**四态**（UI-STYLE.md §5.3 F3）。
     //
@@ -220,22 +286,17 @@ private:
     // danger #FF5D6C），不在这里新造色值。
     enum class DotPhase { Idle, Pending, Connected, Failed };
     void setStatusDotPhase(DotPhase phase);
+    // 当前灯态：切主题后 applyTheme() 要靠它把 pending/failed 的内联样式重刷一遍。
+    DotPhase m_dotPhase = DotPhase::Idle;
     void appendLog(const QString &text);
-
-    // 点顶卡 → 测当前节点的 TCP 握手延迟。
-    //
-    // 为什么是**当前选中的节点**而不是"正在连接的节点"：
-    //   用户点这个的动机通常是"连之前先看看这条快不快"，所以未连接时也该能用。
-    //   只有"没选任何节点"时才什么都不做（并给出提示，不静默）。
-    void onMeasureLatencyClicked();
 
     // —— 业务接线 ——
     const Profile *currentProfile() const;
 
-    // 「节点」页选中变化 → 抽屉摘要 / 顶部卡片 / 地图标记三处同步。
+    // 「节点」页选中变化 → 抽屉摘要 / 卡片 / 地图标记三处同步。
     //
     // 为什么是窗口的槽而不是节点页自己更新这三处：
-    //   抽屉、顶卡、地图都属于主界面（页 0），节点页（页 1）看不见它们，
+    //   抽屉、卡片、地图都属于主界面（页 0），节点页（页 1）看不见它们，
     //   也不该知道它们存在。节点页只发"哪条被选中"，窗口决定谁跟着变 ——
     //   这样将来加第四个展示位（比如托盘提示）不需要改节点页。
     void onProfileSelected(const QString &profileId);
@@ -243,7 +304,7 @@ private:
     // 节点/订阅数据变了之后的界面自检（SPEC B10 的兜底一半）。
     //
     // 只做一件事：如果"当前选中的节点"已经不在 store 里了，把抽屉摘要、
-    // 顶部卡片、地图标记全部退回中性状态，并在它正是连接目标时补一次断开。
+    // 卡片、地图标记全部退回中性状态，并在它正是连接目标时补一次断开。
     // 不在这里重建任何列表 —— 那是节点页自己的职责（它连了同一个 changed 信号）。
     void onStoreChanged();
 
@@ -269,8 +330,10 @@ private:
                                   const SubscriptionMeta *userInfo = nullptr,
                                   const QString &forcedSubscriptionId = QString());
 
-    // 节点名 → 经纬度（启发式，认不出返回 false）
-    static bool guessLocation(const QString &name, QPointF *lonLat, QString *label);
+    // 节点名 → 经纬度 + 地区代码（启发式，认不出返回 false）。
+    // regionCode 可空：既有调用点只关心地图坐标；折叠态 IP 块要 ISO 国家码。
+    static bool guessLocation(const QString &name, QPointF *lonLat, QString *label,
+                              QString *regionCode = nullptr);
 
     // 侧栏固定宽度（SPEC 不变量，不可改）。
     static constexpr int kSidebarWidth = 64;
@@ -297,9 +360,11 @@ private:
     //   让出 kSidebarLeftInset = 0 + 64 + 0 = 64。这不是重复定义侧栏尺寸 ——
     //   数字仍只写在这里，syncSidebarGeometry() 把实测宽度反过来灌给 MapPane，
     //   两边共用同一组常量。
-    static constexpr int kPageMarginTop = 12;
-    static constexpr int kPageMarginRight = 24;
-    static constexpr int kPageMarginBottom = 16;
+    static constexpr int kPageMarginTop = 20;
+    static constexpr int kPageMarginRight = 32;
+    static constexpr int kPageMarginBottom = 24;
+    // 整页内容与侧栏右边缘之间的呼吸缝（Material 3 的页面留白）。
+    static constexpr int kPageMarginLeft = 24;
     // 注意：这里**没有**"整页内容最大宽度"这个常量，这是刻意的。
     //   节点页/日志页要的是"铺满"（列表更宽、日志行更长），
     //   设置页要的是"表单列别太宽" —— 后者属于设置页自己（kFormMaxWidth）。
@@ -329,19 +394,25 @@ private:
     QLabel *m_statusDot = nullptr;
     QLabel *m_statusText = nullptr;
     QLabel *m_profileName = nullptr;
-    // 抽屉概览那四行的值标签（协议 / 地址 / 传输 / 内核）。
-    // 以前它们只在 makeInfoRow() 里被创建一次、字面量写死 "—"，全库再无
-    // setText —— 用户看到四个永久横杠。现在留着指针，由 updateSheetDetail() 灌。
-    QLabel *m_sheetProtocol = nullptr;
-    QLabel *m_sheetAddress = nullptr;
-    QLabel *m_sheetTransport = nullptr;
-    QLabel *m_sheetCore = nullptr;
-    // 抽屉展开后补的两行（2026-11-28 用户反馈"那么大抽屉只有一点东西"）：
-    //   · 本地代理端口 —— 配浏览器时天天要查，之前只在设置页和日志里；
-    //   · 订阅流量/到期 —— 数据早就在库里（节点页顶部用了），抽屉里居然没有。
-    // 这两行是"把空白填成用户真会看的东西"，不是凑数。
-    QLabel *m_sheetPorts = nullptr;
-    QLabel *m_sheetQuota = nullptr;
+    // 抽屉内容区第 1 页：节点快捷切换（见 buildQuickSwitchPage）。
+    QLineEdit *m_quickSwitchSearch = nullptr;
+    QListWidget *m_quickSwitchList = nullptr;
+    QLabel *m_quickSwitchEmpty = nullptr;
+    QLabel *m_quickSwitchCount = nullptr;
+    // 展开态双列卡片的文本槽：节点卡 / 协议卡 / 速度卡。
+    // 卡片本身由 buildSheetOverview() 创建，值在这里长期持有并由
+    // updateSheetDetail() / StatsPoller::sampled 灌入。
+    QLabel *m_cardNodeValue = nullptr;
+    QLabel *m_cardNodeSub = nullptr;
+    QLabel *m_cardProtocolValue = nullptr;
+    QLabel *m_cardProtocolSub = nullptr;
+    QLabel *m_cardSpeedDown = nullptr;
+    QLabel *m_cardSpeedUp = nullptr;
+    QLabel *m_cardSpeedPeak = nullptr;
+    SpeedSparkline *m_cardSpeedSparkline = nullptr;
+    // 本轮连接内最大的非零下行速率（字节/秒）。断开或新连接时归零 ——
+    // “本轮峰值”只描述这一次连接，不跨会话累计。
+    qint64 m_peakDownBps = 0;
     // 「节点」页：**独立组件**（src/ProfilesPage.*）。
     //
     // 为什么从 MainWindow 里搬走：这一页有自己的状态（分组树的展开/折叠、
@@ -357,19 +428,21 @@ private:
     QStringList m_logLines;
     QStringList m_logFilter;       // 已解析的关键字（AND 语义），空 = 不过滤
     QLabel *m_logCountLabel = nullptr;
+    // 日志正文与空状态共用的栈（0 = 正文，1 = 空状态）。
+    QStackedWidget *m_logStage = nullptr;
+    QLabel *m_logEmptyTitle = nullptr;
+    QLabel *m_logEmptyHint = nullptr;
+    // 空状态图标是预染色位图：切主题后要重新染色（见 applyTheme）。
+    QLabel *m_logEmptyIcon = nullptr;
     // 日志保留上限（条）。5000 条约 1 MB，够用户往回翻很久，
     // 同时防止长时间挂机把内存吃掉。
     static constexpr int kMaxLogLines = 5000;
-    // 顶部浮动信息卡（Proton 风格）的三个文本槽
-    QLabel *m_topCardTitle = nullptr;
-    QLabel *m_topCardSub = nullptr;
-    QLabel *m_topCardMeta = nullptr;
     QPushButton *m_startButton = nullptr;
-    QPushButton *m_stopButton = nullptr;
 
     QString m_corePath;
     bool m_connected = false;              // 单按钮的当前语义（决定点击走哪条路）
-    QString m_accentColor = QStringLiteral("#7A6CFF");  // 强调色，可调
+    QString m_accentColor = QStringLiteral("#4C8DF6");  // 强调色，可调（默认 Google 蓝）
+    int m_themeMode = 0;                               // 0 = 深色，1 = 浅色
     int m_mapOpacity = 100;
     int m_uiOpacity = 100;
     // 「正在把持久化的外观值灌进 UI」或「切页后补回地图透明度」这类**非用户操作**的
@@ -381,8 +454,6 @@ private:
     // QSS 的 polish 会把侧栏 palette 刷成透明，覆盖只发生一次，
     // 因此只补一次就够 —— 不必每次 resize 都重设 palette。
     bool m_sidebarBackdropSynced = false;
-    // 基准样式表：alpha 占位符 __UI_ALPHA__ 在 applyUiOpacity() 里被替换。
-    QString m_panelStyleTemplate;
 
     // 「当前选中的节点」——按 id 记忆，而不是按行号。
     //
@@ -394,7 +465,7 @@ private:
     //
     // 现在的真源在 ProfilesPage（它自己的 m_selectedProfileId）；这里这份是
     // 窗口侧的镜像，供 currentProfile() 在**不碰 UI 控件**的只读上下文里取节点
-    // （onStartClicked / onConnectionStateChanged / 顶卡刷新都要它）。
+    // （onStartClicked / onConnectionStateChanged / 连接洞察都要它）。
     //
     // mutable 的理由：currentProfile() 是 const（调用点遍布只读上下文），
     // 它在发现"记着的节点已被删除"时需要清掉这条失效记忆。强行改成非 const
@@ -413,12 +484,51 @@ private:
     // 上一次记录过的速率查询失败原因（去重用，避免每秒刷同一行日志）
     QString m_statsLastError;
 
-    // —— 测延迟（用户要求"点一下右上角那个"）——
+    // —— 连接洞察：延迟 / 节点 IP 地理 / 本机位置 ——
     //
-    // 顶卡指针：整卡是点击热区，见 buildMapPane() 与 eventFilter()。
-    QWidget *m_topCard = nullptr;
+    // 三件事在连接后**自动**并发执行（不再有点顶卡测延迟的入口）。
     // TCP 握手探测器：唯一执行者，MainWindow 只发指令、收结果。
     LatencyProbe *m_latency = nullptr;
+    // 节点 IP / 域名的地理归属（ipwho.is）。
+    IpGeoLookup *m_geo = nullptr;
+    // 本机公网位置（用于地图上「本机 → 节点」连线）。
+    UserLocation *m_userLocation = nullptr;
+    // 每轮检测的代数：新连接自增；断开时也自增并把 requestGeneration 清零，
+    // 让在途回调看到“不是当前这一轮”而直接丢弃。
+    int m_insightGeneration = 0;
+    int m_insightRequestGeneration = 0;
+    // 展示状态：全部是“连接后由网络结果填充”，未连接时必须是空/横杠，
+    // 绝不沿用上一次连接的值。
+    bool m_insightConnected = false;
+    QString m_insightIp;
+    QString m_insightRegion;
+    QString m_insightLocation;
+    QString m_insightIsp;
+    QString m_insightLatency;
+    IpGeoLookup::GeoInfo m_nodeGeo;
+    bool m_hasOrigin = false;
+    QPointF m_originLonLat;
+    QString m_originLabel;
+
+    // —— 线路测试状态（与节点地理 m_geo 分开，互不打断）——
+    //
+    // m_hopGeo 是独立实例：IpGeoLookup 是“一次只允许一个在途请求”，
+    // 若与 m_geo 共用，逐跳查询会把节点地理的请求取消掉。
+    RouteProbe *m_routeProbe = nullptr;
+    IpGeoLookup *m_hopGeo = nullptr;
+    QVector<HopDisplay> m_hopDisplays;
+    int m_hopGeoIndex = 0;
+    bool m_routeTestBusy = false;
+    // 详情页「跳数」字段的展示文案（"—" / "12 跳"），由 refreshIpPresentation 读取。
+    QString m_hopCountText = QStringLiteral("—");
+    // 线路测试自己的代次：断开 / 重连 / 切换节点 / 重新测试时自增。
+    // 异步回调（traceroute 结束、逐跳地理返回）用它判断结果是否已过期。
+    int m_routeGeneration = 0;
+    // 发起本次探测 / 本次逐跳查询时记下的代次，回调时与 m_routeGeneration 比对。
+    int m_routeProbeGeneration = 0;
+    int m_hopGeoGeneration = 0;
+    // RouteProbe::finished 的 truncated 标记要保留到地理队列收尾后再写进状态文案。
+    bool m_routeTruncated = false;
     // 当前订阅来源名（只用于日志与提示文案）。真实归属由 store 里的
     // Subscription.id 决定，界面不再自己维护"订阅是谁"这件事。
     QString m_subName;

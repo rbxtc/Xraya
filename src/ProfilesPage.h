@@ -45,6 +45,8 @@
 class QLabel;
 class QLineEdit;
 class QPoint;
+class QPushButton;
+class QStackedWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -92,6 +94,9 @@ public:
     // 由外部指定选中（例如刚导入完把第一条设成当前节点）。
     void selectProfile(const QString &profileId);
 
+    // 主题 / 强调色变化后重刷：预染色图标 + 分组树的前景色。
+    void applyTheme();
+
 private:
     // —— 构树 ——
     void buildUi();
@@ -108,6 +113,9 @@ private:
     bool profileMatches(const QString &name, const QString &server, const QString &needle) const;
     void updateCountLabel(int visible, int total);
     void updateSubscriptionInfoLabel();
+    // 空状态：没有节点 / 搜索无结果时，用整块空状态替换空列表，
+    // 否则用户看到的是一整片黑色（分不清"加载失败"还是"本来就没有"）。
+    void updateEmptyState();
 
     // —— 选择 ——
     void onSelectionChanged();
@@ -153,9 +161,18 @@ private:
     std::function<QString()> m_connectedProfileIdProvider;
 
     QTreeWidget *m_tree = nullptr;
+    QStackedWidget *m_stage = nullptr;      // 0 = 分组树，1 = 空状态
+    QLabel *m_emptyTitle = nullptr;
+    QLabel *m_emptyHint = nullptr;
+    QLabel *m_emptyIcon = nullptr;
+    QPushButton *m_emptyAction = nullptr;   // 只在"一个节点都没有"时显示
     QLineEdit *m_search = nullptr;
     QLabel *m_countLabel = nullptr;
     QLabel *m_subscriptionInfoLabel = nullptr;
+    // 按钮图标是预染色位图：切主题 / 换强调色后要重建（见 applyTheme）。
+    QPushButton *m_importButton = nullptr;
+    QPushButton *m_addButton = nullptr;
+    QPushButton *m_removeButton = nullptr;
 
     // 选中记忆（按 id，不按行号）。理由见头文件顶部约束①与 selectedProfileId()。
     QString m_selectedProfileId;

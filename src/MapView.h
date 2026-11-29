@@ -7,6 +7,10 @@
 #include <QVector>
 #include <QWidget>
 
+class QPainter;
+
+namespace Theme { struct Palette; }
+
 // 世界地图控件：绘制陆地轮廓，并标出当前节点的地理位置。
 // 支持滚轮缩放、左键拖动平移。
 class MapView : public QWidget
@@ -66,6 +70,34 @@ public:
     void setAccentColor(const QColor &color);
     QColor accentColor() const { return m_accentColor; }
 
+    // ------------------------------------------------------------------
+    // 连接线路 / 跳点线路
+    // ------------------------------------------------------------------
+    // 一个线路点。lon/lat 与 setMarker() 的约定一致：(经度, 纬度)。
+    // valid == false 表示该跳没有可用坐标，绘制时只断线、不补点。
+    struct RoutePoint
+    {
+        double lon = 0.0;
+        double lat = 0.0;
+        QString label;       // 起点「本机」、终点地区名或跳点序号标签
+        QString ip;          // 可空
+        bool valid = false;  // false = 该跳没有可用坐标；绘制时断线
+    };
+
+    // 默认起终点线路（本机 → 节点 IP 地理位置）。
+    // 只有调用过本函数才会画线：未调用时 m_routeEnabled 为 false，
+    // 地图上不会凭空出现强调色像素（现有标记测试依赖这一点）。
+    void setRouteEndpoints(const QPointF &originLonLat, const QString &originLabel,
+                           const QPointF &destinationLonLat, const QString &destinationLabel);
+    void clearRoute();
+
+    // 跳点线路：按传入顺序绘制；valid=false 的跳点只断线，不补点。
+    void setRouteHops(const QVector<RoutePoint> &hops);
+    void setShowHopRoute(bool enabled);
+    bool showHopRoute() const { return m_showHopRoute; }
+    bool hasRoute() const;
+    int routeHopCount() const { return m_routeHops.size(); }
+
 protected:
     void paintEvent(QPaintEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
@@ -85,16 +117,49 @@ private:
     // 归一化坐标 → 屏幕像素
     QPointF toScreen(const QPointF &normalized) const;
 
+    // 经纬度是否落在可绘制范围内（也顺带挡住 NaN/Inf）。
+    bool validLonLat(const QPointF &lonLat) const;
+    // 把单个屏幕点平移到离 targetX 最近的横向世界副本上。
+    // 环绕模式下同一经纬度有无数份等价副本，逐点选取最近的一份，
+    // 才能避免跨整张地图的假线。
+    QPointF copyNearestTo(const QPointF &screen, double targetX) const;
+    // 现有节点标记是否已经画在该经纬度上（用于避免重复画终点圆点/标签）。
+    bool markerCovers(const QPointF &lonLat) const;
+
+    // 默认线路：起点空心圆、终点强调色实心点、可选的大弧线。
+    // drawCurve=false 时只画端点与标签（跳点模式下保留终点标记）。
+    void drawRoute(QPainter &painter, const Theme::Palette &theme, bool drawCurve);
+    // 跳点线路：按数组顺序连成若干连续段，并在每个有效跳点画序号圆标。
+    void drawHopRoute(QPainter &painter, const Theme::Palette &theme);
+
     QVector<QPolygonF> m_land;   // 每块陆地的顶点，存的是经纬度
     QPointF m_marker{-1.0, -1.0};
     QString m_markerLabel;
     // 标记的颜色语义（true=已连接）。见 setMarkerActive() 的注释。
-    bool m_markerActive = true;
+    //
+    // 默认必须是 false：坐标哨兵 (-1,-1) 恰好落在有效经纬度范围内
+    // （经度 ≥ -180、纬度 ≥ -90），绘制侧只检查这个范围而不看 active 时，
+    // 未连接的启动首帧会在几内亚湾画出一个点。active 是"是否真有标记"的
+    // 唯一开关，setMarker() 会把它置 true。
+    bool m_markerActive = false;
     // 标记的强调色：由 MainWindow::setAccentColor() 灌入（见 setAccentColor 的说明）。
-    // 默认取旧色板蓝 #3F8CF0，保证"没人调过"时渲染结果与改动前完全一致。
-    QColor m_accentColor{0x3f, 0x8c, 0xf0};
+    // 默认取与 Theme::defaultAccent() 一致的 Google 蓝，避免启动首帧与界面不同色。
+    QColor m_accentColor{0x4c, 0x8d, 0xf6};
     double m_zoom = 1.0;
     QPointF m_pan;               // 拖动产生的像素偏移
     QPoint m_lastMouse;
     qreal m_contentOpacity = 1.0;
+
+    // 默认线路：仅当 setRouteEndpoints() 调用过才启用。
+    // 坐标哨兵 (-1,-1) 本身落在合法经纬度范围内，所以必须靠独立开关
+    // m_routeEnabled 判断"有没有线路"，不能只看坐标。
+    QPointF m_routeOrigin{-1.0, -1.0};
+    QPointF m_routeDestination{-1.0, -1.0};
+    QString m_routeOriginLabel;
+    QString m_routeDestinationLabel;
+    bool m_routeEnabled = false;
+
+    // 跳点线路：数组顺序即真实顺序，序号 = 下标 + 1。
+    QVector<RoutePoint> m_routeHops;
+    bool m_showHopRoute = false;
 };
