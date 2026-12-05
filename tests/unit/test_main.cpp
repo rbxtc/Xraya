@@ -1,17 +1,3 @@
-//
-// xraya_tests 的唯一入口。
-//
-// 职责：
-//   ① 遍历注册表里的全部测试类，逐个交给 Qt Test 执行；
-//   ② 汇总"有几个用例组失败"，据此决定进程退出码（CTest 只看退出码）；
-//   ③ fail-closed：若一个用例组都没发现，直接返回非 0 ——
-//      避免"测试根本没跑"被误判成"测试全绿"（这类空转绿是本项目明令禁止的）。
-//
-// 用法：
-//   ./build/xraya_tests                 # 跑全部
-//   ./build/xraya_tests Parser          # 只跑类名包含 Parser 的用例组
-//   ./build/xraya_tests -functions      # 该参数会被当作过滤串，故不推荐；过滤用类名子串
-//
 
 #include "test_registry.h"
 
@@ -25,10 +11,6 @@
 
 int main(int argc, char **argv)
 {
-    // 用 QCoreApplication 而非 QApplication：
-    // 当前这批单测都是无 UI 的纯逻辑（解析 / 配置生成），不需要 QWidget 与显示环境。
-    // 一旦将来要测 UI，应在 CMake 里单独建 xraya_gui_tests 目标，而不是把这里改成 QApplication
-    // （否则无头 CI 会因连不上 X server 而整体失败）。
     QCoreApplication app(argc, argv);
 
     const QStringList args = QCoreApplication::arguments();
@@ -65,13 +47,9 @@ int main(int argc, char **argv)
             continue;
         }
 
-        // 把类名作为 argv 传进去，Qt Test 打印时就能带上用例组名。
         const int rc = QTest::qExec(suite, QStringList() << entry.name);
         delete suite;
 
-        // rc != 0 表示有失败；rc == 0 覆盖"全过"与"全 skip"两种情况。
-        // skip 由用例自身用 QSKIP 显式发起（例如环境里没有 xray 二进制），
-        // 属于"未验证"，不算通过也不算失败 —— 汇总里会单独提示未验证数量。
         if (rc != 0) {
             ++failedSuites;
             failedNames << entry.name;

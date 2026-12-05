@@ -1,24 +1,3 @@
-//
-// test_route_probe.cpp —— RouteProbe（线路跳点探测）的解析契约测试
-//
-// 为什么这些用例全部只测静态解析函数：
-//   探测本身会真的跑 traceroute / tracepath 并依赖网络与权限，放进单测里
-//   必然出现"本机环境不同就红"的脆弱用例（本工程已经被这类问题返工过）。
-//   进程管理只做很薄的一层（拼参数、读输出、超时 kill），真正容易写错的
-//   是格式解析：IPv6、`* * *`、小数 RTT、tracepath 的 `?:` 本地占位行、
-//   表头/warning 噪声。这些都能用固定字符串逐条钉住。
-//
-// 覆盖的不变式：
-//   ① IPv4 典型输出，TTL 来自输出、RTT 取第一个；
-//   ② `* * *` → hasReply=false / address 空 / rtt -1；
-//   ③ IPv6 地址原样保留；
-//   ④ 表头、warning、带括号的主机名行都按规则处理；
-//   ⑤ tracepath 输出（含重复 TTL 与 no reply）；
-//   ⑥ 空输出返回空列表（不补造）；
-//   ⑦ 缺失 TTL 不补造；
-//   ⑧ 缺工具时查询 helper 返回空；
-//   ⑨ 参数非法时 failed 且不发 finished（不依赖网络）。
-//
 
 #include "RouteProbe.h"
 
@@ -43,10 +22,6 @@ private slots:
     void missingToolHelperReturnsEmpty();
     void blankTargetFailsWithoutFinished();
 };
-
-// ===========================================================================
-// ① 典型 Linux traceroute 输出
-// ===========================================================================
 
 void RouteProbeTest::parseTracerouteIpv4()
 {
@@ -74,10 +49,6 @@ void RouteProbeTest::parseTracerouteIpv4()
     QVERIFY(hops.at(2).hasReply);
 }
 
-// ===========================================================================
-// 一行多个 RTT：取第一个（与 -q 1 的口径一致）
-// ===========================================================================
-
 void RouteProbeTest::parseTracerouteTakesFirstRttWhenMultiple()
 {
     const QString out = QStringLiteral(
@@ -88,10 +59,6 @@ void RouteProbeTest::parseTracerouteTakesFirstRttWhenMultiple()
     QCOMPARE(hops.size(), 1);
     QCOMPARE(hops.at(0).rttMs, 10);
 }
-
-// ===========================================================================
-// ② `* * *` 无应答
-// ===========================================================================
 
 void RouteProbeTest::parseTracerouteNoReply()
 {
@@ -109,14 +76,11 @@ void RouteProbeTest::parseTracerouteNoReply()
     QCOMPARE(hops.at(1).rttMs, -1);
     QVERIFY(!hops.at(1).hasReply);
 
-    // 无应答行不得影响前后真实跳点的顺序。
     QCOMPARE(hops.at(2).ttl, 3);
     QVERIFY(hops.at(2).hasReply);
 }
 
-// ===========================================================================
 // ③ IPv6
-// ===========================================================================
 
 void RouteProbeTest::parseTracerouteIpv6()
 {
@@ -132,10 +96,6 @@ void RouteProbeTest::parseTracerouteIpv6()
     QCOMPARE(hops.at(1).address, QStringLiteral("2001:db8::2"));
     QCOMPARE(hops.at(1).rttMs, 9);
 }
-
-// ===========================================================================
-// ④ 表头 / warning / 主机名（括号内为真实地址）
-// ===========================================================================
 
 void RouteProbeTest::parseTracerouteSkipsHeaderWarningAndUsesParenthesizedAddress()
 {
@@ -155,10 +115,6 @@ void RouteProbeTest::parseTracerouteSkipsHeaderWarningAndUsesParenthesizedAddres
     QVERIFY(!hops.at(1).hasReply);
 }
 
-// ===========================================================================
-// ⑦ 输出里没有的 TTL 绝不补造
-// ===========================================================================
-
 void RouteProbeTest::parseTracerouteDoesNotFabricateMissingTtl()
 {
     const QString out = QStringLiteral(
@@ -169,12 +125,8 @@ void RouteProbeTest::parseTracerouteDoesNotFabricateMissingTtl()
 
     QCOMPARE(hops.size(), 2);
     QCOMPARE(hops.at(0).ttl, 1);
-    QCOMPARE(hops.at(1).ttl, 3);   // 不生成 ttl=2
+    QCOMPARE(hops.at(1).ttl, 3);
 }
-
-// ===========================================================================
-// ⑤ tracepath 输出
-// ===========================================================================
 
 void RouteProbeTest::parseTracepathOutput()
 {
@@ -190,12 +142,11 @@ void RouteProbeTest::parseTracepathOutput()
 
     const QVector<RouteProbe::Hop> hops = RouteProbe::parseTracepath(out);
 
-    // 同一 TTL 的重复探测只保留一条；`1?:` 本地占位行不计入。
     QCOMPARE(hops.size(), 4);
 
     QCOMPARE(hops.at(0).ttl, 1);
     QCOMPARE(hops.at(0).address, QStringLiteral("192.168.1.1"));
-    QCOMPARE(hops.at(0).rttMs, 1);           // 取第一行 1.234ms
+    QCOMPARE(hops.at(0).rttMs, 1);
     QVERIFY(hops.at(0).hasReply);
 
     QCOMPARE(hops.at(1).ttl, 2);
@@ -210,10 +161,6 @@ void RouteProbeTest::parseTracepathOutput()
     QCOMPARE(hops.at(3).rttMs, -1);
 }
 
-// ===========================================================================
-// ⑥ 空输出
-// ===========================================================================
-
 void RouteProbeTest::emptyOutputYieldsEmptyList()
 {
     QVERIFY(RouteProbe::parseTraceroute(QString()).isEmpty());
@@ -222,20 +169,12 @@ void RouteProbeTest::emptyOutputYieldsEmptyList()
     QVERIFY(RouteProbe::parseTracepath(QStringLiteral("   \n\t\n")).isEmpty());
 }
 
-// ===========================================================================
-// ⑧ 缺工具（只测 helper，不依赖环境真的没装 traceroute）
-// ===========================================================================
-
 void RouteProbeTest::missingToolHelperReturnsEmpty()
 {
     QVERIFY(RouteProbe::findToolExecutable({ QStringLiteral("xraya-no-such-tool-xyz") })
                 .isEmpty());
     QVERIFY(RouteProbe::findToolExecutable({}).isEmpty());
 }
-
-// ===========================================================================
-// ⑨ 参数非法：failed 一次，不发 finished，不留 busy 状态
-// ===========================================================================
 
 void RouteProbeTest::blankTargetFailsWithoutFinished()
 {

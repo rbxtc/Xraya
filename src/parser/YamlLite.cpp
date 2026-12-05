@@ -1,23 +1,3 @@
-//
-// YamlLite.cpp —— Clash / Mihomo 订阅用得到的 YAML 子集解析器
-//
-// 设计取舍全部写在 YamlLite.h 头部；这里只补充三条实现层面的规则：
-//
-//   ① **绝不自动把标量转成数字**。
-//      YAML 的隐式类型解析是这行当里最经典的坑：`password: 0123` 在严格 YAML 里
-//      会变成八进制整数 83，trojan / ss 节点当场变成"能解析、连不上"。
-//      所以纯量一律保持 String，需要数字的地方（port / alterId）由 asInt() 按需转换。
-//      唯一的隐式类型是 null 与 true/false —— 它们不可能与密码撞车。
-//
-//   ② 缩进就是结构，**不猜**。
-//      缩进比父级浅 = 当前块结束；缩进既非父级也非"更深一层"（比如深了 3 格）时
-//      视为格式错误并报出行号。宁可让整份订阅报"格式无法识别"，也不要吐出一棵
-//      看似正常、实则把 `ws-opts` 挂错层级的树 —— 后者会产出连不上的节点。
-//
-//   ③ 折叠跨行的流式集合。
-//      `alpn: [h2, http/1.1]` 常被写成跨多行。行扫描阶段就把未闭合的 [ / { 拼成
-//      一条逻辑行，之后的缩进逻辑才不会被这些续行打乱。
-//
 
 #include "YamlLite.h"
 
@@ -28,12 +8,6 @@
 namespace YamlLite {
 namespace {
 
-// ---------------------------------------------------------------------------
-// 引号感知的注释剥离
-//
-// YAML 规则：'#' 只有在行首或前面是空白时才起注释作用；`a#b` 里的 '#' 是值的一部分。
-// 但引号内的 '#' 永远不是注释 —— `password: "p#ss"` 必须保住那个 '#'。
-// ---------------------------------------------------------------------------
 QString stripComment(const QString &line)
 {
     bool inSingle = false;
@@ -54,7 +28,6 @@ QString stripComment(const QString &line)
             continue;
         }
         if (inSingle) {
-            // YAML 单引号串里只有 '' 是转义（表示一个单引号）
             if (c == QLatin1Char('\'')) {
                 if (i + 1 < line.size() && line.at(i + 1) == QLatin1Char('\'')) {
                     ++i;
@@ -78,7 +51,6 @@ QString stripComment(const QString &line)
     return line;
 }
 
-// 统计一行里未闭合的 [ / { 数量（引号内的括号不算）。
 int flowDepthDelta(const QString &text)
 {
     bool inSingle = false;
@@ -129,7 +101,6 @@ bool isBlankOrDocMarker(const QString &trimmed)
     if (trimmed == QLatin1String("---") || trimmed == QLatin1String("...")) {
         return true;
     }
-    // `--- # comment` 形态
     if (trimmed.startsWith(QLatin1String("---")) || trimmed.startsWith(QLatin1String("..."))) {
         const QChar next = trimmed.size() > 3 ? trimmed.at(3) : QLatin1Char(' ');
         return next.isSpace();
@@ -137,7 +108,6 @@ bool isBlankOrDocMarker(const QString &trimmed)
     return false;
 }
 
-// 一条逻辑行：缩进（空格数）、去掉缩进与注释后的正文、原始行号（1-based）
 struct Line
 {
     int indent = 0;
@@ -160,8 +130,6 @@ struct Parser
         return false;
     }
 
-    // 把「未闭合的流式集合」拼成一条逻辑行。
-    // 拼接时用空格连接，这样 `[a,\n b]` 与 `[a, b]` 等价（YAML 的折叠语义）。
     bool scan(const QString &text);
 
     Value parseBlock(qsizetype *index, int indent);
@@ -169,28 +137,16 @@ struct Parser
     Value parseSequence(qsizetype *index, int indent);
     Value parseInlineValue(const QString &text, int lineNo, bool *ok);
 
-    // 从 "key: rest" 里切出 key 与 rest。找不到顶层冒号返回 false。
     static bool splitKeyValue(const QString &text, QString *key, QString *rest);
-    // 序列项 `- foo` 里切掉 "- " 前缀，返回剩余部分与其相对于原行的列偏移。
     static bool splitSeqIndicator(const QString &text, QString *rest, int *columnOffset);
 };
 
-// ---------------------------------------------------------------------------
-// 流式标量 / 集合解析（[ ] { } 内部）
-// ---------------------------------------------------------------------------
 struct FlowParser
 {
     const QString &text;
     int lineNo = 0;
     qsizetype pos = 0;
     QString error;
-    // 当前所在的流式集合层数。**0 = 顶层纯量**（`key: 值` 的值部分）。
-    //
-    // 为什么必须区分：YAML 里 ',' ']' '}' 只在流式集合内是分隔符。
-    // 顶层的 `rules: [MATCH,DIRECT]` 的括号内是流式，逗号是分隔符；
-    // 但 `- MATCH,自动选择` 是一条**块序列的纯量项**，整串（含逗号）就是一个值。
-    // 早期版本不分层，把 `MATCH,自动选择` 截成 `MATCH` 并在后面报
-    // "值后面还有无法识别的内容" —— 一份正常的 Clash 配置直接导不进来。
     int depth = 0;
 
     explicit FlowParser(const QString &t, int no) : text(t), lineNo(no) {}
@@ -216,10 +172,9 @@ struct FlowParser
         return false;
     }
 
-    // 双引号串：支持 \\ \" \n \t \r \0 \uXXXX \xXX
     QString parseDoubleQuoted()
     {
-        ++pos; // 吃掉开引号
+        ++pos;
         QString out;
         while (pos < text.size()) {
             const QChar c = text.at(pos++);
@@ -243,8 +198,6 @@ struct FlowParser
             case '"': out.append(QLatin1Char('"')); break;
             case '/': out.append(QLatin1Char('/')); break;
             case 'u': {
-                // \uXXXX：四位十六进制。**必须用 QString::fromUtf16 之外的直白路径**，
-                // 因为这里是逐字符追加，代理对由两个 \u 转义各自追加后自然拼成。
                 if (pos + 4 <= text.size()) {
                     bool ok = false;
                     const uint code = text.mid(pos, 4).toUInt(&ok, 16);
@@ -254,12 +207,10 @@ struct FlowParser
                         break;
                     }
                 }
-                // 不是合法 \uXXXX：按 YAML 的宽容口径保留 'u'（后面四位原样跟着走）
                 out.append(QLatin1Char('u'));
                 break;
             }
             default:
-                // 未知转义：原样保留反斜杠后的字符（YAML 会报错，这里宽容）
                 out.append(e);
                 break;
             }
@@ -288,14 +239,12 @@ struct FlowParser
         return QString();
     }
 
-    // 纯量：到 , ] } 或行尾为止（这些是流式上下文里的分隔符）
     QString parsePlain()
     {
         skipSpaces();
         const qsizetype start = pos;
         while (pos < text.size()) {
             const QChar c = text.at(pos);
-            // 分隔符只在流式集合内部生效（见 depth 的注释）
             if (depth > 0) {
                 if (c == QLatin1Char(',')) {
                     break;
@@ -423,7 +372,6 @@ struct FlowParser
         return out;
     }
 
-    // 纯量 → Value。只做 null / true / false 三种隐式类型（理由见文件头 ①）。
     static Value makeScalar(const QString &raw, int no)
     {
         const QString text = raw.trimmed();
@@ -451,7 +399,7 @@ bool Parser::scan(const QString &source)
                                    .replace(QLatin1Char('\r'), QLatin1Char('\n'));
     const QStringList rawLines = normalized.split(QLatin1Char('\n'));
 
-    QString pending;        // 跨行流式集合的累积缓冲
+    QString pending;
     int pendingIndent = 0;
     int pendingLineNo = 0;
     int pendingDepth = 0;
@@ -461,7 +409,6 @@ bool Parser::scan(const QString &source)
         const QString withoutComment = stripComment(rawLines.at(i));
         const QString trimmed = withoutComment.trimmed();
 
-        // —— 续行：正在拼一个跨行的流式集合 ——
         if (pendingDepth > 0) {
             if (isBlankOrDocMarker(trimmed)) {
                 continue;
@@ -552,7 +499,6 @@ bool Parser::splitKeyValue(const QString &text, QString *key, QString *rest)
             --flow;
             continue;
         }
-        // 顶层冒号：后面必须是空白或行尾（`http://a` 里的冒号不算）
         if (c == QLatin1Char(':') && flow == 0) {
             const QChar next = (i + 1 < text.size()) ? text.at(i + 1) : QLatin1Char(' ');
             if (next.isSpace()) {
@@ -584,7 +530,7 @@ bool Parser::splitSeqIndicator(const QString &text, QString *rest, int *columnOf
         return true;
     }
     if (!text.at(1).isSpace()) {
-        return false; // "-foo" 不是序列项，是负数字面量或普通标量
+        return false;
     }
     qsizetype i = 1;
     while (i < text.size() && text.at(i) == QLatin1Char(' ')) {
@@ -601,10 +547,6 @@ bool Parser::splitSeqIndicator(const QString &text, QString *rest, int *columnOf
 
 Value Parser::parseInlineValue(const QString &text, int lineNo, bool *ok)
 {
-    // 锚点 / 别名：`&name` / `*name` 出现在**值**的位置（键的位置由 parseMapping 挡）。
-    // 明确不支持 —— 必须报错而不是把它当普通字符串跑下去：
-    // 一份带锚点复用的 Clash 配置，如果被"尽力解析"，别名节点会变成
-    // 名字叫 "*x" 的空节点，用户看到一堆连不上的假节点，比直接报格式错糟得多。
     const QString head = text.trimmed();
     if (head.startsWith(QLatin1Char('&')) || head.startsWith(QLatin1Char('*'))) {
         if (ok != nullptr) {
@@ -623,7 +565,6 @@ Value Parser::parseInlineValue(const QString &text, int lineNo, bool *ok)
         fail(lineNo, flow.error);
         return Value::makeNull();
     }
-    // 流式解析必须吃掉整段（允许尾随空白）
     flow.skipSpaces();
     if (!flow.atEnd()) {
         if (ok != nullptr) {
@@ -651,7 +592,6 @@ Value Parser::parseMapping(qsizetype *index, int indent)
             break;
         }
         if (line.text.startsWith(QLatin1Char('-'))) {
-            // 同一层里映射与序列混排：YAML 语法错误
             fail(line.no, QStringLiteral("同一层里同时出现映射与序列项"));
             break;
         }
@@ -677,7 +617,6 @@ Value Parser::parseMapping(qsizetype *index, int indent)
 
         Value child;
         if (rest.isEmpty()) {
-            // "key:" 后面可能跟子块（缩进更深），也可能是空值
             if (*index < lines.size() && lines.at(*index).indent > indent) {
                 child = parseBlock(index, lines.at(*index).indent);
             } else {
@@ -714,14 +653,13 @@ Value Parser::parseSequence(qsizetype *index, int indent)
         QString rest;
         int columnOffset = 0;
         if (!splitSeqIndicator(line.text, &rest, &columnOffset)) {
-            break; // 这一层已经不再是序列，交回上层
+            break;
         }
 
         const int thisNo = line.no;
         ++(*index);
 
         if (rest.isEmpty()) {
-            // `-` 单独一行：子块在下面
             if (*index < lines.size() && lines.at(*index).indent > indent) {
                 out.appendItem(parseBlock(index, lines.at(*index).indent));
             } else {
@@ -732,11 +670,6 @@ Value Parser::parseSequence(qsizetype *index, int indent)
             continue;
         }
 
-        // `- key: value`：序列项**内联了映射的第一个键**。
-        // 这里必须把后续同层的键也收进同一个映射，否则
-        //     - name: a
-        //       type: vless
-        // 会变成两个序列项 —— 而 Clash 订阅里每个节点都是这个形态。
         QString key;
         QString keyRest;
         if (splitKeyValue(rest, &key, &keyRest) && !key.isEmpty()
@@ -762,7 +695,6 @@ Value Parser::parseSequence(qsizetype *index, int indent)
             }
             item.setEntry(key, child);
 
-            // 同一项的后续键（缩进 == itemIndent）
             while (*index < lines.size() && lines.at(*index).indent == itemIndent
                    && !lines.at(*index).text.startsWith(QLatin1Char('-'))) {
                 const Line &cont = lines.at(*index);
@@ -799,7 +731,6 @@ Value Parser::parseSequence(qsizetype *index, int indent)
             continue;
         }
 
-        // 普通标量项
         bool ok = false;
         Value v = parseInlineValue(rest, thisNo, &ok);
         if (!ok) {
@@ -826,9 +757,7 @@ Value Parser::parseBlock(qsizetype *index, int indent)
 
 } // namespace
 
-// ============================================================================
 // Value
-// ============================================================================
 
 const Value *Value::find(const QString &key) const
 {
@@ -851,7 +780,6 @@ QString Value::asString() const
     case Kind::Bool:
         return m_bool ? QStringLiteral("true") : QStringLiteral("false");
     case Kind::Number: {
-        // 端口这类整数不要输出 "443.000000"
         if (std::abs(m_number - std::llround(m_number)) < 1e-9) {
             return QString::number(static_cast<qlonglong>(std::llround(m_number)));
         }
@@ -895,7 +823,6 @@ bool Value::asBool(bool *out) const
         return true;
     }
     const QString text = asString().trimmed().toLower();
-    // 兼容 YAML 1.1 的布尔写法：Clash 配置里 `udp: yes` / `tfo: on` 都出现过。
     if (text == QLatin1String("true") || text == QLatin1String("yes")
         || text == QLatin1String("on") || text == QLatin1String("1")) {
         if (out != nullptr) {
@@ -970,10 +897,6 @@ void Value::setEntry(const QString &key, const Value &v)
     m_map.append({key, v});
 }
 
-// ============================================================================
-// 公开入口
-// ============================================================================
-
 Document parse(const QString &text)
 {
     Document doc;
@@ -989,9 +912,6 @@ Document parse(const QString &text)
     }
 
     qsizetype index = 0;
-    // 顶层允许首行有缩进（有些导出器会在整份文档前加两格），
-    // 以第一条有效行的缩进作为顶层缩进 —— 这只影响"根块从哪开始"，
-    // 不影响任何层级关系（层级一律由**相对**缩进决定）。
     const int rootIndent = parser.lines.first().indent;
     Value root = parser.parseBlock(&index, rootIndent);
 
@@ -1014,9 +934,6 @@ Document parse(const QString &text)
 
 bool looksLikeClashYaml(const QString &text)
 {
-    // 只看行首（顶格或两格内）出现的关键键。
-    // 判据刻意保守：宁可让调用方走"无法识别"分支，也不要把一份
-    // 恰好含 "proxies:" 字样的普通文本当成配置解析出半个节点表。
     static const QStringList kMarkers = {
         QStringLiteral("proxies:"),
         QStringLiteral("proxy-providers:"),
@@ -1045,7 +962,6 @@ bool looksLikeClashYaml(const QString &text)
             sawTopLevelKey = true;
         }
     }
-    // `port:` + `mode:` + `rules:` 是 Clash 配置的骨架，三者齐了也认。
     return sawModeOrPort && sawTopLevelKey;
 }
 

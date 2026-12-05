@@ -1,18 +1,16 @@
 #!/bin/bash
 # ============================================================================
-# 从自动快照恢复
+# Restore a project snapshot created by xraya-guard.sh.
 #
-# 用法：
-#     ~/xraya-restore.sh              # 列出所有快照
-#     ~/xraya-restore.sh <时间>       # 恢复到该时间点的快照
-#
-# 例：
-#     ~/xraya-restore.sh "2026-11-28 10:30"
+# Usage:
+#     scripts/xraya-restore.sh                 # list snapshots
+#     scripts/xraya-restore.sh <timestamp>     # restore the matching snapshot
 # ============================================================================
 
 set -u
 SAVE_DIR="$HOME/.xraya-autosave"
-# 项目根：默认取**脚本所在的仓库根**（理由同 xraya-guard.sh），可用第 2 个参数覆盖。
+# Project root defaults to the repository containing this script; the second
+# argument overrides it.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_PROJECT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 PROJECT="${2:-$DEFAULT_PROJECT}"
@@ -53,4 +51,4 @@ fi
 
 git archive "$COMMIT" | tar -x -C "$PROJECT"
 echo "恢复完成。请重新构建："
-echo "  cd $PROJECT && cmake --build build-lead"
+echo "  cd $PROJECT && cmake -S . -B build && cmake --build build"

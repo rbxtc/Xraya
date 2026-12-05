@@ -2,13 +2,20 @@
 
 #include "SpeedSparkline.h"
 #include "Theme.h"
+#include "ui/M3.h"
+#include "support/Motion.h"
 
 #include <QCursor>
-#include <QCheckBox>
 #include <QEasingCurve>
 #include <QEvent>
+#include <QFont>
+#include <QFontDatabase>
+#include <QGraphicsOpacityEffect>
+#include <QVariantAnimation>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QGuiApplication>
+#include <QClipboard>
 #include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
@@ -19,6 +26,7 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QStyle>
+
 #include <QWheelEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -30,8 +38,13 @@
 
 namespace {
 
-// 把 SVG 染成当前主题色（与 MainWindow / ProfilesPage 同一套 SourceIn 做法）。
-// 详情页的 icon-only 返回按钮需要它：QIcon 不会跟随 QSS 的 color。
+QFont monoDataFont(int pixelSize)
+{
+    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    font.setPixelSize(pixelSize);
+    return font;
+}
+
 QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 20)
 {
     const QIcon source(resourcePath);
@@ -54,22 +67,35 @@ QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 
     return QIcon(canvas);
 }
 
-// 折叠态一行四块共用的底板：QSS 负责底色 / 描边 / 圆角，
-// 这里只建立"小标题 + 内容行"的纵向骨架。
-//
-// 必须 setAttribute(WA_StyledBackground)：纯 QWidget 不设它时
-// QSS 的 background / border 不生效（与 #infoCell / #settingsGroup 同一条坑）。
-// WA_Hover：节点块需要 `:hover` 反馈，提示"这块可以点"。
-QWidget *makeSummaryBlock(QWidget *parent, const QString &objectName, const QString &caption)
+QString countryFlag(const QString &code)
 {
-    auto *block = new QWidget(parent);
+    const QString upper = code.trimmed().toUpper();
+    if (upper.size() != 2 || !upper.at(0).isLetter() || !upper.at(1).isLetter())
+        return QString();
+    const char32_t base = 0x1F1E6;
+    const char32_t first = base + (upper.at(0).unicode() - u'A');
+    const char32_t second = base + (upper.at(1).unicode() - u'A');
+    QString flag;
+    flag.append(QString::fromUcs4(&first, 1));
+    flag.append(QString::fromUcs4(&second, 1));
+    return flag;
+}
+
+QString orDash(const QString &value)
+{
+    const QString trimmed = value.trimmed();
+    return trimmed.isEmpty() ? QStringLiteral("—") : trimmed;
+}
+
+M3::Card *makeSummaryBlock(QWidget *parent, const QString &objectName, const QString &caption)
+{
+    auto *block = new M3::Card(M3::CardRole::SurfaceHigh, 20, parent);
     block->setObjectName(objectName);
-    block->setAttribute(Qt::WA_StyledBackground, true);
-    block->setAttribute(Qt::WA_Hover, true);
+    block->setInteractive(true);
 
     auto *layout = new QVBoxLayout(block);
-    layout->setContentsMargins(12, 8, 12, 8);
-    layout->setSpacing(2);
+    layout->setContentsMargins(14, 10, 14, 10);
+    layout->setSpacing(3);
 
     if (!caption.isEmpty()) {
         auto *label = new QLabel(caption, block);
@@ -80,15 +106,11 @@ QWidget *makeSummaryBlock(QWidget *parent, const QString &objectName, const QStr
     return block;
 }
 
-// 详情页的字段卡：小标题 + 值。值标签通过 valueOut 交回给调用方更新。
-// 与折叠态小块同一套骨架（WA_StyledBackground + summaryCaption），
-// QSS 后续可以按 #ipDetailField 单独美化。
 QWidget *makeDetailField(QWidget *parent, const QString &caption, const QString &valueObjectName,
                          const QString &initial, QLabel **valueOut)
 {
-    auto *field = new QWidget(parent);
+    auto *field = new M3::Card(M3::CardRole::SurfaceLow, M3::Shape::Md, parent);
     field->setObjectName(QStringLiteral("ipDetailField"));
-    field->setAttribute(Qt::WA_StyledBackground, true);
 
     auto *layout = new QVBoxLayout(field);
     layout->setContentsMargins(12, 8, 12, 8);
@@ -109,15 +131,76 @@ QWidget *makeDetailField(QWidget *parent, const QString &caption, const QString 
     return field;
 }
 
-// 隐藏控件不会收到 resize 事件，其子布局也就不会重算。
-// 头部摘要行在 IP 栏模式下是不可见的，但既有测试仍会读它的标签坐标，
-// 所以这里递归激活整棵布局树（父布局先把几何分给子块，再轮到子块自己的布局）。
+M3::Card *makeInfoCard(const QString &objectName, const QString &title, QWidget *parent)
+{
+    auto *card = new M3::Card(M3::CardRole::SurfaceHigh, M3::Shape::Lg, parent);
+    card->setObjectName(objectName);
+    card->setMinimumHeight(108);
+
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(16, 12, 16, 12);
+    layout->setSpacing(6);
+
+    auto *titleLabel = new QLabel(title, card);
+    titleLabel->setObjectName(QStringLiteral("cardTitle"));
+    layout->addWidget(titleLabel);
+    return card;
+}
+
+QLabel *makeFieldCaption(const QString &text, QWidget *parent)
+{
+    auto *label = new QLabel(text, parent);
+    label->setObjectName(QStringLiteral("cardFieldCaption"));
+    return label;
+}
+
+QLabel *makeFieldValue(const QString &objectName, QWidget *parent)
+{
+    auto *label = new M3::ElidedLabel(QStringLiteral("—"), parent);
+    label->setObjectName(objectName);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    return label;
+}
+
+QWidget *makeMetric(const QString &caption, const QString &valueObjectName, QLabel **valueOut,
+                    QWidget *parent)
+{
+    auto *box = new QWidget(parent);
+    auto *layout = new QVBoxLayout(box);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto *captionLabel = new QLabel(caption, box);
+    captionLabel->setObjectName(QStringLiteral("cardSpeedCaption"));
+    auto *valueLabel = new QLabel(QStringLiteral("—"), box);
+    valueLabel->setObjectName(valueObjectName);
+    valueLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    layout->addWidget(captionLabel);
+    layout->addWidget(valueLabel);
+    *valueOut = valueLabel;
+    return box;
+}
+
+M3::PillButton *makeIconButton(const QString &objectName, const QString &icon,
+                               const QString &tooltip, QWidget *parent)
+{
+    auto *button = new M3::PillButton(QString(), parent);
+    button->setObjectName(objectName);
+    button->setButtonSize(M3::ButtonSize::Small);
+    button->setVariant(M3::ButtonVariant::Text);
+    button->setIconOnly(true);
+    button->setLeadingIcon(icon, 14);
+    button->setFixedSize(28, 28);
+    button->setToolTip(tooltip);
+    return button;
+}
+
 void activateLayoutTree(QWidget *widget)
 {
     if (widget == nullptr)
         return;
-    // 用 setGeometry 而不是 activate()：隐藏控件的 activate() 可能直接返回，
-    // 而 setGeometry 会立即把布局重新排一遍，不依赖控件的可见状态。
     if (QLayout *layout = widget->layout())
         layout->setGeometry(widget->contentsRect());
     const QList<QWidget *> children = widget->findChildren<QWidget *>(Qt::FindDirectChildrenOnly);
@@ -127,19 +210,131 @@ void activateLayoutTree(QWidget *widget)
 
 } // namespace
 
+// Region badge used by the expanded banner. It renders a two-letter ISO code
+// or a globe glyph, plus a state dot driven by the connection state machine.
+class NodeBadge : public QWidget
+{
+public:
+    explicit NodeBadge(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("ipBarRegion"));
+        setFixedSize(56, 56);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+
+        m_pulse = new QVariantAnimation(this);
+        m_pulse->setStartValue(0.0);
+        m_pulse->setEndValue(1.0);
+        m_pulse->setDuration(1500);
+        m_pulse->setLoopCount(-1);
+        m_pulse->setEasingCurve(QEasingCurve::InOutSine);
+        connect(m_pulse, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
+            m_pulseValue = v.toReal();
+            update();
+        });
+    }
+
+    void setRegion(const QString &code)
+    {
+        QString normalized = code.trimmed().toUpper();
+        if (normalized.size() != 2 || !normalized.at(0).isLetter() || !normalized.at(1).isLetter())
+            normalized.clear();
+        if (m_region == normalized)
+            return;
+        m_region = normalized;
+        update();
+    }
+
+    void setPhase(int phase)
+    {
+        m_phase = qBound(0, phase, 3);
+        if (m_phase == 1 && Motion::enabled()) {
+            if (m_pulse->state() != QAbstractAnimation::Running)
+                m_pulse->start();
+        } else {
+            m_pulse->stop();
+            m_pulseValue = 0.0;
+        }
+        update();
+    }
+
+    QSize sizeHint() const override { return QSize(56, 56); }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const Theme::Palette &p = Theme::palette();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        const bool idleEmpty = m_region.isEmpty() && m_phase == 0;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(idleEmpty ? p.surfaceHigh : p.secondaryContainer);
+        painter.drawRoundedRect(box, 18, 18);
+
+        // A visible outline makes the idle badge read as a deliberate control
+        // rather than an empty placeholder.
+        if (m_phase == 0) {
+            QColor border = p.outlineVariant;
+            border.setAlpha(150);
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(border, 1.0));
+            painter.drawRoundedRect(box, 18, 18);
+        }
+
+        const QColor content = idleEmpty ? p.onSurfaceVariant : p.onSecondaryContainer;
+        if (m_region.isEmpty()) {
+            const QIcon icon = themedIcon(QStringLiteral(":/icons/globe.svg"), content, 26);
+            if (!icon.isNull())
+                icon.paint(&painter, QRect(15, 15, 26, 26), Qt::AlignCenter);
+        } else {
+            QFont font = QWidget::font();
+            font.setPixelSize(18);
+            font.setWeight(QFont::Bold);
+            painter.setFont(font);
+            painter.setPen(content);
+            painter.drawText(rect(), Qt::AlignCenter, m_region);
+        }
+
+        const qreal pulse = m_phase == 1 ? 0.5 + 0.5 * qSin(m_pulseValue * 6.283185307) : 1.0;
+        QColor dot = m_phase == 2 ? p.success
+                                  : m_phase == 1 ? p.warning
+                                                 : m_phase == 3 ? p.danger : p.dotIdle;
+        const QRectF dotRect(41.0, 41.0, 10.0, 10.0);
+
+        if (m_phase == 1 || m_phase == 2) {
+            QColor halo = dot;
+            halo.setAlphaF(m_phase == 1 ? 0.10 + 0.14 * pulse : 0.18);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(halo);
+            painter.drawEllipse(dotRect.adjusted(-4.0, -4.0, 4.0, 4.0));
+        }
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(p.surfaceLow);
+        painter.drawEllipse(dotRect.adjusted(-1.5, -1.5, 1.5, 1.5));
+        if (m_phase == 1)
+            dot.setAlphaF(0.65 + 0.35 * pulse);
+        painter.setBrush(dot);
+        painter.drawEllipse(dotRect);
+    }
+
+private:
+    QString m_region;
+    int m_phase = 0;
+    qreal m_pulseValue = 0.0;
+    QVariantAnimation *m_pulse = nullptr;
+};
+
 BottomSheet::BottomSheet(QWidget *parent)
     : QWidget(parent)
 {
     setupUi();
-    // 详情页在构造时就建好（不入内容栈），这样 setLatencyText 等
-    // 在 MainWindow 接线之前调用也能落到字段上。
     buildDetailPage();
 
-    // 动画驱动自定义属性 sheetHeight（见头文件 Q_PROPERTY）：
-    // QPropertyAnimation 只能动 Qt 属性，所以把"高度"包装成一个属性，
-    // 每帧写值时同步自身 geometry，视觉上就是面板平滑长高/变矮。
     m_animation = new QPropertyAnimation(this, "sheetHeight", this);
-    m_animation->setDuration(200);
+    m_animation->setDuration(Motion::duration(320));
     m_animation->setEasingCurve(QEasingCurve::OutCubic);
 
     m_targetHeight = kCollapsedHeight;
@@ -149,23 +344,13 @@ BottomSheet::BottomSheet(QWidget *parent)
 void BottomSheet::setupUi()
 {
     setObjectName(QStringLiteral("bottomSheet"));
-    // 抽屉是被父控件手工摆位的浮动面板：不参与布局，几何完全自己控制。
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
 
     auto *root = new QVBoxLayout(this);
-    // 顶部留 26px：把手画在 10..14，摘要行从 26 开始，
-    // 这样"把手 + 摘要行"都落在顶部 60px 的拖动带里（见 isInDragZone）。
-    root->setContentsMargins(20, 26, 20, 12);
-    root->setSpacing(10);
+    root->setContentsMargins(24, 16, 24, 8);
+    root->setSpacing(8);
 
-    // ---- 头部：双模式 ----
-    //
-    //   收起 / 贴折叠高度：一行三块摘要（节点+协议 | IP+地区+延迟 | 速度+折线）
-    //   其余档位          ：一整条大型 IP 信息栏
-    //
-    // 两页共用一个 QStackedWidget；右侧 m_actionHost 常驻最右，
-    // 「连接 / 断开」按钮实例始终复用，切模式时不重建。
     m_header = new QWidget(this);
     m_header->setObjectName(QStringLiteral("sheetHeader"));
 
@@ -176,104 +361,121 @@ void BottomSheet::setupUi()
     m_headerStack = new QStackedWidget(m_header);
     m_headerStack->setObjectName(QStringLiteral("sheetHeaderStack"));
 
-    // ---- 页 0：收起态一行三块（顺序固定，不允许换行 / 拆网格）----
+    // ---- Page 0: collapsed summary row ----
     m_summaryRow = new QWidget(m_headerStack);
     m_summaryRow->setObjectName(QStringLiteral("summaryRow"));
     auto *summaryLayout = new QHBoxLayout(m_summaryRow);
     summaryLayout->setContentsMargins(0, 0, 0, 0);
     summaryLayout->setSpacing(10);
 
-    // ---- ① 节点 + 协议（点击展开快捷切换）----
+    // Node block: flag + name + protocol tag + secondary meta line.
     m_nodeBlock = makeSummaryBlock(m_summaryRow, QStringLiteral("summaryNodeBlock"),
-                                   QStringLiteral("当前节点"));
-    m_nodeBlock->setMinimumWidth(160);
+                                   QStringLiteral("节点"));
+    m_nodeBlock->setMinimumWidth(180);
     m_nodeBlock->setCursor(Qt::PointingHandCursor);
     m_nodeBlock->setToolTip(QStringLiteral("点击展开节点快捷切换"));
     {
         auto *row = new QHBoxLayout;
         row->setContentsMargins(0, 0, 0, 0);
-        row->setSpacing(8);
+        row->setSpacing(6);
+
+        m_summaryFlag = new QLabel(m_nodeBlock);
+        m_summaryFlag->setObjectName(QStringLiteral("summaryFlag"));
+        m_summaryFlag->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
 
         m_summary = new QLabel(QStringLiteral("未选择节点"), m_nodeBlock);
-        // 保留 sheetSummary 这个名字：既有 QSS 与 GUI 测试都按它找。
         m_summary->setObjectName(QStringLiteral("sheetSummary"));
         m_summary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
+        // Kept for object-name compatibility; the protocol is part of the
+        // secondary meta line and must not wrap the row.
         m_protocol = new QLabel(QStringLiteral("—"), m_nodeBlock);
         m_protocol->setObjectName(QStringLiteral("sheetProtocol"));
         m_protocol->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        m_protocol->setVisible(false);
 
+        row->addWidget(m_summaryFlag, 0);
         row->addWidget(m_summary, 1);
         row->addWidget(m_protocol, 0);
         static_cast<QVBoxLayout *>(m_nodeBlock->layout())->addLayout(row);
-        // 多出来的高度留在底部：既保持收起态原样，也让各块内容行始终顶对齐
-        // （IP 栏模式下摘要行会被撑到 96px，行被拉伸会把三格文字拉歪）。
+
+        m_summaryMeta = new QLabel(QStringLiteral("—"), m_nodeBlock);
+        m_summaryMeta->setObjectName(QStringLiteral("sheetSummaryMeta"));
+        m_summaryMeta->setFont(monoDataFont(10));
+        QPalette metaPalette = m_summaryMeta->palette();
+        metaPalette.setColor(QPalette::WindowText, Theme::palette().textTertiary);
+        m_summaryMeta->setPalette(metaPalette);
+        m_summaryMeta->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        m_summaryMeta->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        static_cast<QVBoxLayout *>(m_nodeBlock->layout())->addWidget(m_summaryMeta);
         static_cast<QVBoxLayout *>(m_nodeBlock->layout())->addStretch(1);
     }
 
-    // ---- ② 连接 IP + 地区代码 + 延迟（两行）----
-    //   第一行：小标题「连接 IP」+ 地区代码 chip + 延迟
-    //   第二行：IP 值（等宽、可压缩，完整值放 tooltip）
+    // Exit block: state chip plus current exit endpoint and routing mode.
     m_ipBlock = makeSummaryBlock(m_summaryRow, QStringLiteral("summaryIpBlock"), QString());
-    m_ipBlock->setMinimumWidth(130);
+    m_ipBlock->setMinimumWidth(170);
     {
         auto *topRow = new QHBoxLayout;
         topRow->setContentsMargins(0, 0, 0, 0);
         topRow->setSpacing(6);
 
-        auto *ipCaption = new QLabel(QStringLiteral("连接 IP"), m_ipBlock);
-        ipCaption->setObjectName(QStringLiteral("summaryCaption"));
-        ipCaption->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        auto *caption = new QLabel(QStringLiteral("出口与路由"), m_ipBlock);
+        caption->setObjectName(QStringLiteral("summaryCaption"));
+        caption->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
-        m_regionCode = new QLabel(QStringLiteral("未连接"), m_ipBlock);
-        m_regionCode->setObjectName(QStringLiteral("regionCode"));
-        m_regionCode->setAlignment(Qt::AlignCenter);
-        m_regionCode->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        m_summaryStatus = new QLabel(QStringLiteral("未连接"), m_ipBlock);
+        m_summaryStatus->setObjectName(QStringLiteral("summaryStatus"));
+        m_summaryStatus->setProperty("connected", false);
+        m_summaryStatus->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
 
-        m_connectionLatency = new QLabel(QStringLiteral("—"), m_ipBlock);
-        m_connectionLatency->setObjectName(QStringLiteral("connectionLatency"));
-        m_connectionLatency->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
-
-        topRow->addWidget(ipCaption, 0);
-        topRow->addWidget(m_regionCode, 0);
+        topRow->addWidget(caption, 0);
         topRow->addStretch(1);
-        topRow->addWidget(m_connectionLatency, 0);
+        topRow->addWidget(m_summaryStatus, 0);
         static_cast<QVBoxLayout *>(m_ipBlock->layout())->addLayout(topRow);
 
         auto *valueRow = new QHBoxLayout;
         valueRow->setContentsMargins(0, 0, 0, 0);
-        valueRow->setSpacing(0);
+        valueRow->setSpacing(6);
 
         m_connectionIp = new QLabel(QStringLiteral("—"), m_ipBlock);
+        m_connectionIp->setFont(monoDataFont(11));
         m_connectionIp->setObjectName(QStringLiteral("connectionIp"));
-        // Ignored 让长 IP / IPv6 能被压缩而不是把地区 chip 顶出块外。
         m_connectionIp->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+        m_summaryRouting = new QLabel(QStringLiteral("规则分流"), m_ipBlock);
+        m_summaryRouting->setObjectName(QStringLiteral("summaryRouting"));
+        m_summaryRouting->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+
         valueRow->addWidget(m_connectionIp, 1);
+        valueRow->addWidget(m_summaryRouting, 0);
         static_cast<QVBoxLayout *>(m_ipBlock->layout())->addLayout(valueRow);
+
+        // Hidden compatibility label; latency is shown in the node meta line.
+        m_connectionLatency = new QLabel(QStringLiteral("—"), m_ipBlock);
+        m_connectionLatency->setObjectName(QStringLiteral("connectionLatency"));
+        m_connectionLatency->setVisible(false);
+
         static_cast<QVBoxLayout *>(m_ipBlock->layout())->addStretch(1);
     }
 
-    // ---- ③ 速度 + 折线图 ----
+    // Speed block: one-line rates plus a compact dual-series sparkline.
     m_speedBlock = makeSummaryBlock(m_summaryRow, QStringLiteral("summarySpeedBlock"),
-                                    QStringLiteral("速度"));
-    m_speedBlock->setMinimumWidth(120);
+                                    QStringLiteral("实时速率"));
+    m_speedBlock->setMinimumWidth(180);
     {
-        auto *row = new QHBoxLayout;
-        row->setContentsMargins(0, 0, 0, 0);
-        row->setSpacing(8);
-
         m_speed = new QLabel(QStringLiteral("—"), m_speedBlock);
+        m_speed->setFont(monoDataFont(10));
         m_speed->setObjectName(QStringLiteral("sheetSpeed"));
-        m_speed->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        m_speed->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
-        // 小折线图：数据源接好之后往里 pushSpeedSample() 即可，
-        // 界面不必再改一次布局（这正是"速度 (小折线图)"这一格的意义）。
         m_sparkline = new SpeedSparkline(m_speedBlock);
+        m_sparkline->setObjectName(QStringLiteral("speedSparkline"));
         m_sparkline->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        m_sparkline->setFixedHeight(20);
+        static_cast<SpeedSparkline *>(m_sparkline)->setDualSeries(true);
 
-        row->addWidget(m_speed, 0);
-        row->addWidget(m_sparkline, 1);
-        static_cast<QVBoxLayout *>(m_speedBlock->layout())->addLayout(row);
+        static_cast<QVBoxLayout *>(m_speedBlock->layout())->addWidget(m_speed);
+        static_cast<QVBoxLayout *>(m_speedBlock->layout())->addWidget(m_sparkline);
         static_cast<QVBoxLayout *>(m_speedBlock->layout())->addStretch(1);
     }
 
@@ -281,88 +483,144 @@ void BottomSheet::setupUi()
     summaryLayout->addWidget(m_ipBlock, 2);
     summaryLayout->addWidget(m_speedBlock, 2);
 
-    // ---- 页 1：大型 IP 信息栏 ----
-    // 整条可点（发 ipBarClicked），内部标签全部点穿到栏本身。
-    m_ipBar = new QWidget(m_headerStack);
+    // ---- Page 1: expanded banner ----
+    auto *ipBarCard = new M3::Card(M3::CardRole::SurfaceHigh, M3::Shape::Xl, m_headerStack);
+    m_ipBar = ipBarCard;
     m_ipBar->setObjectName(QStringLiteral("ipBar"));
-    m_ipBar->setAttribute(Qt::WA_StyledBackground, true);
-    m_ipBar->setAttribute(Qt::WA_Hover, true);
+    ipBarCard->setInteractive(true);
     m_ipBar->setCursor(Qt::PointingHandCursor);
     m_ipBar->setToolTip(QStringLiteral("点击查看 IP 详情"));
     {
         auto *barLayout = new QHBoxLayout(m_ipBar);
-        barLayout->setContentsMargins(16, 10, 16, 10);
-        barLayout->setSpacing(16);
+        barLayout->setContentsMargins(14, 8, 14, 8);
+        barLayout->setSpacing(12);
 
-        // 地区代码：视觉主体，字号由 QSS 后续放大（至少 28px）。
-        m_ipBarRegion = new QLabel(QStringLiteral("—"), m_ipBar);
-        m_ipBarRegion->setObjectName(QStringLiteral("ipBarRegion"));
-        m_ipBarRegion->setAlignment(Qt::AlignCenter);
-        m_ipBarRegion->setMinimumWidth(72);
-        m_ipBarRegion->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
-        barLayout->addWidget(m_ipBarRegion, 0);
-
-        // IP + 归属地整列居中在「地区代码」与「延迟」之间：
-        //   region → stretch → [IP / 归属地] → stretch → latency
-        // 两侧 stretch 等分剩余空间，长 IPv6 先把两侧留白吃掉，
-        // 而不是把右侧延迟挤出栏外（标签另有 minimumWidth 兜底）。
-        barLayout->addStretch(1);
+        m_ipBarRegion = new NodeBadge(m_ipBar);
+        m_ipBarRegion->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        barLayout->addWidget(m_ipBarRegion, 0, Qt::AlignVCenter);
 
         auto *textColumn = new QVBoxLayout;
         textColumn->setContentsMargins(0, 0, 0, 0);
-        textColumn->setSpacing(2);
+        textColumn->setSpacing(4);
 
-        m_ipBarIp = new QLabel(QStringLiteral("—"), m_ipBar);
-        m_ipBarIp->setObjectName(QStringLiteral("ipBarIp"));
-        m_ipBarIp->setAlignment(Qt::AlignCenter);
-        // Preferred + minimumWidth：优先按自然宽度居中，空间不足时可压缩到
-        // 140px（完整值在 tooltip 里），但不会塌成 0 把延迟顶出栏外。
-        m_ipBarIp->setMinimumWidth(140);
-        m_ipBarIp->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+        m_ipBarNode = new M3::ElidedLabel(QStringLiteral("未选择节点"), m_ipBar);
+        m_ipBarNode->setObjectName(QStringLiteral("ipBarNode"));
+        m_ipBarNode->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        m_ipBarNode->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
-        m_ipBarLocation = new QLabel(QStringLiteral("未连接"), m_ipBar);
-        m_ipBarLocation->setObjectName(QStringLiteral("ipBarLocation"));
-        m_ipBarLocation->setAlignment(Qt::AlignCenter);
-        m_ipBarLocation->setMinimumWidth(140);
-        m_ipBarLocation->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+        auto *metaRow = new QHBoxLayout;
+        metaRow->setContentsMargins(0, 0, 0, 0);
+        metaRow->setSpacing(6);
 
-        textColumn->addWidget(m_ipBarIp);
-        textColumn->addWidget(m_ipBarLocation);
-        barLayout->addLayout(textColumn, 0);
-        barLayout->addStretch(1);
+        m_ipBarProtocol = new M3::Badge(QString(), M3::Badge::Tone::Primary, m_ipBar);
+        m_ipBarProtocol->setObjectName(QStringLiteral("ipBarProtocol"));
+        m_ipBarProtocol->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+
+        auto makeSeparator = [this] {
+            auto *separator = new QLabel(QStringLiteral("·"), m_ipBar);
+            separator->setObjectName(QStringLiteral("ipBarSeparator"));
+            separator->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            return separator;
+        };
+
+        m_ipBarTransport = new QLabel(QStringLiteral("—"), m_ipBar);
+        m_ipBarTransport->setObjectName(QStringLiteral("ipBarTransport"));
+        m_ipBarTransport->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        m_ipBarTransport->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+
+        m_ipBarSecurity = new QLabel(QStringLiteral("—"), m_ipBar);
+        m_ipBarSecurity->setObjectName(QStringLiteral("ipBarSecurity"));
+        m_ipBarSecurity->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+        m_ipBarSecurity->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
         m_ipBarLatency = new QLabel(QStringLiteral("—"), m_ipBar);
         m_ipBarLatency->setObjectName(QStringLiteral("ipBarLatency"));
-        m_ipBarLatency->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_ipBarLatency->setAlignment(Qt::AlignCenter);
         m_ipBarLatency->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
-        barLayout->addWidget(m_ipBarLatency, 0);
+        m_ipBarLatency->setProperty("available", false);
+
+        metaRow->addWidget(m_ipBarProtocol, 0);
+        metaRow->addWidget(makeSeparator(), 0);
+        metaRow->addWidget(m_ipBarTransport, 0);
+        metaRow->addWidget(makeSeparator(), 0);
+        metaRow->addWidget(m_ipBarSecurity, 0);
+        metaRow->addWidget(makeSeparator(), 0);
+        metaRow->addWidget(m_ipBarLatency, 0);
+        metaRow->addStretch(1);
+
+        textColumn->addWidget(m_ipBarNode);
+        textColumn->addLayout(metaRow);
+        barLayout->addLayout(textColumn, 1);
+
+        m_ipBarTestButton = new M3::PillButton(QString(), m_ipBar);
+        m_ipBarTestButton->setObjectName(QStringLiteral("ipBarTestButton"));
+        m_ipBarTestButton->setButtonSize(M3::ButtonSize::Small);
+        m_ipBarTestButton->setVariant(M3::ButtonVariant::Tonal);
+        m_ipBarTestButton->setIconOnly(true);
+        m_ipBarTestButton->setLeadingIcon(QStringLiteral(":/icons/signal.svg"), 16);
+        m_ipBarTestButton->setFixedSize(34, 34);
+        m_ipBarTestButton->setToolTip(QStringLiteral("测速当前节点"));
+        connect(m_ipBarTestButton, &QPushButton::clicked, this,
+                &BottomSheet::ipBarLatencyTestRequested);
+        barLayout->addWidget(m_ipBarTestButton, 0, Qt::AlignVCenter);
+
+        m_ipBarSwitchButton = new M3::PillButton(QString(), m_ipBar);
+        m_ipBarSwitchButton->setObjectName(QStringLiteral("ipBarSwitchButton"));
+        m_ipBarSwitchButton->setButtonSize(M3::ButtonSize::Small);
+        m_ipBarSwitchButton->setVariant(M3::ButtonVariant::Text);
+        m_ipBarSwitchButton->setIconOnly(true);
+        m_ipBarSwitchButton->setLeadingIcon(QStringLiteral(":/icons/layers.svg"), 16);
+        m_ipBarSwitchButton->setFixedSize(34, 34);
+        m_ipBarSwitchButton->setToolTip(QStringLiteral("打开节点页切换节点"));
+        connect(m_ipBarSwitchButton, &QPushButton::clicked, this,
+                &BottomSheet::switchNodeRequested);
+        barLayout->addWidget(m_ipBarSwitchButton, 0, Qt::AlignVCenter);
     }
 
-    // ---- ④ 连接 / 断开（按钮容器，由 MainWindow 塞同一个按钮）----
+    m_collapseButton = new M3::PillButton(QString(), m_header);
+    m_collapseButton->setObjectName(QStringLiteral("sheetCollapseButton"));
+    m_collapseButton->setButtonSize(M3::ButtonSize::Small);
+    m_collapseButton->setVariant(M3::ButtonVariant::Tonal);
+    m_collapseButton->setIconOnly(true);
+    m_collapseButton->setLeadingIcon(QStringLiteral(":/icons/chevron-down.svg"), 18);
+    m_collapseButton->setFixedSize(34, 34);
+    m_collapseButton->setToolTip(QStringLiteral("收起抽屉"));
+    m_collapseButton->setVisible(false);
+    connect(m_collapseButton, &QPushButton::clicked, this, [this] {
+        setSnap(Snap::Collapsed, /*animate=*/true);
+    });
+
     m_actionHost = new QWidget(m_header);
     m_actionHost->setObjectName(QStringLiteral("sheetActions"));
     m_actionHost->setAttribute(Qt::WA_StyledBackground, true);
-    m_actionHost->setMinimumWidth(116);
+    m_actionHost->setMinimumWidth(156);
+    m_actionHost->setFixedHeight(64);
     auto *actionLayout = new QHBoxLayout(m_actionHost);
-    actionLayout->setContentsMargins(8, 8, 8, 8);
+    actionLayout->setContentsMargins(4, 4, 4, 4);
     actionLayout->setSpacing(0);
     actionLayout->setAlignment(Qt::AlignCenter);
 
-    // 标签一律"点穿"到块 / 栏上：块自己处理拖动 / 点击，标签不该截住事件。
-    for (QLabel *label : {m_summary, m_protocol, m_connectionIp, m_regionCode,
-                          m_connectionLatency, m_speed, m_ipBarRegion, m_ipBarIp,
-                          m_ipBarLocation, m_ipBarLatency})
+    for (QLabel *label : {m_summary, m_summaryMeta, m_summaryFlag, m_protocol,
+                          m_summaryStatus, m_summaryRouting, m_connectionIp,
+                          m_connectionLatency, m_speed, m_ipBarNode, m_ipBarLatency})
         label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
 
     m_headerStack->addWidget(m_summaryRow);
     m_headerStack->addWidget(m_ipBar);
     headerRow->addWidget(m_headerStack, 1);
     headerRow->addWidget(m_actionHost, 0);
+    headerRow->addWidget(m_collapseButton, 0, Qt::AlignTop);
+    headerRow->setAlignment(m_actionHost, Qt::AlignVCenter);
     root->addWidget(m_header);
 
-    // 摘要行 / 四块都在顶部拖动带里：事件过滤负责把拖动转给抽屉，
-    // 同时在"没有移动"的抬起里识别节点块 / IP 块点击。
-    // IP 栏有自己的一套点击判定（见 eventFilter），不参与拖动。
+    m_controlHost = new QWidget(this);
+    m_controlHost->setObjectName(QStringLiteral("sheetDockControls"));
+    m_controlHost->setFixedHeight(kControlStripHeight);
+    auto *controlLayout = new QHBoxLayout(m_controlHost);
+    controlLayout->setContentsMargins(0, 0, 0, 0);
+    controlLayout->setSpacing(8);
+    root->addWidget(m_controlHost);
+
     m_header->installEventFilter(this);
     m_headerStack->installEventFilter(this);
     m_summaryRow->installEventFilter(this);
@@ -371,7 +629,6 @@ void BottomSheet::setupUi()
     for (QWidget *block : {m_nodeBlock, m_ipBlock, m_speedBlock})
         block->installEventFilter(this);
 
-    // ---- 内容区（两页：概览 / 节点快捷切换）----
     m_stack = new QStackedWidget(this);
     m_stack->setObjectName(QStringLiteral("sheetStack"));
     root->addWidget(m_stack, 1);
@@ -380,18 +637,277 @@ void BottomSheet::setupUi()
     syncHeaderMode();
 }
 
+QWidget *BottomSheet::createOverviewPage()
+{
+    auto *page = new QWidget;
+    page->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 4, 0, 0);
+    layout->setSpacing(12);
+
+    // Retained for compatibility with existing UI tests; the node name lives
+    // in the banner and summary row.
+    auto *profileName = new QLabel(QStringLiteral("未选择节点"), page);
+    profileName->setObjectName(QStringLiteral("profileName"));
+    profileName->setVisible(false);
+    layout->addWidget(profileName);
+
+    auto *grid = new QGridLayout;
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(12);
+    grid->setColumnStretch(0, 1);
+    grid->setColumnStretch(1, 1);
+
+    // ---- Top-left: link and security parameters ----
+    auto *linkCard = makeInfoCard(QStringLiteral("infoCardLink"),
+                                  QStringLiteral("节点链路与安全参数"), page);
+    auto *linkLayout = static_cast<QVBoxLayout *>(linkCard->layout());
+    auto *linkGrid = new QGridLayout;
+    linkGrid->setHorizontalSpacing(10);
+    linkGrid->setVerticalSpacing(4);
+    linkGrid->setColumnStretch(1, 1);
+    linkGrid->setColumnStretch(3, 1);
+
+    auto addLinkField = [linkCard, linkGrid](int row, int column, const QString &caption,
+                                             const QString &objectName) {
+        auto *captionLabel = makeFieldCaption(caption, linkCard);
+        auto *valueLabel = makeFieldValue(objectName, linkCard);
+        linkGrid->addWidget(captionLabel, row, column * 2, Qt::AlignLeft | Qt::AlignVCenter);
+        linkGrid->addWidget(valueLabel, row, column * 2 + 1);
+        return valueLabel;
+    };
+
+    auto *serverCaption = makeFieldCaption(QStringLiteral("服务器"), linkCard);
+    auto *serverBox = new QWidget(linkCard);
+    auto *serverRow = new QHBoxLayout(serverBox);
+    serverRow->setContentsMargins(0, 0, 0, 0);
+    serverRow->setSpacing(2);
+    m_cardLinkServer = makeFieldValue(QStringLiteral("cardLinkServer"), serverBox);
+    m_cardLinkServer->setCursor(Qt::PointingHandCursor);
+    m_cardLinkServer->setToolTip(QStringLiteral("点击切换掩码，右侧按钮复制完整地址"));
+    m_cardLinkServer->installEventFilter(this);
+    auto *copyServer = makeIconButton(QStringLiteral("cardCopyServer"), QStringLiteral(":/icons/copy.svg"),
+                                      QStringLiteral("复制服务器地址"), serverBox);
+    connect(copyServer, &QPushButton::clicked, this, [this] {
+        if (m_serverFull.isEmpty())
+            return;
+        QGuiApplication::clipboard()->setText(m_serverFull);
+        emit copied(QStringLiteral("服务器地址"));
+    });
+    serverRow->addWidget(m_cardLinkServer, 1);
+    serverRow->addWidget(copyServer, 0);
+    linkGrid->addWidget(serverCaption, 0, 0, Qt::AlignLeft | Qt::AlignVCenter);
+    linkGrid->addWidget(serverBox, 0, 1);
+
+    auto *portCaption = makeFieldCaption(QStringLiteral("端口"), linkCard);
+    m_cardLinkPort = makeFieldValue(QStringLiteral("cardLinkPort"), linkCard);
+    linkGrid->addWidget(portCaption, 0, 2, Qt::AlignLeft | Qt::AlignVCenter);
+    linkGrid->addWidget(m_cardLinkPort, 0, 3);
+
+    m_cardLinkFlow = addLinkField(1, 0, QStringLiteral("流控"), QStringLiteral("cardLinkFlow"));
+    m_cardLinkFingerprint = addLinkField(1, 1, QStringLiteral("指纹"),
+                                         QStringLiteral("cardLinkFingerprint"));
+    m_cardLinkSni = addLinkField(2, 0, QStringLiteral("SNI"), QStringLiteral("cardLinkSni"));
+    m_cardLinkPath = addLinkField(2, 1, QStringLiteral("传输路径"),
+                                  QStringLiteral("cardLinkPath"));
+    m_cardLinkHost = addLinkField(3, 0, QStringLiteral("Host"), QStringLiteral("cardLinkHost"));
+    m_cardLinkMux = addLinkField(3, 1, QStringLiteral("Mux"), QStringLiteral("cardLinkMux"));
+    m_cardLinkTls = addLinkField(4, 0, QStringLiteral("安全策略"),
+                                 QStringLiteral("cardLinkTls"));
+    linkGrid->addWidget(m_cardLinkTls, 4, 1, 1, 3);
+    linkLayout->addLayout(linkGrid);
+    linkLayout->addStretch(1);
+
+    // ---- Top-right: exit network and routing ----
+    auto *routingCard = makeInfoCard(QStringLiteral("infoCardRouting"),
+                                     QStringLiteral("出口网络与路由分流"), page);
+    auto *routingLayout = static_cast<QVBoxLayout *>(routingCard->layout());
+
+    auto *exitRow = new QHBoxLayout;
+    exitRow->setSpacing(6);
+    auto *exitCaption = makeFieldCaption(QStringLiteral("出口 IP"), routingCard);
+    m_cardExitIp = makeFieldValue(QStringLiteral("cardExitIp"), routingCard);
+    m_cardExitIp->setFont(monoDataFont(12));
+    auto *refreshExit = makeIconButton(QStringLiteral("cardExitRefresh"),
+                                       QStringLiteral(":/icons/refresh.svg"),
+                                       QStringLiteral("重新探测出口 IP"), routingCard);
+    connect(refreshExit, &QPushButton::clicked, this, &BottomSheet::exitIpRefreshRequested);
+    exitRow->addWidget(exitCaption, 0);
+    exitRow->addWidget(m_cardExitIp, 1);
+    exitRow->addWidget(refreshExit, 0);
+    routingLayout->addLayout(exitRow);
+
+    auto *locationRow = new QHBoxLayout;
+    locationRow->setSpacing(6);
+    m_cardExitLocation = makeFieldValue(QStringLiteral("cardExitLocation"), routingCard);
+    m_cardExitMethod = new QLabel(QStringLiteral("定位：—"), routingCard);
+    m_cardExitMethod->setObjectName(QStringLiteral("cardExitMethod"));
+    m_cardExitMethod->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    locationRow->addWidget(m_cardExitLocation, 1);
+    locationRow->addWidget(m_cardExitMethod, 0);
+    routingLayout->addLayout(locationRow);
+
+    m_cardRoutingControl = new M3::SegmentedControl(routingCard);
+    m_cardRoutingControl->setObjectName(QStringLiteral("sheetRoutingControl"));
+    m_cardRoutingControl->addOption(QStringLiteral("规则分流"));
+    m_cardRoutingControl->addOption(QStringLiteral("全局代理"));
+    m_cardRoutingControl->addOption(QStringLiteral("全局直连"));
+    m_cardRoutingControl->setCurrentIndex(qBound(0, 0, 2));
+    connect(m_cardRoutingControl, &M3::SegmentedControl::currentChanged, this,
+            [this](int mode) { emit routingModeChangeRequested(mode); });
+    routingLayout->addWidget(m_cardRoutingControl, 0, Qt::AlignLeft);
+    routingLayout->addStretch(1);
+
+    // ---- Bottom-left: live rate and traffic ----
+    auto *speedCard = makeInfoCard(QStringLiteral("infoCardSpeed"),
+                                   QStringLiteral("实时速率与流量监控"), page);
+    auto *speedLayout = static_cast<QVBoxLayout *>(speedCard->layout());
+    auto *speedMetrics = new QHBoxLayout;
+    speedMetrics->setSpacing(18);
+    speedMetrics->addWidget(makeMetric(QStringLiteral("↓ 下行速率"),
+                                       QStringLiteral("cardSpeedDown"),
+                                       &m_cardSpeedDown, speedCard));
+    speedMetrics->addWidget(makeMetric(QStringLiteral("↑ 上行速率"),
+                                       QStringLiteral("cardSpeedUp"),
+                                       &m_cardSpeedUp, speedCard));
+
+    auto *peakColumn = new QWidget(speedCard);
+    auto *peakLayout = new QVBoxLayout(peakColumn);
+    peakLayout->setContentsMargins(0, 0, 0, 0);
+    peakLayout->setSpacing(0);
+    auto *peakCaption = new QLabel(QStringLiteral("本轮峰值"), peakColumn);
+    peakCaption->setObjectName(QStringLiteral("cardSpeedCaption"));
+    m_cardSpeedPeak = new QLabel(QStringLiteral("—"), peakColumn);
+    m_cardSpeedPeak->setObjectName(QStringLiteral("cardSpeedPeak"));
+    auto *totalCaption = new QLabel(QStringLiteral("累计流量"), peakColumn);
+    totalCaption->setObjectName(QStringLiteral("cardSpeedCaption"));
+    m_cardSpeedTotal = new QLabel(QStringLiteral("—"), peakColumn);
+    m_cardSpeedTotal->setObjectName(QStringLiteral("cardSpeedTotal"));
+    peakLayout->addWidget(peakCaption);
+    peakLayout->addWidget(m_cardSpeedPeak);
+    peakLayout->addWidget(totalCaption);
+    peakLayout->addWidget(m_cardSpeedTotal);
+    speedMetrics->addWidget(peakColumn);
+    speedMetrics->addStretch(1);
+    speedLayout->addLayout(speedMetrics);
+    for (QLabel *metric : {m_cardSpeedDown, m_cardSpeedUp, m_cardSpeedPeak, m_cardSpeedTotal}) {
+        if (metric)
+            metric->setFont(monoDataFont(13));
+    }
+
+    m_cardSpeedSparkline = new SpeedSparkline(speedCard);
+    m_cardSpeedSparkline->setObjectName(QStringLiteral("cardSpeedSparkline"));
+    m_cardSpeedSparkline->setMinimumHeight(56);
+    m_cardSpeedSparkline->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    m_cardSpeedSparkline->setDualSeries(true);
+    m_cardSpeedSparkline->setGridVisible(true);
+    m_cardSpeedSparkline->setSampleCapacity(60);
+    m_cardSpeedSparkline->setAccentColor(QColor(0x4C, 0x8D, 0xF6));
+    speedLayout->addWidget(m_cardSpeedSparkline, 1);
+
+    // ---- Bottom-right: local inbound and runtime diagnostics ----
+    auto *localCard = makeInfoCard(QStringLiteral("infoCardLocal"),
+                                   QStringLiteral("本地入站与运行诊断"), page);
+    auto *localLayout = static_cast<QVBoxLayout *>(localCard->layout());
+
+    auto *inboundRow = new QHBoxLayout;
+    inboundRow->setSpacing(4);
+    m_cardSocks = new QLabel(QStringLiteral("SOCKS5 127.0.0.1:10808"), localCard);
+    m_cardSocks->setObjectName(QStringLiteral("cardInboundSocks"));
+    m_cardSocks->setFont(monoDataFont(10));
+    m_cardSocks->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *copySocks = makeIconButton(QStringLiteral("cardCopySocks"),
+                                     QStringLiteral(":/icons/copy.svg"),
+                                     QStringLiteral("复制 SOCKS5 地址"), localCard);
+    connect(copySocks, &QPushButton::clicked, this, [this] {
+        const QString endpoint = m_cardSocks->text().section(QLatin1Char(' '), -1);
+        QGuiApplication::clipboard()->setText(endpoint);
+        emit copied(QStringLiteral("SOCKS5 地址"));
+    });
+    m_cardHttp = new QLabel(QStringLiteral("HTTP 127.0.0.1:10809"), localCard);
+    m_cardHttp->setObjectName(QStringLiteral("cardInboundHttp"));
+    m_cardHttp->setFont(monoDataFont(10));
+    m_cardHttp->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *copyHttp = makeIconButton(QStringLiteral("cardCopyHttp"),
+                                    QStringLiteral(":/icons/copy.svg"),
+                                    QStringLiteral("复制 HTTP 地址"), localCard);
+    connect(copyHttp, &QPushButton::clicked, this, [this] {
+        const QString endpoint = m_cardHttp->text().section(QLatin1Char(' '), -1);
+        QGuiApplication::clipboard()->setText(endpoint);
+        emit copied(QStringLiteral("HTTP 地址"));
+    });
+    m_cardListenScope = new QLabel(QStringLiteral("仅本机"), localCard);
+    m_cardListenScope->setObjectName(QStringLiteral("cardListenScope"));
+    m_cardListenScope->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+
+    inboundRow->addWidget(m_cardSocks, 0);
+    inboundRow->addWidget(copySocks, 0);
+    inboundRow->addSpacing(8);
+    inboundRow->addWidget(m_cardHttp, 0);
+    inboundRow->addWidget(copyHttp, 0);
+    inboundRow->addStretch(1);
+    inboundRow->addWidget(m_cardListenScope, 0);
+    localLayout->addLayout(inboundRow);
+
+    auto *coreRow = new QHBoxLayout;
+    coreRow->setSpacing(6);
+    m_cardCore = new M3::ElidedLabel(QStringLiteral("核心：未检测到"), localCard);
+    m_cardCore->setObjectName(QStringLiteral("cardCorePath"));
+    m_cardCore->setFont(monoDataFont(10));
+    m_cardCoreRuntime = new QLabel(QStringLiteral("PID — · —"), localCard);
+    m_cardCoreRuntime->setObjectName(QStringLiteral("cardCoreRuntime"));
+    m_cardCoreRuntime->setFont(monoDataFont(10));
+    m_cardCoreRuntime->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    m_cardProxyState = new QLabel(QStringLiteral("系统代理：未接管"), localCard);
+    m_cardProxyState->setObjectName(QStringLiteral("cardProxyState"));
+    m_cardProxyState->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    coreRow->addWidget(m_cardCore, 1);
+    coreRow->addWidget(m_cardCoreRuntime, 0);
+    coreRow->addSpacing(6);
+    coreRow->addWidget(m_cardProxyState, 0);
+    localLayout->addLayout(coreRow);
+
+    auto *actionRow = new QHBoxLayout;
+    actionRow->setSpacing(8);
+    auto *copyEnv = new M3::PillButton(QStringLiteral("复制终端代理命令"), localCard);
+    copyEnv->setObjectName(QStringLiteral("cardCopyTerminalProxy"));
+    copyEnv->setButtonSize(M3::ButtonSize::Small);
+    copyEnv->setVariant(M3::ButtonVariant::Outlined);
+    copyEnv->setLeadingIcon(QStringLiteral(":/icons/terminal.svg"), 14);
+    connect(copyEnv, &QPushButton::clicked, this, [this] {
+        QGuiApplication::clipboard()->setText(m_terminalProxyCommand);
+        emit copied(QStringLiteral("终端代理命令"));
+    });
+    auto *viewConfig = new M3::PillButton(QStringLiteral("查看配置"), localCard);
+    viewConfig->setObjectName(QStringLiteral("cardViewConfig"));
+    viewConfig->setButtonSize(M3::ButtonSize::Small);
+    viewConfig->setVariant(M3::ButtonVariant::Text);
+    viewConfig->setLeadingIcon(QStringLiteral(":/icons/database.svg"), 14);
+    connect(viewConfig, &QPushButton::clicked, this, &BottomSheet::configPreviewRequested);
+    actionRow->addWidget(copyEnv, 0);
+    actionRow->addWidget(viewConfig, 0);
+    actionRow->addStretch(1);
+    localLayout->addLayout(actionRow);
+
+    grid->addWidget(linkCard, 0, 0);
+    grid->addWidget(routingCard, 0, 1);
+    grid->addWidget(speedCard, 1, 0);
+    grid->addWidget(localCard, 1, 1);
+    grid->setRowStretch(0, 1);
+    grid->setRowStretch(1, 1);
+    layout->addLayout(grid, 1);
+
+    return page;
+}
+
 void BottomSheet::setContentWidget(QWidget *widget)
 {
     if (!widget)
         return;
     m_stack->addWidget(widget);
 
-    // 记下内容区的真实高度：展开档据此定高（见 heightForSnap 的说明）。
-    //
-    // 为什么用 QueuedConnection 而不是直接读 sizeHint：
-    //   刚 addWidget 时布局还没跑，sizeHint 是 0 或极小值。排队到事件循环
-    //   第一轮之后读才是真值（与 MapPane::setTopCard 处理同一类时序问题的
-    //   做法一致）。
+    // Measure the real content height after the first layout pass. Reading
+    // sizeHint() immediately after addWidget() returns a stale value.
     QMetaObject::invokeMethod(this, [this] {
         refreshContentHeight();
     }, Qt::QueuedConnection);
@@ -401,14 +917,10 @@ void BottomSheet::refreshContentHeight()
 {
     if (m_stack == nullptr)
         return;
-    // 用 sizeHint 而不是 geometry().height()：后者要求控件当前可见且已布局，
-    // 而展开档定高恰恰发生在它可见之前（heightForSnap 是"打算长多高"）。
     const int h = m_stack->sizeHint().height();
     if (h <= 0 || h == m_contentHeight)
         return;
     m_contentHeight = h;
-    // 内容高度变了 → 展开档/半开档的目标高度也变 → 若当前正停在那两档，跟着调。
-    // 不打断收起档（它与内容高度无关）。
     if ((m_snap == Snap::Expanded || m_snap == Snap::Half) && !m_dragging
         && m_animation->state() != QAbstractAnimation::Running) {
         applyPixelHeight(heightForSnap(m_snap));
@@ -417,8 +929,22 @@ void BottomSheet::refreshContentHeight()
 
 void BottomSheet::setContentIndex(int index)
 {
-    if (index >= 0 && index < m_stack->count())
-        m_stack->setCurrentIndex(index);
+    if (index < 0 || index >= m_stack->count())
+        return;
+    const int previous = m_stack->currentIndex();
+    m_stack->setCurrentIndex(index);
+    if (previous != index) {
+        fadeInContent();
+        QMetaObject::invokeMethod(this, [this] {
+            if (!m_stack || m_dragging)
+                return;
+            m_contentHeight = qMax(0, m_stack->sizeHint().height());
+            if (m_snap != Snap::Collapsed
+                && m_animation->state() != QAbstractAnimation::Running) {
+                applyPixelHeight(heightForSnap(m_snap));
+            }
+        }, Qt::QueuedConnection);
+    }
 }
 
 int BottomSheet::contentCount() const
@@ -432,12 +958,46 @@ void BottomSheet::setSummaryText(const QString &text)
         m_summary->setText(text);
 }
 
+void BottomSheet::setSummaryDetail(const QString &text)
+{
+    if (m_summaryMeta)
+        m_summaryMeta->setText(text.isEmpty() ? QStringLiteral("—") : text);
+}
+
 void BottomSheet::setProtocolText(const QString &protocol)
 {
-    if (!m_protocol)
-        return;
-    // 空串按 "—" 显示：没选节点时留一片空白会让人以为界面没加载完。
-    m_protocol->setText(protocol.trimmed().isEmpty() ? QStringLiteral("—") : protocol);
+    if (m_protocol)
+        m_protocol->setText(protocol.trimmed());
+}
+
+void BottomSheet::setSummaryRegion(const QString &regionCode)
+{
+    if (m_summaryFlag)
+        m_summaryFlag->setText(countryFlag(regionCode));
+    if (m_ipBarRegion)
+        m_ipBarRegion->setRegion(regionCode);
+}
+
+void BottomSheet::setSummaryExitInfo(const QString &ipOrEndpoint, const QString &routingMode,
+                                     bool connected)
+{
+    if (m_connectionIp) {
+        const QString shown = orDash(ipOrEndpoint);
+        m_connectionIp->setText(shown);
+        m_connectionIp->setToolTip(shown);
+    }
+    if (m_summaryStatus) {
+        m_summaryStatus->setText(connected ? QStringLiteral("已连接")
+                                           : QStringLiteral("未连接"));
+        if (m_summaryStatus->property("connected").toBool() != connected) {
+            m_summaryStatus->setProperty("connected", connected);
+            m_summaryStatus->style()->unpolish(m_summaryStatus);
+            m_summaryStatus->style()->polish(m_summaryStatus);
+        }
+    }
+    if (m_summaryRouting)
+        m_summaryRouting->setText(routingMode.isEmpty() ? QStringLiteral("规则分流")
+                                                        : routingMode);
 }
 
 void BottomSheet::setConnectionInfo(const QString &ip, const QString &regionCode)
@@ -449,31 +1009,7 @@ void BottomSheet::setConnectionInfo(const QString &ip, const QString &regionCode
                                        ? QStringLiteral("尚未获得连接 IP")
                                        : QStringLiteral("当前连接使用的 IP：%1").arg(ip));
     }
-    const QString shownRegion = regionCode.trimmed().isEmpty()
-                                    ? QStringLiteral("—")
-                                    : regionCode.trimmed().toUpper();
-    if (m_regionCode) {
-        m_regionCode->setText(shownRegion);
-    }
-    // 大型 IP 栏同步同一份数据（完整归属地交给 setIpBarData 覆盖）。
-    if (m_ipBarIp) {
-        m_ipBarIp->setText(shownIp);
-        m_ipBarIp->setToolTip(shownIp == QStringLiteral("—") ? QStringLiteral("尚未获得连接 IP")
-                                                             : QStringLiteral("当前连接 IP：%1").arg(shownIp));
-    }
-    if (m_ipBarRegion)
-        m_ipBarRegion->setText(shownRegion);
-    if (m_ipBarLocation) {
-        // setConnectionInfo 只拿到地区代码：在没有更完整的归属地之前，
-        // 用它兜底，避免出现「IP 已显示、下面却写着未连接」的矛盾。
-        const QString current = m_ipBarLocation->text();
-        if (current.isEmpty() || current == QStringLiteral("未连接")
-            || current == QStringLiteral("—")) {
-            m_ipBarLocation->setText(shownRegion == QStringLiteral("—")
-                                         ? QStringLiteral("未连接")
-                                         : shownRegion);
-        }
-    }
+    setSummaryRegion(regionCode);
 }
 
 void BottomSheet::clearConnectionInfo()
@@ -482,21 +1018,28 @@ void BottomSheet::clearConnectionInfo()
         m_connectionIp->setText(QStringLiteral("—"));
         m_connectionIp->setToolTip(QStringLiteral("未连接"));
     }
-    if (m_regionCode)
-        m_regionCode->setText(QStringLiteral("未连接"));
-    // 断开后延迟也失效，不能让上一个节点的读数留在那里。
-    if (m_connectionLatency)
-        m_connectionLatency->setText(QStringLiteral("—"));
-    if (m_ipBarRegion)
-        m_ipBarRegion->setText(QStringLiteral("—"));
-    if (m_ipBarIp) {
-        m_ipBarIp->setText(QStringLiteral("—"));
-        m_ipBarIp->setToolTip(QStringLiteral("未连接"));
+    if (m_summaryStatus) {
+        m_summaryStatus->setText(QStringLiteral("未连接"));
+        m_summaryStatus->setProperty("connected", false);
+        m_summaryStatus->style()->unpolish(m_summaryStatus);
+        m_summaryStatus->style()->polish(m_summaryStatus);
     }
-    if (m_ipBarLocation)
-        m_ipBarLocation->setText(QStringLiteral("未连接"));
-    if (m_ipBarLatency)
+    if (m_connectionLatency) {
+        m_connectionLatency->setText(QStringLiteral("—"));
+        m_connectionLatency->setVisible(false);
+    }
+    if (m_ipBarRegion)
+        m_ipBarRegion->setRegion(QString());
+    if (m_ipBarLatency) {
         m_ipBarLatency->setText(QStringLiteral("—"));
+        m_ipBarLatency->setProperty("available", false);
+        m_ipBarLatency->style()->unpolish(m_ipBarLatency);
+        m_ipBarLatency->style()->polish(m_ipBarLatency);
+    }
+    if (m_cardExitIp)
+        m_cardExitIp->setText(QStringLiteral("本地直连"));
+    if (m_cardExitLocation)
+        m_cardExitLocation->setText(QStringLiteral("—"));
 }
 
 void BottomSheet::setLatencyText(const QString &text)
@@ -504,8 +1047,13 @@ void BottomSheet::setLatencyText(const QString &text)
     const QString shown = text.trimmed().isEmpty() ? QStringLiteral("—") : text.trimmed();
     if (m_connectionLatency)
         m_connectionLatency->setText(shown);
-    if (m_ipBarLatency)
+    if (m_ipBarLatency) {
+        const bool available = shown != QStringLiteral("—");
         m_ipBarLatency->setText(shown);
+        m_ipBarLatency->setProperty("available", available);
+        m_ipBarLatency->style()->unpolish(m_ipBarLatency);
+        m_ipBarLatency->style()->polish(m_ipBarLatency);
+    }
     if (m_detailLatency)
         m_detailLatency->setText(shown);
 }
@@ -513,62 +1061,210 @@ void BottomSheet::setLatencyText(const QString &text)
 void BottomSheet::setIpBarData(const QString &regionCode, const QString &ip,
                                const QString &location, const QString &latency)
 {
-    if (m_ipBarRegion) {
-        m_ipBarRegion->setText(regionCode.trimmed().isEmpty()
-                                   ? QStringLiteral("—")
-                                   : regionCode.trimmed().toUpper());
+    if (m_ipBarRegion)
+        m_ipBarRegion->setRegion(regionCode);
+    setSummaryRegion(regionCode);
+    setLatencyText(latency);
+    setExitInfo(ip, location, m_cardExitMethod ? m_cardExitMethod->text() : QString());
+}
+
+void BottomSheet::setOverviewNode(const QString &name, const QString &protocol)
+{
+    if (m_ipBarNode)
+        m_ipBarNode->setText(name.trimmed().isEmpty() ? QStringLiteral("未选择节点")
+                                                       : name.trimmed());
+    if (m_ipBarProtocol) {
+        const QString shown = protocol.trimmed().toUpper();
+        m_ipBarProtocol->setText(shown);
+        m_ipBarProtocol->setVisible(!shown.isEmpty());
     }
-    if (m_ipBarIp) {
-        const QString shownIp = ip.trimmed().isEmpty() ? QStringLiteral("—") : ip;
-        m_ipBarIp->setText(shownIp);
-        m_ipBarIp->setToolTip(shownIp == QStringLiteral("—")
-                                  ? QStringLiteral("尚未获得连接 IP")
-                                  : QStringLiteral("当前连接 IP：%1").arg(shownIp));
+}
+
+void BottomSheet::setOverviewTransport(const QString &transport)
+{
+    if (m_ipBarTransport)
+        m_ipBarTransport->setText(orDash(transport));
+}
+
+void BottomSheet::setOverviewSecurity(const QString &security)
+{
+    if (m_ipBarSecurity)
+        m_ipBarSecurity->setText(orDash(security));
+}
+
+void BottomSheet::setConnectionPhase(int phase)
+{
+    if (m_ipBarRegion)
+        m_ipBarRegion->setPhase(phase);
+}
+
+void BottomSheet::setLinkDetails(const QString &server, const QString &port, const QString &flow,
+                                 const QString &fingerprint, const QString &sni,
+                                 const QString &path, const QString &host, bool mux,
+                                 bool allowInsecure)
+{
+    m_serverFull = server.trimmed();
+    m_serverMasked = m_serverFull;
+    if (m_serverFull.size() > 8) {
+        const int keep = qMax(3, m_serverFull.size() / 3);
+        m_serverMasked = m_serverFull.left(keep) + QStringLiteral("***")
+                         + m_serverFull.right(keep);
     }
-    if (m_ipBarLocation) {
-        const QString shownLocation = location.trimmed().isEmpty() ? QStringLiteral("未连接")
-                                                                  : location;
-        m_ipBarLocation->setText(shownLocation);
-        // 居中后长归属地可能被压缩：完整值始终可在 tooltip 里读到。
-        m_ipBarLocation->setToolTip(shownLocation);
+    if (m_cardLinkServer) {
+        m_cardLinkServer->setText(m_serverMaskedState ? m_serverMasked : m_serverFull);
+        m_cardLinkServer->setToolTip(m_serverFull);
     }
-    if (m_ipBarLatency) {
-        m_ipBarLatency->setText(latency.trimmed().isEmpty() ? QStringLiteral("—")
-                                                            : latency.trimmed());
+    if (m_cardLinkPort)
+        m_cardLinkPort->setText(orDash(port));
+    if (m_cardLinkFlow)
+        m_cardLinkFlow->setText(orDash(flow));
+    if (m_cardLinkFingerprint)
+        m_cardLinkFingerprint->setText(orDash(fingerprint));
+    if (m_cardLinkSni)
+        m_cardLinkSni->setText(orDash(sni));
+    if (m_cardLinkPath)
+        m_cardLinkPath->setText(orDash(path));
+    if (m_cardLinkHost)
+        m_cardLinkHost->setText(orDash(host));
+    if (m_cardLinkMux)
+        m_cardLinkMux->setText(mux ? QStringLiteral("开启") : QStringLiteral("关闭"));
+    if (m_cardLinkTls)
+        m_cardLinkTls->setText(allowInsecure ? QStringLiteral("允许不安全（allowInsecure）")
+                                             : QStringLiteral("严格校验（allowInsecure 关）"));
+}
+
+void BottomSheet::setExitInfo(const QString &ip, const QString &location,
+                              const QString &method)
+{
+    if (m_cardExitIp) {
+        const QString shown = (ip.trimmed().isEmpty() || ip.trimmed() == QStringLiteral("—"))
+                                  ? QStringLiteral("本地直连")
+                                  : ip.trimmed();
+        m_cardExitIp->setText(shown);
+        m_cardExitIp->setToolTip(shown);
     }
+    if (m_cardExitLocation) {
+        const QString shown = (location.trimmed().isEmpty()
+                               || location.trimmed() == QStringLiteral("本地直连"))
+                                  ? QStringLiteral("—")
+                                  : location.trimmed();
+        m_cardExitLocation->setText(shown);
+        m_cardExitLocation->setToolTip(shown);
+    }
+    if (m_cardExitMethod) {
+        QString methodText = method.trimmed();
+        if (methodText.startsWith(QStringLiteral("定位：")))
+            methodText = methodText.mid(3);
+        if (methodText.isEmpty() || methodText == QStringLiteral("—"))
+            methodText = QStringLiteral("—");
+        m_cardExitMethod->setText(QStringLiteral("定位：%1").arg(methodText));
+    }
+}
+
+void BottomSheet::setRoutingMode(int mode)
+{
+    if (m_cardRoutingControl)
+        m_cardRoutingControl->setCurrentIndex(qBound(0, mode, 2));
+}
+
+void BottomSheet::setInboundInfo(int socksPort, int httpPort, bool allowLan)
+{
+    if (m_cardSocks)
+        m_cardSocks->setText(QStringLiteral("SOCKS5 127.0.0.1:%1").arg(socksPort));
+    if (m_cardHttp)
+        m_cardHttp->setText(QStringLiteral("HTTP 127.0.0.1:%1").arg(httpPort));
+    if (m_cardListenScope) {
+        m_cardListenScope->setText(allowLan ? QStringLiteral("局域网 0.0.0.0")
+                                            : QStringLiteral("仅本机"));
+    }
+}
+
+void BottomSheet::setCoreRuntime(const QString &corePath, const QString &version, int pid,
+                                 const QString &uptime, bool proxyActive)
+{
+    if (m_cardCore) {
+        if (corePath.trimmed().isEmpty()) {
+            m_cardCore->setText(QStringLiteral("核心：未检测到"));
+            m_cardCore->setToolTip(QString());
+        } else {
+            const QString versionText = version.trimmed().isEmpty()
+                                            ? QString()
+                                            : QStringLiteral(" · %1").arg(version.trimmed());
+            m_cardCore->setText(QStringLiteral("核心：%1%2").arg(corePath, versionText));
+            m_cardCore->setToolTip(corePath);
+        }
+    }
+    if (m_cardCoreRuntime) {
+        if (pid > 0)
+            m_cardCoreRuntime->setText(QStringLiteral("PID %1 · %2").arg(pid).arg(orDash(uptime)));
+        else
+            m_cardCoreRuntime->setText(QStringLiteral("PID — · —"));
+    }
+    if (m_cardProxyState) {
+        m_cardProxyState->setText(proxyActive ? QStringLiteral("系统代理：已接管")
+                                              : QStringLiteral("系统代理：未接管"));
+    }
+}
+
+void BottomSheet::setTerminalProxyCommand(const QString &command)
+{
+    m_terminalProxyCommand = command;
+}
+
+void BottomSheet::setSpeedMetrics(const QString &down, const QString &up, const QString &peak,
+                                  const QString &total)
+{
+    if (m_cardSpeedDown)
+        m_cardSpeedDown->setText(orDash(down));
+    if (m_cardSpeedUp)
+        m_cardSpeedUp->setText(orDash(up));
+    if (m_cardSpeedPeak)
+        m_cardSpeedPeak->setText(orDash(peak));
+    if (m_cardSpeedTotal)
+        m_cardSpeedTotal->setText(orDash(total));
 }
 
 void BottomSheet::setSpeedText(const QString &text)
 {
-    if (!m_speed)
-        return;
-    // 同 setProtocolText：空串按 "—"。**不要**在这里兜底成 "0 B/s" ——
-    // 那会把"没测过"伪装成"测出来是 0"。
-    m_speed->setText(text.trimmed().isEmpty() ? QStringLiteral("—") : text);
+    if (m_speed)
+        m_speed->setText(text.trimmed().isEmpty() ? QStringLiteral("—") : text);
 }
 
 void BottomSheet::setSparklineAccent(const QColor &color)
 {
     if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
         spark->setAccentColor(color);
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->setAccentColor(color);
 }
 
 void BottomSheet::setSparklineRunning(bool running)
 {
     if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
         spark->setRunning(running);
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->setRunning(running);
 }
 
 void BottomSheet::pushSpeedSample(double bytesPerSecond)
 {
+    pushSpeedSamples(bytesPerSecond, 0.0);
+}
+
+void BottomSheet::pushSpeedSamples(double downBytesPerSecond, double upBytesPerSecond)
+{
     if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
-        spark->pushSample(bytesPerSecond);
+        spark->pushSamples(downBytesPerSecond, upBytesPerSecond);
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->pushSamples(downBytesPerSecond, upBytesPerSecond);
 }
 
 void BottomSheet::clearSpeedSamples()
 {
     if (auto *spark = qobject_cast<SpeedSparkline *>(m_sparkline))
         spark->clearSamples();
+    if (m_cardSpeedSparkline)
+        m_cardSpeedSparkline->clearSamples();
 }
 
 QWidget *BottomSheet::sparkline() const
@@ -588,7 +1284,6 @@ void BottomSheet::buildDetailPage()
     layout->setContentsMargins(0, 4, 0, 0);
     layout->setSpacing(10);
 
-    // ---- 顶部：返回 + 标题 ----
     auto *head = new QHBoxLayout;
     head->setSpacing(8);
 
@@ -611,7 +1306,6 @@ void BottomSheet::buildDetailPage()
     head->addStretch(1);
     layout->addLayout(head);
 
-    // ---- 字段摘要区（两列，IP / 归属地 / 运营商 / 延迟 / 跳数）----
     auto *grid = new QGridLayout;
     grid->setHorizontalSpacing(12);
     grid->setVerticalSpacing(8);
@@ -634,38 +1328,41 @@ void BottomSheet::buildDetailPage()
                                     &m_detailHopCount), 2, 0);
     layout->addLayout(grid);
 
-    // ---- 操作行：测试按钮 + 跳点连线开关 ----
     auto *actions = new QHBoxLayout;
     actions->setSpacing(10);
 
-    m_routeTestButton = new QPushButton(QStringLiteral("测试当前线路"), m_detailPage);
+    m_routeTestButton = new M3::PillButton(QStringLiteral("测试当前线路"), m_detailPage);
     m_routeTestButton->setObjectName(QStringLiteral("routeTestButton"));
-    m_routeTestButton->setCursor(Qt::PointingHandCursor);
+    m_routeTestButton->setButtonSize(M3::ButtonSize::Medium);
+    m_routeTestButton->setVariant(M3::ButtonVariant::Tonal);
     connect(m_routeTestButton, &QPushButton::clicked, this, &BottomSheet::routeTestRequested);
     actions->addWidget(m_routeTestButton, 0);
 
-    m_showHopSwitch = new QCheckBox(QStringLiteral("显示跳点连线"), m_detailPage);
+    auto *hopSwitchLabel = new QLabel(QStringLiteral("显示跳点连线"), m_detailPage);
+    hopSwitchLabel->setObjectName(QStringLiteral("showHopRouteLabel"));
+    hopSwitchLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    actions->addWidget(hopSwitchLabel, 0);
+
+    m_showHopSwitch = new M3::Switch(m_detailPage);
     m_showHopSwitch->setObjectName(QStringLiteral("showHopRouteSwitch"));
     m_showHopSwitch->setChecked(false);
-    connect(m_showHopSwitch, &QCheckBox::toggled, this, &BottomSheet::showHopRouteChanged);
+    connect(m_showHopSwitch, &QAbstractButton::toggled, this, &BottomSheet::showHopRouteChanged);
     actions->addWidget(m_showHopSwitch, 0);
     actions->addStretch(1);
     layout->addLayout(actions);
 
-    // ---- 状态文案 ----
     m_routeStatus = new QLabel(QStringLiteral("尚未测试当前线路"), m_detailPage);
     m_routeStatus->setObjectName(QStringLiteral("routeStatusLabel"));
     m_routeStatus->setWordWrap(true);
     layout->addWidget(m_routeStatus);
 
-    // ---- 跳点列表（自身可滚动，占满剩余高度）----
     m_hopList = new QListWidget(m_detailPage);
     m_hopList->setObjectName(QStringLiteral("hopList"));
     m_hopList->setFrameShape(QFrame::NoFrame);
     m_hopList->setSelectionMode(QAbstractItemView::NoSelection);
     m_hopList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_hopList->setMinimumHeight(120);
-    // 没有跳点时不显示空列表，让状态文案独自说明"还没测"。
+    m_hopList->setItemDelegate(new M3::ListCardDelegate(m_hopList));
     m_hopList->setVisible(false);
     layout->addWidget(m_hopList, 1);
 }
@@ -677,7 +1374,6 @@ void BottomSheet::ensureDetailPageInstalled()
     if (m_stack == nullptr || m_stack->indexOf(m_detailPage) != -1)
         return;
 
-    // 惰性入栈：构造时不加，保证 MainWindow 注入的 0/1 顺序不被打乱。
     m_stack->addWidget(m_detailPage);
     QMetaObject::invokeMethod(this, [this] {
         refreshContentHeight();
@@ -703,22 +1399,22 @@ void BottomSheet::showMainExpanded()
 void BottomSheet::setIpDetailData(const QString &ip, const QString &location, const QString &isp,
                                   const QString &latency, const QString &hopCount)
 {
-    const auto orDash = [](const QString &value) {
+    const auto dash = [](const QString &value) {
         return value.trimmed().isEmpty() ? QStringLiteral("—") : value.trimmed();
     };
     if (m_detailIp) {
-        m_detailIp->setText(orDash(ip));
-        m_detailIp->setToolTip(orDash(ip));
+        m_detailIp->setText(dash(ip));
+        m_detailIp->setToolTip(dash(ip));
     }
     if (m_detailLocation)
         m_detailLocation->setText(location.trimmed().isEmpty() ? QStringLiteral("未连接")
                                                                : location);
     if (m_detailIsp)
-        m_detailIsp->setText(orDash(isp));
+        m_detailIsp->setText(dash(isp));
     if (m_detailLatency)
-        m_detailLatency->setText(orDash(latency));
+        m_detailLatency->setText(dash(latency));
     if (m_detailHopCount)
-        m_detailHopCount->setText(orDash(hopCount));
+        m_detailHopCount->setText(dash(hopCount));
 }
 
 void BottomSheet::clearIpDetail()
@@ -753,7 +1449,6 @@ void BottomSheet::setShowHopRoute(bool enabled)
 {
     if (m_showHopSwitch == nullptr)
         return;
-    // 外部同步状态时不能反过来再发一次 showHopRouteChanged。
     QSignalBlocker blocker(m_showHopSwitch);
     m_showHopSwitch->setChecked(enabled);
 }
@@ -771,7 +1466,6 @@ void BottomSheet::setRouteStatus(const QString &text, bool error)
     const QVariant level = error ? QVariant(QStringLiteral("danger")) : QVariant();
     if (m_routeStatus->property("level") != level) {
         m_routeStatus->setProperty("level", level);
-        // 动态属性不会自动让 QSS 重新匹配，必须手动 unpolish/polish。
         m_routeStatus->style()->unpolish(m_routeStatus);
         m_routeStatus->style()->polish(m_routeStatus);
         m_routeStatus->update();
@@ -809,54 +1503,26 @@ void BottomSheet::clearRouteHops()
 
 int BottomSheet::heightForSnap(Snap snap) const
 {
-    // 宿主高度 ≤ 0 时（还没布局完）退化到折叠高度，避免算出负数。
     const int host = parentWidget() ? parentWidget()->height() : height();
-    // Half / Expanded 的头部是 96px 的 IP 栏。抽屉要真正装下内容，
-    // 需要的总高度 = 内容 + 头部 + 根布局上下边距 + 头部与内容区之间的间距。
-    // 用布局的实际参数算，避免详情页的跳点列表底部被裁掉。
-    const QMargins margins = layout() ? layout()->contentsMargins() : QMargins(20, 26, 20, 12);
-    const int rootSpacing = layout() ? layout()->spacing() : 10;
-    const int chrome = margins.top() + margins.bottom() + rootSpacing + kIpBarHeight;
+    const QMargins margins = layout() ? layout()->contentsMargins() : QMargins(24, 26, 24, 12);
+    const int rootSpacing = layout() ? layout()->spacing() : 8;
+    const int chrome = margins.top() + margins.bottom() + rootSpacing * 2
+                       + kIpBarHeight + kControlStripHeight;
     switch (snap) {
     case Snap::Collapsed:
         return kCollapsedHeight;
     case Snap::Half: {
-        // 半开档 = max(宿主 40%, 内容实际高度 + 头部 + 根布局边距)。
-        //
-        // 为什么不是固定的 40%：抽屉内容（状态 + 六格信息卡 + 操作按钮）
-        // 在 1280×800 下需要约 340px，而 40% 只有 311px —— 固定比例会把
-        // 最后一排信息格裁掉半行（实测截图里值只剩半个字）。
-        // 取"至少装得下内容"后，半开仍然比展开矮（展开多留 24px 呼吸），
-        // 但不会再出现内容被切掉。
-        const int contentH = m_contentHeight > 0 ? m_contentHeight
-                                                 : qRound(host * 0.40);
-        const int cap = qMax(kCollapsedHeight, qRound(host * 0.88));
+        const int contentH = m_contentHeight > 0 ? m_contentHeight : qRound(host * 0.40);
+        const int cap = qMax(kCollapsedHeight, qRound(host * 0.55));
         const int wanted = qMax(qRound(host * 0.40), contentH + chrome);
         return qBound(kCollapsedHeight, wanted, cap);
     }
-    case Snap::Expanded:
-        // 展开档按**内容实际高度**定，而不是按宿主比例。
-        //
-        // 2026-11-28 用户反馈"那么大一个抽屉只有那么一点东西"。实测原因
-        // （@仓库管理 用真实控件 sizeHint 量，不是估算）：
-        //   展开档 685px，真实内容 224px ⇒ **空白 64%**。
-        // 原来写 host * 0.88 是"抽屉里装四页"时代的遗留（那时要占满整个
-        // 下半屏），现在抽屉只装一页详情，留 64% 空白就是纯粹的视觉噪音。
-        //
-        // 新算法：内容高度 + 呼吸余量，并夹在合理区间内。
-        //   · 内容之外还要加上 IP 栏头部与根布局的上下边距 / 间距（见 chrome），
-        //     否则"内容高度"没算头部，详情页底部会被裁掉；
-        //   · 用 m_contentHeight 缓存值，避免每次算高度都触发一次布局
-        //     （heightForSnap 在动画每帧都会被调）。
-        //   · 上界仍受 88% 约束：内容再多也不该盖住整屏地图。
-        {
-            const int contentH = m_contentHeight > 0 ? m_contentHeight : qRound(host * 0.40);
-            const int wanted = contentH + chrome + kExpandedPadding;
-            const int cap = qMax(kCollapsedHeight, qRound(host * 0.88));
-            // 下界给 300：即使内容很少，也别让"展开"比"半开"还矮 ——
-            // 那会让"往上拉"变成"变小"，违反直觉。
-            return qBound(qMin(300, cap), wanted, cap);
-        }
+    case Snap::Expanded: {
+        const int contentH = m_contentHeight > 0 ? m_contentHeight : qRound(host * 0.40);
+        const int wanted = contentH + chrome + kExpandedPadding;
+        const int cap = qMax(kCollapsedHeight, qRound(host * 0.65));
+        return qBound(qMin(300, cap), wanted, cap);
+    }
     }
     return kCollapsedHeight;
 }
@@ -864,7 +1530,6 @@ int BottomSheet::heightForSnap(Snap snap) const
 void BottomSheet::setSnap(Snap snap, bool animate)
 {
     m_snap = snap;
-    // 档位一确定就切头部：Collapsed 立即回摘要行，其余档位用 IP 栏。
     syncHeaderMode();
     const int target = heightForSnap(snap);
     if (animate) {
@@ -877,30 +1542,22 @@ void BottomSheet::setSnap(Snap snap, bool animate)
 
 void BottomSheet::setSheetHeight(int px)
 {
-    // 动画每一帧都会进这里：只改几何，不重算档位。
     applyPixelHeight(px);
 }
 
 void BottomSheet::applyPixelHeight(int px)
 {
     const int host = parentWidget() ? parentWidget()->height() : height();
-    // 边界：不低于折叠高，不高于宿主的 88%（始终留 12% 地图可见）。
-    const int maxH = qMax(kCollapsedHeight, qRound(host * 0.88));
+    const int maxH = qMax(kCollapsedHeight, qRound(host * 0.65));
     const int h = qBound(kCollapsedHeight, px, maxH);
     m_targetHeight = h;
 
-    // 拖动是逐帧改高度的：头部模式也必须逐帧判断，
-    // 否则会出现"已经拉到半开，头部还停在收起态三块"。
     syncHeaderMode();
-
-    // 只改自己的高度，y 坐标交给父控件（MapPane::positionSheet）去贴底 ——
-    // 这样"抽屉贴底"的规则只存在一处，不会两边各算一遍算岔。
     resize(width(), h);
-
-    // 每一帧都同步内容区可见性：动画过程中高度是连续变化的，
-    // 只在 setSnap 时同步一次的话，会把"折叠时内容区还露着/展开时内容区不见了"
-    // 这种错位留到动画结束。setVisible 只在状态真的变化时才做，开销可忽略。
     syncStackVisibility();
+
+    if (m_controlHost)
+        m_controlHost->setVisible(h > kCollapsedHeight + 8);
 
     emit heightChanged(h);
 }
@@ -910,8 +1567,9 @@ void BottomSheet::animateTo(int targetHeight)
     if (m_animation->state() == QAbstractAnimation::Running)
         m_animation->stop();
 
-    // 拖动结束后立刻停掉跟手状态，否则动画帧会被误判成拖动输入。
     m_dragging = false;
+    m_animation->setDuration(Motion::duration(320));
+    m_animation->setEasingCurve(QEasingCurve::OutCubic);
     m_animation->setStartValue(height());
     m_animation->setEndValue(targetHeight);
     m_animation->start();
@@ -923,9 +1581,6 @@ void BottomSheet::syncGeometry()
         return;
     m_inSyncGeometry = true;
 
-    // 宿主尺寸变了：Half / Expanded 是按百分比算的，必须重算并立即跟随，
-    // 否则会停留在旧像素高度，出现"展开档只占 20%"的错位。
-    // 拖动中不打断用户的手势（拖动时高度由手决定，松手才吸附）。
     if (!m_dragging && m_animation->state() != QAbstractAnimation::Running)
         applyPixelHeight(heightForSnap(m_snap));
 
@@ -936,10 +1591,117 @@ void BottomSheet::syncStackVisibility()
 {
     if (!m_stack)
         return;
-    // 折叠态只有 96px，塞不下内容区；藏起来避免它挤压缩略摘要行。
     const bool showContent = (m_targetHeight > kCollapsedHeight + 8);
-    if (m_stack->isVisible() != showContent)
-        m_stack->setVisible(showContent);
+    if (showContent) {
+        m_stack->setMaximumHeight(QWIDGETSIZE_MAX);
+        const bool justShown = !m_stack->isVisible();
+        if (justShown)
+            m_stack->setVisible(true);
+        if (justShown || m_fadingOutContent) {
+            m_fadingOutContent = false;
+            fadeInContent();
+        }
+        return;
+    }
+
+    // Collapsing must release the layout space before the fade completes;
+    // otherwise the content's minimum height squeezes the summary row.
+    m_stack->setMaximumHeight(0);
+    if (!m_stack->isHidden() && !m_fadingOutContent)
+        fadeOutContent();
+}
+
+void BottomSheet::clearContentFade()
+{
+    if (m_contentFadeAnim) {
+        m_contentFadeAnim->stop();
+        m_contentFadeAnim->deleteLater();
+        m_contentFadeAnim = nullptr;
+    }
+    if (m_contentFadeEffect && m_stack && m_stack->graphicsEffect() == m_contentFadeEffect)
+        m_stack->setGraphicsEffect(nullptr);
+    m_contentFadeEffect = nullptr;
+}
+
+void BottomSheet::fadeInContent()
+{
+    m_fadingOutContent = false;
+    clearContentFade();
+
+    if (!m_stack || !m_stack->isVisible() || !Motion::enabled())
+        return;
+
+    auto *effect = new QGraphicsOpacityEffect(m_stack);
+    effect->setOpacity(0.0);
+    m_stack->setGraphicsEffect(effect);
+
+    auto *anim = new QVariantAnimation(this);
+    anim->setStartValue(0.0);
+    anim->setEndValue(1.0);
+    anim->setDuration(Motion::duration(180));
+    anim->setEasingCurve(QEasingCurve::OutCubic);
+
+    m_contentFadeEffect = effect;
+    m_contentFadeAnim = anim;
+
+    connect(anim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
+        if (m_contentFadeEffect)
+            m_contentFadeEffect->setOpacity(v.toReal());
+    });
+    connect(anim, &QVariantAnimation::finished, this, [this] {
+        if (m_contentFadeEffect && m_stack->graphicsEffect() == m_contentFadeEffect)
+            m_stack->setGraphicsEffect(nullptr);
+        m_contentFadeEffect = nullptr;
+        if (m_contentFadeAnim) {
+            m_contentFadeAnim->deleteLater();
+            m_contentFadeAnim = nullptr;
+        }
+    });
+    anim->start();
+}
+
+void BottomSheet::fadeOutContent()
+{
+    if (!m_stack)
+        return;
+    m_fadingOutContent = true;
+    clearContentFade();
+
+    if (!m_stack->isVisible() || !Motion::enabled()) {
+        m_stack->setVisible(false);
+        m_fadingOutContent = false;
+        return;
+    }
+
+    auto *effect = new QGraphicsOpacityEffect(m_stack);
+    effect->setOpacity(1.0);
+    m_stack->setGraphicsEffect(effect);
+
+    auto *anim = new QVariantAnimation(this);
+    anim->setStartValue(1.0);
+    anim->setEndValue(0.0);
+    anim->setDuration(Motion::duration(150));
+    anim->setEasingCurve(QEasingCurve::OutCubic);
+
+    m_contentFadeEffect = effect;
+    m_contentFadeAnim = anim;
+
+    connect(anim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
+        if (m_contentFadeEffect)
+            m_contentFadeEffect->setOpacity(v.toReal());
+    });
+    connect(anim, &QVariantAnimation::finished, this, [this] {
+        if (m_contentFadeEffect && m_stack->graphicsEffect() == m_contentFadeEffect)
+            m_stack->setGraphicsEffect(nullptr);
+        m_contentFadeEffect = nullptr;
+        if (m_contentFadeAnim) {
+            m_contentFadeAnim->deleteLater();
+            m_contentFadeAnim = nullptr;
+        }
+        m_fadingOutContent = false;
+        m_stack->setVisible(false);
+    });
+    anim->start();
 }
 
 void BottomSheet::syncHeaderMode()
@@ -947,8 +1709,6 @@ void BottomSheet::syncHeaderMode()
     if (m_headerStack == nullptr || m_summaryRow == nullptr || m_ipBar == nullptr)
         return;
 
-    // 用高度阈值而不是只看档位：拖动过程中 m_snap 还停在上一个档位，
-    // 高度却已经是连续的，必须跟着高度切。
     const bool showSummary = (m_snap == Snap::Collapsed)
                              || (m_targetHeight <= kCollapsedHeight + 8);
     QWidget *wanted = showSummary ? m_summaryRow : m_ipBar;
@@ -957,18 +1717,19 @@ void BottomSheet::syncHeaderMode()
 
     m_headerShowsSummary = showSummary;
     m_headerStack->setCurrentWidget(wanted);
+    if (m_collapseButton)
+        m_collapseButton->setVisible(!showSummary);
 
     if (m_header == nullptr)
         return;
     if (showSummary) {
-        // 收起态只有 96px：头部必须回到内容自然高度，
-        // 否则 IP 栏的 96px 会把摘要行顶出面板。
+        m_headerStack->setFixedHeight(64);
         m_header->setMinimumHeight(0);
         m_header->setMaximumHeight(QWIDGETSIZE_MAX);
     } else {
+        m_headerStack->setFixedHeight(kIpBarHeight);
         m_header->setFixedHeight(kIpBarHeight);
     }
-    // 非当前页（摘要行）的几何由头部栈的 Resize 事件补，见 eventFilter。
 }
 
 bool BottomSheet::isInDragZone(const QPoint &pos) const
@@ -985,6 +1746,7 @@ void BottomSheet::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton && isInDragZone(event->pos())) {
         m_dragging = true;
+        m_dragMoved = false;
         m_dragStartY = event->globalPosition().toPoint().y();
         m_dragStartHeight = height();
         if (m_animation->state() == QAbstractAnimation::Running)
@@ -1000,19 +1762,19 @@ void BottomSheet::mousePressEvent(QMouseEvent *event)
 void BottomSheet::mouseMoveEvent(QMouseEvent *event)
 {
     if (m_dragging) {
-        // 向上拖动 → globalY 变小 → 高度变大，所以是「起点 - 当前」。
         const int delta = m_dragStartY - event->globalPosition().toPoint().y();
+        if (qAbs(delta) > 4)
+            m_dragMoved = true;
         applyPixelHeight(m_dragStartHeight + delta);
         setCursor(Qt::SizeVerCursor);
         event->accept();
         return;
     }
 
-    // 悬停把手/摘要行时给上下箭头，提示"这里可以拖"。
     const bool hovered = isInDragZone(event->pos());
     if (hovered != m_handleHovered) {
         m_handleHovered = hovered;
-        update();   // 把手颜色 0.28 → 0.42
+        update();
     }
     updateCursorFor(event->pos());
     QWidget::mouseMoveEvent(event);
@@ -1024,8 +1786,13 @@ void BottomSheet::mouseReleaseEvent(QMouseEvent *event)
         m_dragging = false;
         updateCursorFor(event->pos());
 
-        // 吸附到最近的一档：用距离而不是"拖动方向"判断，
-        // 用户手上随意的抖动不会导致反向跳档。
+        if (!m_dragMoved) {
+            setSnap(m_snap == Snap::Collapsed ? Snap::Half : Snap::Collapsed, /*animate=*/true);
+            emit dragFinished();
+            event->accept();
+            return;
+        }
+
         const int current = height();
         Snap best = Snap::Collapsed;
         int bestDist = qAbs(current - heightForSnap(Snap::Collapsed));
@@ -1049,19 +1816,6 @@ void BottomSheet::mouseReleaseEvent(QMouseEvent *event)
 
 void BottomSheet::wheelEvent(QWheelEvent *event)
 {
-    // 用户反馈："抽屉不能用鼠标滚轮拉出"。
-    //
-    // 设计取舍：
-    //   · 滚轮在抽屉上是**切档**，不是"每转一格调 10px" —— 后者在触控板上
-    //     会滑出去很远，很难停在想要的高度；而抽屉只有三档，切档语义更清楚。
-    //   · 向下滚（值为负）→ 收起一档；向上滚（值为正）→ 展开一档。
-    //   · 已到边界时不吞事件（event->ignore()），让事件继续向上传，
-    //     避免"滚到顶了但页面也滚不动"的死锁感。
-    //
-    // 为什么用 angleDelta 而不是 pixelDelta：angleDelta 在高精度触控板下
-    // 也是离散的 15° 倍数，天然适合"一格一档"；pixelDelta 是连续值，
-    // 需要额外累积才不至于一次跳两档。
-
     const int delta = event->angleDelta().y();
     if (delta == 0) {
         event->ignore();
@@ -1072,13 +1826,11 @@ void BottomSheet::wheelEvent(QWheelEvent *event)
     Snap next = current;
 
     if (delta < 0) {
-        // 向下滚：收起
         if (current == Snap::Expanded)
             next = Snap::Half;
         else if (current == Snap::Half)
             next = Snap::Collapsed;
     } else {
-        // 向上滚：展开
         if (current == Snap::Collapsed)
             next = Snap::Half;
         else if (current == Snap::Half)
@@ -1086,7 +1838,6 @@ void BottomSheet::wheelEvent(QWheelEvent *event)
     }
 
     if (next == current) {
-        // 已经在边界：不消费事件，让下面的滚动区（日志/节点列表）自己处理
         event->ignore();
         return;
     }
@@ -1098,7 +1849,6 @@ void BottomSheet::wheelEvent(QWheelEvent *event)
 void BottomSheet::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton && isInDragZone(event->pos())) {
-        // 双击把手：三档循环 Collapsed → Half → Expanded → Collapsed。
         Snap next = Snap::Half;
         switch (m_snap) {
         case Snap::Collapsed:
@@ -1121,8 +1871,6 @@ void BottomSheet::mouseDoubleClickEvent(QMouseEvent *event)
 void BottomSheet::keyPressEvent(QKeyEvent *event)
 {
     if (event->key() == Qt::Key_Escape) {
-        // Esc 折叠：给了键盘用户一个明确的"退出"手势，
-        // 也是抽屉这种"临时浮层"的通行约定。
         setSnap(Snap::Collapsed);
         event->accept();
         return;
@@ -1132,7 +1880,6 @@ void BottomSheet::keyPressEvent(QKeyEvent *event)
 
 void BottomSheet::leaveEvent(QEvent *event)
 {
-    // 鼠标离开时清掉上下箭头，避免光标"卡"在别处。
     if (!m_dragging)
         setCursor(Qt::ArrowCursor);
     if (m_handleHovered) {
@@ -1145,21 +1892,24 @@ void BottomSheet::leaveEvent(QEvent *event)
 void BottomSheet::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    // 注意：**不要**在这里重排几何 —— 几何是我们自己 setGeometry 写进来的，
-    // 在这里回写会形成"setGeometry → resizeEvent → setGeometry"的循环。
-    // 宿主尺寸变化由 MapPane::resizeEvent → syncGeometry() 统一处理。
+    // Geometry is written by applyPixelHeight(); do not re-enter it here.
     syncStackVisibility();
 }
 
 bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
 {
-    // ---- 头部栈尺寸变化：给隐藏页补几何 ----
-    // QStackedLayout 默认（StackOne）只把当前页摆进栈的矩形，非当前页会永远
-    // 停在旧几何。这里显式把摘要行同步到栈大小并强制重排其布局树，保证
-    // IP 栏模式下摘要行（此刻不可见）的标签坐标依然正确。
+    // Server value: click toggles between masked and full text.
+    if (watched == m_cardLinkServer && event->type() == QEvent::MouseButtonRelease) {
+        auto *source = static_cast<QMouseEvent *>(event);
+        if (source->button() == Qt::LeftButton && !m_serverFull.isEmpty()) {
+            m_serverMaskedState = !m_serverMaskedState;
+            m_cardLinkServer->setText(m_serverMaskedState ? m_serverMasked : m_serverFull);
+            event->accept();
+            return true;
+        }
+    }
+
     if (watched == m_headerStack && event->type() == QEvent::Resize) {
-        // 事件过滤器在 QStackedLayout 处理 resize 之前执行，此刻栈还是旧尺寸；
-        // 排到下一轮，等栈真正变到新尺寸后再补摘要行的几何。
         QMetaObject::invokeMethod(this, [this] {
             if (m_headerStack == nullptr || m_summaryRow == nullptr)
                 return;
@@ -1169,8 +1919,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
         return false;
     }
 
-    // ---- 大型 IP 栏：只判定点击，不参与拖动 ----
-    // 展开态下仍可从把手 / 空白处拖动抽屉；点这条栏就是"看详情"。
     if (watched == m_ipBar) {
         switch (event->type()) {
         case QEvent::MouseButtonPress: {
@@ -1185,7 +1933,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
         case QEvent::MouseMove: {
             if (!m_ipBarPressed)
                 break;
-            // 明确吞掉：即使手抖也不要把点击升级成抽屉拖动。
             event->accept();
             return true;
         }
@@ -1221,13 +1968,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
         }
     }
 
-    // ---- 折叠态四块：拖动 + 节点块 / IP 块点击 ----
-    //
-    // 节点块（当前节点 + 协议）既是"点击展开快捷切换"的热区，也处在抽屉的
-    // 拖动带里。两者用一个 4px 阈值区分：
-    //   · 按下后移动 < 4px 就抬起 → 点击；
-    //   · 超过 4px                → 进入拖动，跟手升降抽屉。
-    // 这样既不会"点一下节点块结果抽屉抖了一下"，也不会"想拖抽屉却弹出列表"。
     const bool isSummaryBlock = (watched == m_nodeBlock || watched == m_ipBlock
                                  || watched == m_speedBlock);
     if (isSummaryBlock) {
@@ -1252,7 +1992,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
                     event->accept();
                     return true;
                 }
-                // 真正开始拖动：此时才停动画 / 记起点，避免轻点也打断吸附动画。
                 m_blockDragging = true;
                 m_dragging = true;
                 m_dragStartY = m_blockPressGlobal.y();
@@ -1274,7 +2013,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
             m_blockPressed = false;
             m_blockDragging = false;
             if (wasDragging) {
-                // 复用松手吸附逻辑（按离最近一档的距离），不另写一份阈值。
                 QMouseEvent translated(QEvent::MouseButtonRelease,
                                        mapFromGlobal(source->globalPosition()),
                                        source->globalPosition(),
@@ -1283,8 +2021,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
             } else if (watched == m_nodeBlock) {
                 emit summaryNodeClicked();
             } else if (watched == m_ipBlock) {
-                // 收起态 IP 块：没有移动就是"想看/展开"，移动了则已由上面的
-                // 拖动分支处理，不会在这里误触发。
                 emit summaryIpBlockClicked();
             }
             event->accept();
@@ -1320,11 +2056,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
         }
     }
 
-    // 摘要行 / 按钮容器的空白区域：继续沿用"整行都能拖"的旧行为。
-    // 注意：落在**子按钮**上的事件根本不会进到这里（Qt 只把"目标对象就是
-    // 被监视对象"的事件送给 filter），所以「连接 / 断开」按钮仍然可以正常点击。
-    // 事件里的 pos() 是被监视对象的局部坐标，不是抽屉的局部坐标；
-    // 统一用 mapFromGlobal 换算。
     if (watched == m_header || watched == m_headerStack || watched == m_summaryRow
         || watched == m_actionHost) {
         switch (event->type()) {
@@ -1333,7 +2064,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
         case QEvent::MouseButtonRelease:
         case QEvent::MouseButtonDblClick: {
             auto *source = static_cast<QMouseEvent *>(event);
-            // 用同一份按键状态/按钮/全局坐标构造一个"以抽屉为坐标系"的事件。
             QMouseEvent translated(source->type(),
                                    mapFromGlobal(source->globalPosition()),
                                    source->globalPosition(),
@@ -1355,9 +2085,6 @@ bool BottomSheet::eventFilter(QObject *watched, QEvent *event)
             return translated.isAccepted();
         }
         case QEvent::Wheel: {
-            // 滚轮在摘要行 / 按钮容器上也要能驱动抽屉升降。
-            // 否则鼠标悬停在摘要条上滚动时，事件被 QLabel 吃掉，
-            // 用户会觉得"滚轮没反应"（这正是最初报的问题之一）。
             auto *source = static_cast<QWheelEvent *>(event);
             QWheelEvent translated(source->position(),
                                    source->globalPosition(),
@@ -1386,19 +2113,13 @@ void BottomSheet::paintEvent(QPaintEvent *event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    // ---- 顶部压暗：让抽屉看起来"压"在地图上 ----
-    // 不用 QGraphicsDropShadowEffect：它会把整个抽屉（含列表面板）离屏渲染，
-    // 拖动时肉眼可见卡顿。这里画一块 20px 渐变，成本近乎为零。
     const int shadowHeight = 20;
     QLinearGradient shadow(0, 0, 0, shadowHeight);
     shadow.setColorAt(0.0, QColor(0, 0, 0, Theme::isDark() ? 90 : 28));
     shadow.setColorAt(1.0, QColor(0, 0, 0, 0));
     painter.fillRect(QRect(0, 0, width(), shadowHeight), shadow);
 
-    // ---- 面板底板 ----
-    // 圆角只有「上方两个角」：贴底的面板不能四角全圆，否则底部会露出缺口。
-    // 颜色来自 Theme::palette()，切主题 / 调 uiOpacity 都实时跟随。
-    const qreal radius = 24.0;
+    const qreal radius = 32.0;
     QPainterPath panel;
     panel.moveTo(0, height());
     panel.lineTo(0, radius);
@@ -1412,18 +2133,15 @@ void BottomSheet::paintEvent(QPaintEvent *event)
     panelColor.setAlpha(qBound(0, m_panelAlpha, 255));
     painter.fillPath(panel, panelColor);
 
-    // 顶部 1px 高光，强化"面板边界"而不需要重边框。
     const QColor topLine = Theme::isDark() ? QColor(255, 255, 255, 18)
                                            : theme.outlineVariant;
     painter.setPen(QPen(topLine, 1.0));
     painter.drawLine(QPointF(radius, 0.5), QPointF(width() - radius, 0.5));
 
-    // ---- 把手：40x4 圆角横条，水平居中 ----
     const QRectF handleRect((width() - kHandleWidth) / 2.0, kHandleTopMargin,
                             kHandleWidth, kHandleHeight);
-    const bool hovered = m_handleHovered;
     QColor handle = theme.onSurfaceVariant;
-    handle.setAlpha(hovered ? 130 : 80);
+    handle.setAlpha(m_handleHovered ? 130 : 80);
     painter.setPen(Qt::NoPen);
     painter.setBrush(handle);
     painter.drawRoundedRect(handleRect, kHandleHeight / 2.0, kHandleHeight / 2.0);
@@ -1437,7 +2155,6 @@ void BottomSheet::applyPanelAlpha(int alpha)
 
 void BottomSheet::applyTheme()
 {
-    // icon-only 按钮的图标是预先染色的位图，换主题后必须重建。
     if (auto *back = findChild<QPushButton *>(QStringLiteral("ipDetailBack"))) {
         back->setIcon(themedIcon(QStringLiteral(":/icons/arrow-back.svg"),
                                  Theme::palette().onSurfaceVariant, 20));

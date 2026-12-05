@@ -1,28 +1,30 @@
 /* ===========================================================================
- * Xraya 全局样式表 —— Material 3 模板（深色 / 浅色双主题）
+ * Xraya global stylesheet: Material 3 Expressive template for light and dark
+ * themes.
  *
- * ⚠️ 本文件是**模板**，不是成品样式表。
- *   · 所有占位符由 src/Theme.cpp 在运行期替换成当前主题色值； *   · 色值的唯一事实来源是 Theme.cpp 的 makePalette()，改色只改那里；
- *   · 直接在这里写死具体色值 = 双主题切换时该处不跟着变（除非是语义常量）。
+ * This file is a template. Color and shape placeholders are replaced at
+ * runtime by src/Theme.cpp; the palette in Theme::makePalette() is the single
+ * source of truth for color values.
  *
- * 设计语言（Material 3）：
- *   · 层次：surface（窗口）→ surface-container-low（卡片）→ sunken（输入 / 列表）
- *   · 强调色只做点缀：选中态用 primary-container 淡彩底，不做整块高饱和填充
- *   · 按钮：实心（primary）/ 描边（默认）/ tonal（淡彩）/ 危险（error）
- *   · 形状：按钮与输入框 40px 高、大圆角；卡片 16；对话框 / 抽屉 24
- *   · 字号：12（辅助）/ 13（正文）/ 15~16（卡片标题）/ 24（页面标题）
+ * Components such as Sidebar, Card, PillButton, PageHeader, SearchField and
+ * StatusPill are custom-painted in src/ui/M3.*. This stylesheet only covers
+ * native widgets (inputs, menus, scrollbars and similar). Do not add
+ * object-name-based styling for the M3 widgets; that would reintroduce a
+ * second color source.
  *
- * ⚠️ 仍成立的 Qt QSS 限制：
- *   · 没有 CSS 变量、letter-spacing、line-height、box-shadow、transition；
- *   · rgba() 第 4 个参数是 0–255 整数（写 0.5 会被截断成 0 = 全透明）；
- *   · QPushButton 的 spacing 无效（图标-文字间距由 QStyle 决定）；
- *   · height/width 对控件本身无效，要固定尺寸必须同时写 min-height 与 max-height。
+ * Qt stylesheet limitations that still apply:
+ *   - No CSS variables, letter-spacing, line-height, box-shadow or transitions.
+ *   - The fourth rgba() argument is an integer in the 0..255 range.
+ *   - QPushButton spacing is ignored; icon/text spacing is decided by QStyle.
+ *   - height/width have no effect on widgets; set min-height and max-height.
  * =========================================================================== */
 
-/* ---------- 基础 ---------- */
+/* ---------- Base ---------- */
 
+/* The font family is intentionally inherited from the desktop environment
+ * (KDE Plasma / Wayland) and never overridden here. Hierarchy is expressed
+ * only through relative sizes and weights. */
 QWidget {
-    font-family: "Noto Sans SC", "Noto Sans CJK SC", "Noto Sans", "Inter", "Segoe UI";
     font-size: 13px;
     color: @ON_SURFACE@;
 }
@@ -32,30 +34,39 @@ QDialog {
     background-color: @WINDOW@;
 }
 
+QStackedWidget#pageStack,
+QWidget#appHost,
+QWidget#pageSurface {
+    background: transparent;
+}
+
 QToolTip {
     background-color: @SURFACE_HIGH@;
     color: @ON_SURFACE@;
     border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 8px;
+    border-radius: @SHAPE_XS@;
     padding: 6px 10px;
+    font-size: 12px;
 }
 
-/* ---------- 按钮 ---------- */
+/* ---------- Buttons (native fallback) ----------
+ * Page-level buttons are M3::PillButton instances. These rules only style
+ * native dialogs such as QMessageBox and QFileDialog so they keep the M3
+ * shape and palette. */
 
-/* 默认按钮 = Material 3「描边按钮」：透明底 + 强调色文字。
- * 40px 命中区 = padding 8×2 + min-height 22 + 上下边框 1×2。 */
 QPushButton {
     background-color: transparent;
     color: @PRIMARY@;
     border: 1px solid @OUTLINE@;
-    border-radius: 22px;
-    padding: 8px 18px;
+    border-radius: @SHAPE_FULL@;
+    padding: 8px 20px;
     min-height: 22px;
     font-weight: 600;
+    font-size: 13px;
 }
 
 QPushButton:hover {
-    background-color: @PRIMARY_CONTAINER@;
+    background-color: @HOVER@;
     border-color: @PRIMARY@;
 }
 
@@ -64,7 +75,7 @@ QPushButton:focus {
 }
 
 QPushButton:pressed {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
+    background-color: @PRESSED@;
 }
 
 QPushButton:disabled {
@@ -73,110 +84,11 @@ QPushButton:disabled {
     background-color: transparent;
 }
 
-/* 主操作：实心填充，不用渐变 —— 渐变是上一版"2010 年拟物感"的主要来源。 */
-QPushButton#primaryButton {
-    background-color: @PRIMARY@;
-    color: @ON_PRIMARY@;
-    border: 1px solid @PRIMARY@;
-    /* M3 Expressive pill：比普通按钮更饱满，仍保持 40px 左右命中区。 */
-    min-height: 28px;
-    padding: 9px 26px;
-    border-radius: 24px;
-}
-
-/* icon-only 的主按钮（节点页「导入订阅」）不能被上面的文字内边距撑开。 */
-QPushButton#primaryButton[iconOnly="true"] {
-    min-width: 40px;
-    max-width: 40px;
-    min-height: 40px;
-    max-height: 40px;
-    padding: 0;
-    border-radius: 20px;
-}
-
-QPushButton#primaryButton:hover {
-    background-color: @PRIMARY_HOVER@;
-    border-color: @PRIMARY_HOVER@;
-}
-
-QPushButton#primaryButton:pressed {
-    background-color: @PRIMARY_PRESSED@;
-    border-color: @PRIMARY_PRESSED@;
-}
-
-QPushButton#primaryButton:disabled {
-    background-color: @SURFACE_HIGH@;
-    color: @TEXT_DISABLED@;
-    border-color: @OUTLINE_VARIANT@;
-}
-
-/* 已连接：按钮切到 error 语义（点击 = 断开）。
- * 用 dangerFill（更深）而不是 danger 做底：白色文字/图标在 #FF6B7A 上
- * 只有约 2.7:1，#C0394B 上约 5.5:1。 */
-QPushButton#primaryButton[connected="true"] {
-    background-color: @DANGER_FILL@;
-    border-color: @DANGER_FILL@;
-    color: #FFFFFF;
-}
-
-QPushButton#primaryButton[connected="true"]:hover {
-    background-color: @DANGER_FILL@;
-    border-color: @ON_SURFACE@;
-}
-
-QPushButton#primaryButton[connected="true"]:pressed {
-    background-color: @DANGER_FILL@;
-    border-color: @DANGER_FILL@;
-}
-
-QPushButton#dangerButton {
-    color: @DANGER@;
-    background-color: transparent;
-    border-color: @OUTLINE@;
-}
-
-QPushButton#dangerButton:hover {
-    background-color: @DANGER_CONTAINER@;
-    border-color: @DANGER@;
-}
-
-QPushButton#dangerButton:pressed {
-    background-color: @DANGER_CONTAINER@;
-}
-
-QPushButton#dangerButton:disabled {
-    color: @TEXT_DISABLED@;
-    border-color: @OUTLINE_VARIANT@;
-    background-color: transparent;
-}
-
-/* Tonal 按钮：次要操作（新增 / 导入 / 打开）用淡彩底，与主按钮区分档位。 */
-QPushButton#addButton,
-QPushButton#sheetImportButton,
-QPushButton#sheetAddNodeButton {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_PRIMARY_CONTAINER@;
-    border: 1px solid transparent;
-}
-
-QPushButton#addButton:hover,
-QPushButton#sheetImportButton:hover,
-QPushButton#sheetAddNodeButton:hover {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
-}
-
-QPushButton#addButton:pressed,
-QPushButton#sheetImportButton:pressed,
-QPushButton#sheetAddNodeButton:pressed {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
-}
-
-/* 图标按钮 / 通用 QToolButton（强调色色板另有专门规则）。 */
 QToolButton {
     background-color: transparent;
     color: @ON_SURFACE_VARIANT@;
     border: 1px solid transparent;
-    border-radius: 10px;
+    border-radius: @SHAPE_SM@;
     padding: 6px;
 }
 
@@ -192,108 +104,36 @@ QToolButton:disabled {
     color: @TEXT_DISABLED@;
 }
 
-/* 设置页的强调色色板：底色由每个按钮的控件级样式表给出，
- * 边框统一交给这里 —— 这样换主题 / 换色不需要重建按钮。 */
-QToolButton#accentSwatch {
-    border: 2px solid transparent;
-    border-radius: 13px;
-}
+/* Sidebar status dots are painted by M3::StatusDot. Theme segments and accent
+ * swatches are M3 custom widgets as well, so no QSS rules are required. */
 
-QToolButton#accentSwatch:hover {
-    border-color: @OUTLINE@;
-}
-
-QToolButton#accentSwatch:checked {
-    border-color: @ON_SURFACE@;
-}
-
-/* 设置页的主题分段按钮（深色 / 浅色）。 */
-QWidget#themeSegment {
-    background-color: @SURFACE_HIGH@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
-}
-
-QToolButton#segmentButton {
-    background-color: transparent;
-    color: @ON_SURFACE_VARIANT@;
-    border: none;
-    border-radius: 9px;
-    padding: 7px 18px;
-    min-height: 20px;
-    font-weight: 600;
-}
-
-QToolButton#segmentButton:hover {
-    color: @ON_SURFACE@;
-}
-
-QToolButton#segmentButton:checked {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_PRIMARY_CONTAINER@;
-}
-
-QToolButton#segmentButton:checked:hover {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
-}
-
-/* ---------- 侧栏状态灯 ---------- */
-
-/* ⚠️ 测试契约：本文件必须包含 "QLabel#statusDot" 与 "#3DDC97" 两个原文。 */
-QLabel#statusDot {
-    background-color: @DOT_IDLE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 6px;
-}
-
-QLabel#statusDot[running="true"] {
-    background-color: #3DDC97;
-    border-color: rgba(61, 220, 151, 90);
-}
-
-/* 浅色主题：亮绿 #3DDC97 在白底上只有约 1.6:1，看起来像"没亮"。
- * 换成更深一档的 success（#0E8A5A，约 4.9:1）。theme 属性由
- * MainWindow::applyTheme() 维护，切换主题时重新 polish。 */
-QLabel#statusDot[theme="light"][running="true"] {
-    background-color: @SUCCESS@;
-    border-color: rgba(14, 138, 90, 90);
-}
-
-QLabel#statusText {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 12px;
-    font-weight: 600;
-}
-
-/* ---------- 输入控件 ---------- */
+/* ---------- Input widgets ---------- */
 
 QLineEdit,
-QSpinBox,
-QDoubleSpinBox,
 QComboBox {
-    background-color: @SUNKEN@;
+    background-color: @SURFACE_HIGHEST@;
     color: @ON_SURFACE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 10px;
-    padding: 8px 12px;
+    border: 1px solid transparent;
+    border-radius: @SHAPE_MD@;
+    padding: 9px 14px;
     min-height: 22px;
     selection-background-color: @PRIMARY@;
     selection-color: @ON_PRIMARY@;
 }
 
 QLineEdit:hover,
-QSpinBox:hover,
-QDoubleSpinBox:hover,
 QComboBox:hover {
-    border-color: @OUTLINE@;
+    background-color: @SURFACE_HIGH@;
 }
 
 QLineEdit:focus,
-QSpinBox:focus,
-QDoubleSpinBox:focus,
 QComboBox:focus {
+    background-color: @SURFACE_HIGH@;
     border-color: @PRIMARY@;
 }
+
+/* M3::SearchField paints the search bar; the embedded QLineEdit only handles
+ * text and the cursor, so no second background is drawn here. */
 
 QLineEdit:read-only {
     background-color: @SURFACE_HIGH@;
@@ -305,97 +145,65 @@ QLineEdit:read-only:focus {
 }
 
 QLineEdit:disabled,
-QSpinBox:disabled,
-QDoubleSpinBox:disabled,
 QComboBox:disabled {
     color: @TEXT_DISABLED@;
-    background-color: @SURFACE_HIGH@;
+    background-color: @SURFACE_HIGH;
 }
 
 QLineEdit[echoMode="2"] {
     lineedit-password-character: 9679;
 }
 
-/* 数值框的上下箭头。
- * ⚠️ 一旦 QSpinBox 被 QSS 命中，Fusion 就不再画原生箭头（实测只剩空白），
- *    必须显式提供 image。图标是中性灰，深浅主题都能看清。 */
-QSpinBox,
-QDoubleSpinBox {
-    padding-right: 26px;
+/* Ports use M3::NumberField, so the native QSpinBox arrow rules are gone. */
+
+QComboBox {
+    padding-right: 34px;
 }
 
-QSpinBox::up-button,
-QDoubleSpinBox::up-button {
-    subcontrol-origin: border;
-    subcontrol-position: top right;
-    width: 22px;
-    height: 18px;
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 28px;
     border: none;
     background: transparent;
 }
 
-QSpinBox::down-button,
-QDoubleSpinBox::down-button {
-    subcontrol-origin: border;
-    subcontrol-position: bottom right;
-    width: 22px;
-    height: 18px;
-    border: none;
-    background: transparent;
-}
-
-QSpinBox::up-button:hover,
-QDoubleSpinBox::up-button:hover,
-QSpinBox::down-button:hover,
-QDoubleSpinBox::down-button:hover {
-    background-color: @HOVER@;
-    border-radius: 6px;
-}
-
-QSpinBox::up-arrow,
-QDoubleSpinBox::up-arrow {
-    image: url(:/icons/chevron-up.svg);
-    width: 10px;
-    height: 10px;
-}
-
-QSpinBox::down-arrow,
-QDoubleSpinBox::down-arrow {
+QComboBox::down-arrow {
     image: url(:/icons/chevron-down.svg);
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
 }
 
 QComboBox QAbstractItemView {
     background-color: @SURFACE_HIGH@;
     color: @ON_SURFACE@;
     border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 10px;
-    padding: 4px;
+    border-radius: @SHAPE_SM@;
+    padding: 6px;
     outline: none;
-    selection-background-color: @PRIMARY_CONTAINER@;
+    selection-background-color: @SECONDARY_CONTAINER@;
     selection-color: @ON_SURFACE@;
 }
 
 QComboBox QAbstractItemView::item {
-    min-height: 28px;
-    padding: 4px 8px;
-    border-radius: 6px;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: @SHAPE_XS@;
 }
 
-/* ---------- 勾选 / 单选 ---------- */
+/* ---------- Check boxes and radio buttons ---------- */
 
 QCheckBox,
 QRadioButton {
-    spacing: 8px;
+    spacing: 10px;
 }
 
 QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
+    width: 18px;
+    height: 18px;
     border-radius: 4px;
     border: 1px solid @OUTLINE@;
-    background-color: @SUNKEN@;
+    background-color: @SURFACE_HIGHEST@;
 }
 
 QCheckBox::indicator:hover {
@@ -405,7 +213,7 @@ QCheckBox::indicator:hover {
 QCheckBox::indicator:checked {
     background-color: @PRIMARY@;
     border-color: @PRIMARY@;
-    image: url(:/icons/check.svg);
+    image: url(@CHECK_ICON_URL@);
 }
 
 QCheckBox::indicator:checked:hover {
@@ -424,11 +232,11 @@ QCheckBox::indicator:checked:disabled {
 }
 
 QRadioButton::indicator {
-    width: 16px;
-    height: 16px;
-    border-radius: 8px;
+    width: 18px;
+    height: 18px;
+    border-radius: 9px;
     border: 1px solid @OUTLINE@;
-    background-color: @SUNKEN@;
+    background-color: @SURFACE_HIGHEST@;
 }
 
 QRadioButton::indicator:hover {
@@ -438,7 +246,7 @@ QRadioButton::indicator:hover {
 QRadioButton::indicator:checked {
     background-color: @PRIMARY@;
     border-color: @PRIMARY@;
-    image: url(:/icons/dot.svg);
+    image: url(@DOT_ICON_URL@);
 }
 
 QRadioButton::indicator:disabled {
@@ -450,21 +258,21 @@ QRadioButton::indicator:checked:disabled {
     border-color: @TEXT_DISABLED@;
 }
 
-/* ---------- 进度条 ---------- */
+/* ---------- Progress bars ---------- */
 
 QProgressBar {
     background-color: @SURFACE_HIGHEST@;
     border: none;
-    border-radius: 3px;
-    min-height: 6px;
-    max-height: 6px;
+    border-radius: 4px;
+    min-height: 8px;
+    max-height: 8px;
     text-align: center;
     color: transparent;
 }
 
 QProgressBar::chunk {
     background-color: @PRIMARY@;
-    border-radius: 3px;
+    border-radius: 4px;
 }
 
 QProgressBar[level="warning"]::chunk {
@@ -475,18 +283,18 @@ QProgressBar[level="danger"]::chunk {
     background-color: @DANGER@;
 }
 
-/* ---------- 滚动条 ---------- */
+/* ---------- Scroll bars ---------- */
 
 QScrollBar:vertical {
     background: transparent;
-    width: 10px;
-    margin: 2px;
+    width: 6px;
+    margin: 2px 1px;
 }
 
 QScrollBar::handle:vertical {
     background-color: @SCROLL@;
-    border-radius: 3px;
-    min-height: 32px;
+    border-radius: 2px;
+    min-height: 40px;
 }
 
 QScrollBar::handle:vertical:hover {
@@ -505,8 +313,8 @@ QScrollBar:horizontal {
 
 QScrollBar::handle:horizontal {
     background-color: @SCROLL@;
-    border-radius: 3px;
-    min-width: 32px;
+    border-radius: 4px;
+    min-width: 40px;
 }
 
 QScrollBar::handle:horizontal:hover {
@@ -527,7 +335,7 @@ QScrollBar::sub-page {
     height: 0;
 }
 
-/* ---------- 滚动区域 / 状态栏 / 菜单 ---------- */
+/* ---------- Scroll areas, status bar and menus ---------- */
 
 QScrollArea {
     background: transparent;
@@ -543,9 +351,12 @@ QScrollArea::corner {
 }
 
 QStatusBar {
-    background: transparent;
+    background-color: @SURFACE_LOW@;
     color: @TEXT_TERTIARY@;
     border-top: 1px solid @OUTLINE_VARIANT@;
+    padding-left: 12px;
+    font-size: 11px;
+    min-height: 24px;
 }
 
 QStatusBar::item {
@@ -556,18 +367,18 @@ QMenu {
     background-color: @SURFACE_HIGH@;
     color: @ON_SURFACE@;
     border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
+    border-radius: @SHAPE_SM@;
     padding: 6px;
 }
 
 QMenu::item {
-    padding: 7px 18px;
-    border-radius: 8px;
+    padding: 8px 18px;
+    border-radius: @SHAPE_XS@;
 }
 
 QMenu::item:selected {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_SURFACE@;
+    background-color: @SECONDARY_CONTAINER@;
+    color: @ON_SECONDARY_CONTAINER@;
 }
 
 QMenu::separator {
@@ -576,136 +387,22 @@ QMenu::separator {
     margin: 6px 8px;
 }
 
-/* ---------- 侧栏 ---------- */
+/* ---------- Map page and bottom sheet ---------- */
 
-/* 底色由 MainWindow::applyUiOpacity() 通过 QPalette 注入（要能连续调透明度），
- * 这里只写贴左边时的分隔线。不要在这里写 background-color。 */
-QWidget#sidebar {
-    border-right: 1px solid @OUTLINE_VARIANT@;
-}
-
-QListWidget#navList {
-    background: transparent;
-    border: none;
-    outline: none;
-}
-
-/* 导航项：只有图标的 48×46 方块。margin 8 → 内容区 32px，
- * 与 MainWindow.cpp 的 kNavCanvasWidth 一致（改这里必须同步改那里）。 */
-QListWidget#navList::item {
-    background: transparent;
-    border: none;
-    border-radius: 14px;
-    margin: 3px 8px;
-    padding: 11px 8px;
-}
-
-QListWidget#navList::item:hover {
-    background-color: @HOVER@;
-}
-
-QListWidget#navList::item:selected {
-    background-color: @PRIMARY_CONTAINER@;
-}
-
-/* ---------- 页面标题 ---------- */
-
-QLabel#pageTitle {
-    color: @ON_SURFACE@;
-    font-size: 24px;
-    font-weight: 700;
-    background: transparent;
-}
-
-QLabel#pageSubtitle {
-    color: @TEXT_TERTIARY@;
-    font-size: 13px;
-    background: transparent;
-}
-
-/* ---------- 顶部浮动信息卡 ---------- */
-
-QWidget#mapTopCard {
-    background-color: @SURFACE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 16px;
-}
-
-QLabel#topCardTitle {
-    color: @ON_SURFACE@;
-    font-size: 16px;
-    font-weight: 600;
-    background: transparent;
-}
-
-QLabel#topCardSub {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 12px;
-    background: transparent;
-}
-
-QLabel#topCardSub[connected="true"] {
-    color: @SUCCESS@;
-}
-
-QLabel#topCardMeta {
-    color: @TEXT_TERTIARY@;
-    font-size: 11px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-    background: transparent;
-}
-
-QLabel#topCardMeta[adjusted="true"] {
-    color: @WARNING@;
-}
-
-/* ---------- 地图页 / 抽屉 ---------- */
-
-QWidget#mapPane {
-    background: transparent;
-}
-
-QWidget#bottomSheet {
-    background: transparent;
-}
-
-QWidget#sheetHeader {
-    background: transparent;
-}
-
-/* 折叠态一行四块：每块一张小底板，靠底色 + 描边 + 10px 间距分区。
- * 顺序固定：节点 | 连接 IP · 地区 | 速度 | 连接按钮。
- * 底色用 surface-low（与 #infoCell 同档），保证"面板 > 小卡"的层次不中断。 */
-QWidget#summaryNodeBlock,
-QWidget#summaryIpBlock,
-QWidget#summarySpeedBlock,
-QWidget#sheetActions {
-    background-color: @SURFACE_LOW@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
-}
-
-/* 节点块是唯一可点击的块：hover / pressed 必须给出明确反馈，
- * 否则用户不知道"这里可以点开切换节点"。 */
-QWidget#summaryNodeBlock:hover {
-    background-color: @HOVER@;
-    border-color: @PRIMARY@;
-}
-
-QWidget#summaryNodeBlock:pressed {
-    background-color: @PRESSED@;
-}
-
-QLabel#summaryCaption {
-    color: @TEXT_TERTIARY@;
-    font-size: 11px;
+QWidget#mapPane,
+QWidget#bottomSheet,
+QWidget#sheetHeader,
+QWidget#sheetHeaderStack,
+QWidget#summaryRow,
+QWidget#sheetDockControls,
+QWidget#ipDetailPage {
     background: transparent;
 }
 
 QLabel#sheetSummary {
     color: @ON_SURFACE@;
     font-size: 14px;
-    font-weight: 600;
+    font-weight: 700;
     background: transparent;
 }
 
@@ -716,43 +413,58 @@ QLabel#sheetProtocol {
     background: transparent;
 }
 
-/* 连接 IP：等宽字体让地址与地区代码对齐；地区代码做成小色块标签。 */
 QLabel#connectionIp {
     color: @ON_SURFACE@;
     font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     background: transparent;
 }
 
 QLabel#regionCode {
-    color: @ON_PRIMARY_CONTAINER@;
-    background-color: @PRIMARY_CONTAINER@;
+    color: @ON_SECONDARY_CONTAINER@;
+    background-color: @SECONDARY_CONTAINER@;
     border-radius: 6px;
-    padding: 1px 6px;
-    font-size: 11px;
+    padding: 1px 7px;
+    font-size: 10px;
     font-weight: 700;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
 QLabel#sheetSpeed {
     color: @ON_SURFACE_VARIANT@;
     font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     background: transparent;
 }
 
-/* 抽屉里的快捷切换页（点击节点块后展开）。 */
+QLabel#connectionLatency {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    background: transparent;
+}
+
+/* The collapsed summary blocks and the IP bar are M3::Card instances; the
+ * fourth block is a PillButton and #sheetActions only provides layout. */
+QWidget#sheetActions {
+    background: transparent;
+    border: none;
+}
+
+QLabel#summaryCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    font-weight: 600;
+    background: transparent;
+}
+
+/* Quick-switch page inside the bottom sheet. */
 QLabel#quickSwitchTitle {
     color: @ON_SURFACE@;
-    font-size: 15px;
-    font-weight: 600;
+    font-size: 17px;
+    font-weight: 700;
     background: transparent;
 }
 
 QLabel#quickSwitchCount {
     color: @TEXT_TERTIARY@;
     font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
 QLabel#quickSwitchEmpty {
@@ -762,17 +474,17 @@ QLabel#quickSwitchEmpty {
 }
 
 QListWidget#quickSwitchList {
-    background-color: @SUNKEN@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
+    background-color: @SURFACE_LOWEST@;
+    border: 1px solid transparent;
+    border-radius: @SHAPE_LG@;
     outline: none;
-    padding: 4px;
+    padding: 6px;
 }
 
 QListWidget#quickSwitchList::item {
     color: @ON_SURFACE@;
-    padding: 8px 12px;
-    border-radius: 8px;
+    padding: 9px 12px;
+    border-radius: @SHAPE_SM@;
 }
 
 QListWidget#quickSwitchList::item:hover {
@@ -780,40 +492,23 @@ QListWidget#quickSwitchList::item:hover {
 }
 
 QListWidget#quickSwitchList::item:selected {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_SURFACE@;
+    background-color: @SECONDARY_CONTAINER@;
+    color: @ON_SECONDARY_CONTAINER@;
 }
 
 QListWidget#quickSwitchList::item:disabled {
     color: @TEXT_DISABLED@;
 }
 
-/* 抽屉里的列表 / 日志：比抽屉底板更暗一档 = "凹槽"。 */
+/* Lists and logs inside the sheet use a darker recessed surface. */
 QStackedWidget#sheetStack QListWidget,
 QStackedWidget#sheetStack QPlainTextEdit#logView {
-    background-color: @SUNKEN@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
+    background-color: @SURFACE_LOWEST@;
+    border: 1px solid transparent;
+    border-radius: @SHAPE_LG@;
 }
 
-/* 抽屉的信息格：每格一张小卡（MainWindow::makeInfoCell）。 */
-QWidget#infoCell {
-    background-color: @SURFACE_LOW@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
-}
-
-QLabel#infoCellLabel {
-    color: @TEXT_TERTIARY@;
-    font-size: 11px;
-}
-
-QLabel#infoValue {
-    color: @ON_SURFACE@;
-    font-size: 14px;
-}
-
-/* ---------- 空状态 ---------- */
+/* ---------- Empty states ---------- */
 
 QWidget#emptyState {
     background: transparent;
@@ -824,14 +519,10 @@ QStackedWidget#profileStage {
     background: transparent;
 }
 
-QLabel#emptyStateIcon {
-    background: transparent;
-}
-
 QLabel#emptyStateTitle {
     color: @ON_SURFACE@;
-    font-size: 16px;
-    font-weight: 600;
+    font-size: 17px;
+    font-weight: 700;
 }
 
 QLabel#emptyStateHint {
@@ -839,15 +530,13 @@ QLabel#emptyStateHint {
     font-size: 13px;
 }
 
-/* ---------- 日志 ---------- */
+/* ---------- Log page ---------- */
 
 QPlainTextEdit#logView {
-    background-color: @SUNKEN@;
-    color: @ON_SURFACE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 16px;
-    padding: 16px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background: transparent;
+    color: @ON_SURFACE_VARIANT@;
+    border: none;
+    padding: 18px;
     font-size: 12px;
     selection-background-color: @PRIMARY@;
     selection-color: @ON_PRIMARY@;
@@ -857,7 +546,6 @@ QLabel#profileCount,
 QLabel#logCount {
     color: @TEXT_TERTIARY@;
     font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
 QLabel#subscriptionInfo {
@@ -865,128 +553,116 @@ QLabel#subscriptionInfo {
     font-size: 12px;
 }
 
-/* ---------- 节点页分组树 ---------- */
+QLabel#quotaText {
+    color: @ON_SURFACE@;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QLabel#quotaExpire {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+}
+
+/* ---------- Node page overflow menu ---------- */
+QLabel#profileMoreTitle {
+    color: @ON_SURFACE@;
+    font-size: 15px;
+    font-weight: 700;
+    padding: 4px 8px 2px 8px;
+    background: transparent;
+}
+
+QLabel#profileMoreSection {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px 0px 8px;
+    background: transparent;
+}
+
+/* ---------- Node page group tree ---------- */
 
 QTreeWidget#profileTree {
-    background-color: @SUNKEN@;
+    background: transparent;
     color: @ON_SURFACE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 16px;
+    border: none;
     outline: none;
-    padding: 6px;
+    padding: 4px;
     alternate-background-color: transparent;
+    /* Selection is painted by drawRow() and the delegate. Keeping this
+     * transparent prevents Qt from filling the indentation area with the
+     * palette highlight color. */
+    selection-background-color: transparent;
+    selection-color: @ON_SURFACE@;
 }
 
-/* ⚠️ 行内**不能**写 margin / border-radius：
- *   Qt 会把 QTreeView 的每一行拆成「分支区 + 内容区」两个段分别绘制，
- *   一旦 item 有横向边距或圆角，选中行的分支区会单独画成一个
- *   蓝框方块（浅色主题下尤其明显，像一个悬空的复选框）。
- *   实测：`margin: 1px 4px; border-radius: 10px;` 必然复现；
- *   去掉这两项后是干净的全宽高亮行。Material 3 的列表本来也是全宽行。 */
-QTreeWidget#profileTree::item {
-    padding: 8px 12px;
-    color: @ON_SURFACE@;
-}
-
-QTreeWidget#profileTree::item:hover {
-    background-color: @HOVER@;
-}
-
-QTreeWidget#profileTree::item:selected {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_SURFACE@;
-}
-
-QTreeWidget#profileTree::item:disabled {
-    color: @TEXT_DISABLED@;
+/* Row hover, selection and disabled states are painted by
+ * ProfileTree::drawRow() and ProfileItemDelegate with a 14 px radius. Do not
+ * reintroduce an ::item background rule here: QSS paints after drawRow() and
+ * would replace the rounded background with a square block. The branch area
+ * must not follow selection either, otherwise Qt draws a separate rectangle
+ * over the indentation of the rounded row. */
+QTreeWidget#profileTree::branch:selected,
+QTreeWidget#profileTree::branch:hover {
+    background: transparent;
 }
 
 QTreeWidget#profileTree::branch {
-    padding-left: 2px;
+    padding-left: 4px;
 }
 
 QTreeWidget#profileTree::branch:has-children:closed,
 QTreeWidget#profileTree::branch:has-children:open {
-    min-width: 16px;
-    min-height: 16px;
+    min-width: 18px;
+    min-height: 18px;
 }
 
-/* ---------- 滑块 ---------- */
+/* ---------- Settings page ---------- */
 
-QSlider {
-    min-height: 24px;
+/* Opacity sliders are M3::Slider widgets with a 16 px track, vertical thumb
+ * and end stops. The former thin QSlider rules were removed to avoid a double
+ * track. */
+
+/* Each group is a title plus a card, with 8 px inside and 24 px between. */
+QWidget#settingsGroupBlock {
+    background: transparent;
 }
-
-QSlider::groove:horizontal {
-    height: 4px;
-    background-color: @SURFACE_HIGHEST@;
-    border-radius: 2px;
-}
-
-QSlider::sub-page:horizontal {
-    background-color: @PRIMARY@;
-    border-radius: 2px;
-}
-
-QSlider::add-page:horizontal {
-    background-color: @SURFACE_HIGHEST@;
-    border-radius: 2px;
-}
-
-QSlider::handle:horizontal {
-    width: 16px;
-    height: 16px;
-    margin: -6px 0;
-    border-radius: 8px;
-    background-color: @PRIMARY@;
-    border: 2px solid @SURFACE@;
-}
-
-QSlider::handle:horizontal:hover {
-    background-color: @PRIMARY_HOVER@;
-}
-
-QSlider::handle:horizontal:pressed {
-    background-color: @PRIMARY_PRESSED@;
-}
-
-QSlider::handle:horizontal:disabled {
-    background-color: @TEXT_DISABLED@;
-    border-color: @SURFACE_HIGH@;
-}
-
-/* ---------- 设置页 ---------- */
 
 QLabel#settingsSection {
-    color: @TEXT_TERTIARY@;
-    font-size: 12px;
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 13px;
     font-weight: 700;
+    padding-left: 6px;
+    background: transparent;
 }
 
-QWidget#settingsGroup {
-    background-color: @CARD@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 16px;
-}
+/* Settings cards are M3::Card widgets (surface-low, 32 px radius). */
 
 QWidget#settingsRow {
-    border-radius: 10px;
-    min-height: 40px;
+    background: transparent;
+    border-radius: @SHAPE_MD@;
+    min-height: 64px;
 }
 
 QWidget#settingsRow:hover {
-    background-color: @HOVER@;
+    background-color: @SURFACE_HIGH@;
+}
+
+QLabel#settingsRowIcon {
+    background-color: @SECONDARY_CONTAINER@;
+    border-radius: 18px;
 }
 
 QLabel#settingsLabel {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 13px;
+    color: @ON_SURFACE@;
+    font-size: 14px;
+    font-weight: 600;
 }
 
 QLabel#settingsValue {
-    color: @ON_SURFACE@;
+    color: @ON_SURFACE_VARIANT@;
     font-size: 13px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
 }
 
 QLabel#settingsValue[adjusted="true"] {
@@ -1006,100 +682,62 @@ QLabel#settingsHint[level="danger"] {
     color: @DANGER@;
 }
 
-/* 旧设置对话框仍保留少量控件（无障碍回退），保持同样的输入风格。 */
-QLabel#opacityValue {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 12px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-}
-
-QLabel#wallpaperPath {
-    color: @TEXT_TERTIARY@;
-    font-size: 12px;
-}
-
-/* ===========================================================================
- * M3 Expressive：大型 IP 栏 / 双列卡片 / IP 详情页 / 跳点列表 / 图标按钮
- *
- * 所有颜色仍走 @TOKEN@（主题切换 / 换强调色自动跟随）。
- * 唯一写死颜色的地方是 resources/icons 里被 QSS 直接引用的图标本身。
- * =========================================================================== */
-
-/* ---------- 图标按钮（iconOnly 属性）---------- */
-
-QPushButton[iconOnly="true"],
-QToolButton[iconOnly="true"] {
-    min-width: 40px;
-    max-width: 40px;
-    min-height: 40px;
-    max-height: 40px;
-    padding: 0;
-    border-radius: 20px;
-    background-color: transparent;
-    border: 1px solid transparent;
-    color: @ON_SURFACE_VARIANT@;
-}
-
-QPushButton[iconOnly="true"]:hover,
-QToolButton[iconOnly="true"]:hover {
-    background-color: @HOVER@;
-    border-color: transparent;
-}
-
-QPushButton[iconOnly="true"]:pressed,
-QToolButton[iconOnly="true"]:pressed {
-    background-color: @PRESSED@;
-    border-color: transparent;
-}
-
-QPushButton[iconOnly="true"]:focus,
-QToolButton[iconOnly="true"]:focus {
-    border-color: @PRIMARY@;
-}
-
-QPushButton[iconOnly="true"]:disabled,
-QToolButton[iconOnly="true"]:disabled {
-    background-color: transparent;
-    color: @TEXT_DISABLED@;
-}
-
-/* tonal / danger 的 icon-only 按钮：底色仍由各自的 #id 规则决定。 */
-
-/* ---------- 大型 IP 栏（展开档头部）---------- */
-
-QWidget#ipBar {
-    background-color: @SURFACE_LOW@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 24px;
-}
-
-QWidget#ipBar:hover {
-    background-color: @HOVER@;
-    border-color: @PRIMARY@;
-}
-
-QWidget#ipBar:pressed {
-    background-color: @PRESSED@;
-    border-color: @PRIMARY@;
-}
-
-QLabel#ipBarRegion {
+/* ---------- Structured node editor ---------- */
+QLabel#nodeEditorSection {
     color: @PRIMARY@;
-    font-size: 32px;
-    font-weight: 800;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 10px 2px 2px 2px;
     background: transparent;
 }
 
-QLabel#ipBarIp {
+QLabel#nodeEditorLabel {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 13px;
+    background: transparent;
+}
+
+QWidget#nodeServerPortRow {
+    background: transparent;
+}
+
+/* Hint line on the expanded bottom-sheet detail page. */
+QLabel#sheetDetailHint {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+    background: transparent;
+}
+
+/* ===========================================================================
+ * M3 Expressive: large IP bar, information cards, IP detail page and hop list.
+ *
+ * All colors use theme placeholders and follow theme or accent changes.
+ * =========================================================================== */
+
+/* ---------- Large IP bar (expanded header) ---------- */
+
+/* Background and hover are painted by M3::Card. */
+
+/* #ipBarRegion is a NodeBadge that paints the region code or globe plus the
+ * status dot, so no background or font rules are needed. */
+
+QLabel#ipBarNode {
     color: @ON_SURFACE@;
     font-size: 16px;
-    font-weight: 600;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-weight: 700;
+    background: transparent;
+}
+
+/* #ipBarProtocol is an M3::Badge (tonal pill with theme colors). */
+
+QLabel#ipBarIp {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
     background: transparent;
 }
 
 QLabel#ipBarLocation {
-    color: @ON_SURFACE_VARIANT@;
+    color: @TEXT_TERTIARY@;
     font-size: 12px;
     background: transparent;
 }
@@ -1108,56 +746,37 @@ QLabel#ipBarLatency {
     color: @SUCCESS@;
     font-size: 12px;
     font-weight: 700;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     background: transparent;
 }
 
-/* 收起态的延迟小字。 */
-QLabel#connectionLatency {
+QLabel#ipBarLatency[available="false"] {
     color: @TEXT_TERTIARY@;
-    font-size: 11px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
-    background: transparent;
 }
 
-/* ---------- 展开态双列卡片 ---------- */
+/* ---------- Expanded cards ---------- */
 
-QWidget#infoCard,
-QWidget#infoCardNode,
-QWidget#infoCardProtocol,
-QWidget#infoCardSpeed {
-    background-color: @SURFACE_LOW@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 22px;
-}
-
-QWidget#infoCard:hover,
-QWidget#infoCardNode:hover,
-QWidget#infoCardProtocol:hover,
-QWidget#infoCardSpeed:hover {
-    background-color: @HOVER@;
-    border-color: @PRIMARY@;
-}
+/* Background, radius and hover are painted by M3::Card. */
 
 QLabel#cardTitle {
-    color: @TEXT_TERTIARY@;
+    color: @ON_SURFACE_VARIANT@;
     font-size: 11px;
     font-weight: 700;
-    /* 一点点上边距，和卡片圆角的上沿拉开呼吸。 */
     padding-top: 2px;
     background: transparent;
 }
 
 QLabel#cardNodeValue,
-QLabel#cardProtocolValue {
+QLabel#cardProtocolValue,
+QLabel#cardLocalValue {
     color: @ON_SURFACE@;
-    font-size: 16px;
-    font-weight: 600;
+    font-size: 18px;
+    font-weight: 700;
     background: transparent;
 }
 
 QLabel#cardNodeSub,
-QLabel#cardProtocolSub {
+QLabel#cardProtocolSub,
+QLabel#cardLocalSub {
     color: @TEXT_TERTIARY@;
     font-size: 11px;
     background: transparent;
@@ -1171,53 +790,124 @@ QLabel#cardSpeedCaption {
 
 QLabel#cardSpeedDown,
 QLabel#cardSpeedUp,
-QLabel#cardSpeedPeak {
+QLabel#cardSpeedPeak,
+QLabel#cardSpeedTotal {
     color: @ON_SURFACE@;
-    font-size: 13px;
-    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 14px;
     background: transparent;
 }
 
-/* ---------- IP 详情页 ---------- */
-
-QWidget#ipDetailPage {
+QLabel#summaryFlag {
+    font-size: 14px;
     background: transparent;
 }
+
+QLabel#summaryStatus {
+    color: @TEXT_TERTIARY@;
+    background-color: @SURFACE_HIGHEST@;
+    border-radius: 7px;
+    padding: 0px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+QLabel#summaryStatus[connected="true"] {
+    color: @SUCCESS@;
+    background-color: @SUCCESS_CONTAINER@;
+}
+
+QLabel#summaryRouting {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
+}
+
+QLabel#ipBarTransport,
+QLabel#ipBarSecurity {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
+    background: transparent;
+}
+
+QLabel#ipBarSeparator {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    background: transparent;
+}
+
+QLabel#ipBarLatency {
+    color: @SUCCESS@;
+    background-color: @SUCCESS_CONTAINER@;
+    border-radius: 7px;
+    padding: 0px 6px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+QLabel#ipBarLatency[available="false"] {
+    color: @TEXT_TERTIARY@;
+    background-color: @SURFACE_HIGHEST@;
+}
+
+QLabel#cardFieldCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
+}
+
+QLabel#cardLinkServer,
+QLabel#cardLinkPort,
+QLabel#cardLinkFlow,
+QLabel#cardLinkFingerprint,
+QLabel#cardLinkSni,
+QLabel#cardLinkPath,
+QLabel#cardLinkHost,
+QLabel#cardLinkMux,
+QLabel#cardLinkTls,
+QLabel#cardExitIp,
+QLabel#cardExitLocation {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
+    background: transparent;
+}
+
+QLabel#cardExitMethod {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
+}
+
+QLabel#cardListenScope {
+    color: @ON_SECONDARY_CONTAINER@;
+    background-color: @SECONDARY_CONTAINER@;
+    border-radius: 7px;
+    padding: 0px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+QLabel#cardCoreRuntime,
+QLabel#cardProxyState {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
+}
+
+/* ---------- IP detail page ---------- */
 
 QLabel#ipDetailTitle {
     color: @ON_SURFACE@;
-    font-size: 18px;
+    font-size: 19px;
     font-weight: 700;
     background: transparent;
 }
 
-QWidget#ipDetailField {
-    background-color: @SURFACE_LOW@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 14px;
-}
+/* Detail field cards are M3::Card widgets. The route test button is an
+ * M3::PillButton and needs no widget-level QSS. */
 
-QPushButton#routeTestButton {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_PRIMARY_CONTAINER@;
-    border: 1px solid transparent;
-    border-radius: 20px;
-    padding: 8px 20px;
-    font-weight: 600;
-}
-
-QPushButton#routeTestButton:hover {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
-}
-
-QPushButton#routeTestButton:pressed {
-    background-color: @PRIMARY_CONTAINER_HOVER@;
-}
-
-QPushButton#routeTestButton:disabled {
-    background-color: @SURFACE_HIGH@;
-    color: @TEXT_DISABLED@;
-    border-color: @OUTLINE_VARIANT@;
+QLabel#showHopRouteLabel {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
 }
 
 QCheckBox#showHopRouteSwitch {
@@ -1235,18 +925,18 @@ QLabel#routeStatusLabel[level="danger"] {
 }
 
 QListWidget#hopList {
-    background-color: @SUNKEN@;
+    background-color: @SURFACE_LOWEST@;
     color: @ON_SURFACE@;
-    border: 1px solid @OUTLINE_VARIANT@;
-    border-radius: 12px;
+    border: 1px solid transparent;
+    border-radius: @SHAPE_MD@;
     outline: none;
-    padding: 4px;
+    padding: 6px;
 }
 
 QListWidget#hopList::item {
     color: @ON_SURFACE@;
     padding: 8px 12px;
-    border-radius: 8px;
+    border-radius: @SHAPE_XS@;
 }
 
 QListWidget#hopList::item:hover {
@@ -1254,6 +944,6 @@ QListWidget#hopList::item:hover {
 }
 
 QListWidget#hopList::item:selected {
-    background-color: @PRIMARY_CONTAINER@;
-    color: @ON_SURFACE@;
+    background-color: @SECONDARY_CONTAINER@;
+    color: @ON_SECONDARY_CONTAINER@;
 }

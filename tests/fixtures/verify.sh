@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # tests/fixtures/verify.sh
 #
-# 把 tests/fixtures/*.json 全部重跑一遍 `xray run -c <f> -test`，按文件名前缀断言：
+# Re-run every tests/fixtures/*.json through `xray run -c <file> -test` and
+# assert on the file-name prefix:
 #
-#   <普通名>.json        正向 fixture    期望 exit == 0
-#   invalid-*.json       反向 fixture    期望 exit != 0   （内核明确拒绝）
-#   specgap-*.json       投机/缺口探针  期望 exit == 0 且「行为可疑」——
-#                                        这类文件记录的是"内核不拦但应用层必须自己拦"的坑，
-#                                        所以它必须通过，通过本身即是证据。
+#   <name>.json        positive fixture, expected exit == 0
+#   invalid-*.json     negative fixture, expected exit != 0
+#   specgap-*.json     gap probe, expected exit == 0; these document cases the
+#                      core accepts but the application must reject itself.
 #
-# 退出码：0 = 全部符合预期；1 = 有 fixture 不符预期；2 = 内核不存在
+# Exit codes: 0 = all fixtures match, 1 = mismatch, 2 = core not found.
 #
-# 用法：
+# Usage:
 #   bash tests/fixtures/verify.sh
 #   XRAY=/path/to/xray bash tests/fixtures/verify.sh
 set -u
@@ -37,7 +37,7 @@ for f in "$DIR"/*.json; do
 
   case "$name" in
     _*)
-      # 下划线开头 = 探针辅助文件，仍跑但不计入三类统计之外
+      # Files starting with an underscore are auxiliary probes.
       out="$("$XRAY" run -c "$f" -test 2>&1)"; code=$?
       if [ "$code" -eq 0 ]; then
         pass=$((pass+1)); printf '  PASS  %-42s exit=%-3s (探针)\n' "$name" "$code"
@@ -64,7 +64,7 @@ for f in "$DIR"/*.json; do
       if [ "$code" -eq 0 ]; then
         pass=$((pass+1)); printf '  PASS  %-42s exit=%-3s (spec-gap：内核不拦，应用层必须拦)\n' "$name" "$code"
       else
-        # spec-gap 文件若开始失败，说明内核修了，需要复核 MATRIX.md
+        # A failing gap probe means the core changed; re-check the matrix.
         fail=$((fail+1)); failed_list+=("$name")
         printf '  FAIL  %-42s exit=%-3s (内核开始拦截了，请复核 MATRIX.md)\n' "$name" "$code"
         printf '        %s\n' "$(echo "$out" | grep -E 'Failed to|\[Error\]' | tail -1)"

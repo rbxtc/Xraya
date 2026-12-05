@@ -1,18 +1,3 @@
-//
-// parse_trojan.cpp —— trojan:// 解析（CONTRACT.md §4.5）
-//
-// URI：trojan://<password>@<host>:<port>?<query>#<name>
-//
-// 与 vless 的区别只在**协议层**：
-//   · 凭据是 password（percent-decode）而非 uuid；
-//   · security 缺省是 **tls**（vless 是 none）；
-//   · 显式写 security=none → **强制补正为 tls** + "[修正]" warning。
-//     理由：trojan 协议本身依赖 TLS 混淆，真跑 none 必然连不上（SPEC 矩阵"强制补正"）。
-// 传输层与 vless 完全同构 → 复用 parse_internal.h 的 applyStreamQuery()。
-//
-// 注意：**trojan + reality 是合法的**（qa 72 格矩阵实测 vmess/vless/trojan/ss
-// × reality × tcp 全 exit 0）。不要在这里按旧认知禁掉 reality。
-//
 
 #include "UriParser.h"
 #include "parse_internal.h"
@@ -37,7 +22,6 @@ namespace UriParser::detail {
 
 ParseOutcome parseTrojan(const QString &uri)
 {
-    // —— ① 通用切分 ——
     UriParts parts;
     ParseError splitError;
     if (!splitUri(uri, &parts, &splitError)) {
@@ -52,7 +36,6 @@ ParseOutcome parseTrojan(const QString &uri)
     splitHostPort(parts.authorityAndPath, &userinfo, &hasUserInfo, &host, &portText);
     Q_UNUSED(hasUserInfo);
 
-    // 密码必须 percent-decode（机场会把特殊字符编码成 %40 之类）
     const QString password = QUrl::fromPercentEncoding(userinfo.toUtf8());
     if (password.isEmpty()) {
         return failure(codes::kNodeField, QStringLiteral("password"),
@@ -83,14 +66,12 @@ ParseOutcome parseTrojan(const QString &uri)
     profile.port = port;
     profile.credentialPw = password;
 
-    // —— ③ 传输层（含 trojan 的 security 缺省 tls / 强制补正逻辑）——
     ParseError streamError;
     if (!applyStreamQuery(parts.queryRaw, Protocol::Trojan, &profile, &outcome.warnings,
                           &streamError)) {
         return failure(streamError.code, streamError.field, streamError.detail);
     }
 
-    // —— ④ 名称 ——
     const QString fallback = QStringLiteral("trojan-%1:%2").arg(profile.server).arg(profile.port);
     profile.name = finalizeName(QUrl::fromPercentEncoding(parts.fragmentRaw.toUtf8()), fallback);
 

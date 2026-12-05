@@ -1,37 +1,35 @@
 #!/bin/bash
 # ============================================================================
-# 防丢脚本 —— 让 DSH 意外关闭时工作不丢
+# Autosave helper: keeps work safe when the editing session terminates abruptly.
 #
-# 用法：在你开的终端里跑一次（而不是在 DSH 里跑）：
-#     ~/xraya-guard.sh &
+# Usage (run it in a normal terminal):
+#     scripts/xraya-guard.sh &
 #
-# 它会做什么：
-#   1. 每 30 秒把项目快照提交到一个**独立的 git 仓库**（.autosave/），
-#      完全不碰你现在的主仓库，不会干扰任何 git 操作
-#   2. 记录最近 200 个快照，超过自动清理最老的
+# Behavior:
+#   1. Commits a project snapshot every 30 seconds into a separate git
+#      repository under ~/.xraya-autosave without touching the working tree.
+#   2. Keeps the most recent 200 snapshots and prunes older ones.
 #
-# 怎么恢复：
-#     ls ~/.xraya-autosave/            # 看历史快照
-#     ~/xraya-restore.sh <时间戳>      # 恢复到某个快照
+# Restore:
+#     scripts/xraya-restore.sh                 # list snapshots
+#     scripts/xraya-restore.sh <timestamp>     # restore one snapshot
 # ============================================================================
 
 set -u
 
-# 项目根：默认取**脚本所在的仓库根**，而不是某台机器的绝对路径。
-# 公开仓库里写死 /mnt/data/Xraya 对任何 clone 下来的人都是无效默认值
-# （脚本会指向不存在的目录），所以这里用脚本自身位置反推。
-# 仍可用第一个参数覆盖。
+# Project root defaults to the repository containing this script. An explicit
+# first argument overrides it.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_PROJECT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 PROJECT="${1:-$DEFAULT_PROJECT}"
 SAVE_DIR="$HOME/.xraya-autosave"
-INTERVAL=30          # 秒
-KEEP=200             # 保留多少个快照
+INTERVAL=30          # seconds between snapshots
+KEEP=200             # number of snapshots to keep
 
 mkdir -p "$SAVE_DIR"
 cd "$SAVE_DIR" || exit 1
 
-# 首次初始化
+# First-run initialization.
 if [ ! -d .git ]; then
     git init -q
     git config user.email "autosave@xraya.local"
@@ -42,7 +40,7 @@ fi
 echo "[guard] 开始监视 $PROJECT，每 ${INTERVAL}s 快照一次（Ctrl-C 停止）"
 
 while true; do
-    # 用 rsync 同步（排除 build 目录，太占空间）
+    # Mirror the tree, excluding build output and caches.
     rsync -a --delete \
         --exclude='build*' \
         --exclude='.git' \
@@ -54,7 +52,7 @@ while true; do
     if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         git add -A >/dev/null 2>&1
         git commit -q -m "autosave $(date '+%Y-%m-%d %H:%M:%S')" 2>/dev/null
-        # 清理旧快照
+        # Prune snapshots beyond KEEP.
         COUNT=$(git rev-list --count HEAD 2>/dev/null || echo 0)
         if [ "$COUNT" -gt "$KEEP" ]; then
             KEEP_HASH=$(git rev-list HEAD | tail -1)

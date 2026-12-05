@@ -1,15 +1,16 @@
 #include "SettingsPage.h"
 
+#include "Autostart.h"
 #include "CoreLocator.h"
 #include "Paths.h"
+#include "RoutingRule.h"
+#include "RoutingRulesDialog.h"
 #include "Profile.h"
 #include "Settings.h"
 #include "Theme.h"
 
 #include <QButtonGroup>
-#include <QCheckBox>
 #include <QColor>
-#include <QComboBox>
 #include <QDesktopServices>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -23,33 +24,22 @@
 #include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
-// QResizeEvent：resizeEvent() 只夹单列宽度（见头文件，不切换列数）。
 #include <QResizeEvent>
 #include <QSettings>
 #include <QScrollArea>
-#include <QSlider>
-#include <QSpinBox>
+#include <QStyle>
+#include <QSysInfo>
 #include <QTimer>
-#include <QToolButton>
 #include <QUrl>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 
+#include <utility>
+
 namespace {
 
-// 单列内容的最大宽度：设置页最怕横向拉满到 1200px，眼睛要来回扫。
-// 720 是"标签 + 控件"一行都舒服的宽度。
-//
-// 布局约束（2026-11-29）：本页**严格单列**，这个常量决定单列的内容宽度上限；
-// 超宽窗口下多余空间留在右侧，不再切换成并排两列。
-constexpr int kFormMaxWidth = 720;
+constexpr int kFormMaxWidth = 920;
 
-// 标签列固定宽度（QSS 里 #settingsLabel 没有宽度，靠这里定死）。
-// 80 是"地图透明度 / 界面透明度 / 本地端口"这些最长标签在 13px 下的
-// 对齐值；窄窗口下 96 会把输入控件挤出可视区。
-constexpr int kLabelWidth = 80;
-
-// icon-only 按钮的图标染色：QIcon 不跟随 QSS 的 color，必须按当前主题预先染色。
 QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 20)
 {
     const QIcon source(resourcePath);
@@ -72,145 +62,175 @@ QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 
     return QIcon(canvas);
 }
 
-QLabel *sectionLabel(const QString &text, QWidget *parent)
-{
-    auto *label = new QLabel(text, parent);
-    label->setObjectName(QStringLiteral("settingsSection"));
-    return label;
-}
-
-// 一行「标签 + 控件」，标签固定宽度保证多行左对齐。
-//
-// F8 / F10（UI-STYLE.md §5.3）：
-//   · objectName 统一为 settingsRow —— QSS 里的 `QWidget#settingsRow:hover`
-//     规则靠它命中（整行悬停提亮，提示"这一行可交互"）。没有这个 objectName，
-//     新加的每一行都是"死"的，hover 完全没反馈。
-//   · 必须 setAttribute(WA_StyledBackground, true)：纯 QWidget 不设这个属性时
-//     QSS 的 background **不生效**（#mapTopCard 就是靠这行才画出底的，
-//     见 MainWindow.cpp:384）。漏掉的表现是"hover 规则写了但没反应"，
-//     而且极难查 —— 选择器明明命中，只是控件自己不画背景。
-//   · F10：所有新增行都必须走这个函数，不要各写一份 QHBoxLayout。
-//     一份实现保证：spacing 12、标签 96px 右对齐、objectName 一致。
-QWidget *formRow(const QString &labelText, QWidget *field, QWidget *parent)
+QWidget *formRow(const QString &iconResource, const QString &titleText,
+                 const QString &supportingText, QWidget *field, QWidget *parent,
+                 QLabel **supportingOut = nullptr, const char *level = nullptr)
 {
     auto *row = new QWidget(parent);
     row->setObjectName(QStringLiteral("settingsRow"));
+    row->setAttribute(Qt::WA_Hover, true);
     row->setAttribute(Qt::WA_StyledBackground, true);
     auto *layout = new QHBoxLayout(row);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(12);
+    layout->setContentsMargins(10, 8, 10, 8);
+    layout->setSpacing(14);
 
-    auto *label = new QLabel(labelText, row);
-    label->setObjectName(QStringLiteral("settingsLabel"));
-    label->setFixedWidth(kLabelWidth);
-    label->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto *icon = new QLabel(row);
+    icon->setObjectName(QStringLiteral("settingsRowIcon"));
+    icon->setFixedSize(36, 36);
+    icon->setAlignment(Qt::AlignCenter);
+    icon->setPixmap(themedIcon(iconResource.isEmpty() ? QStringLiteral(":/icons/info.svg")
+                                                      : iconResource,
+                                Theme::palette().onSecondaryContainer, 20)
+                        .pixmap(20, 20));
+    layout->addWidget(icon, 0, Qt::AlignVCenter);
 
-    layout->addWidget(label);
-    layout->addWidget(field, 1);
+    auto *textColumn = new QWidget(row);
+    auto *textLayout = new QVBoxLayout(textColumn);
+    textLayout->setContentsMargins(0, 0, 0, 0);
+    textLayout->setSpacing(2);
+
+    textLayout->addStretch(1);
+
+    auto *title = new QLabel(titleText, textColumn);
+    title->setObjectName(QStringLiteral("settingsLabel"));
+    title->setWordWrap(true);
+    title->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    title->setMinimumWidth(120);
+    title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    textLayout->addWidget(title);
+
+    auto *supporting = new QLabel(supportingText, textColumn);
+    supporting->setObjectName(QStringLiteral("settingsHint"));
+    supporting->setWordWrap(true);
+    supporting->setMinimumWidth(120);
+    supporting->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    if (level != nullptr)
+        supporting->setProperty("level", level);
+    supporting->setVisible(!supportingText.isEmpty());
+    textLayout->addWidget(supporting);
+
+    textLayout->addStretch(1);
+    if (supportingOut != nullptr)
+        *supportingOut = supporting;
+
+    layout->addWidget(textColumn, 1);
+
+    auto *fieldHost = new QWidget(row);
+    auto *fieldLayout = new QHBoxLayout(fieldHost);
+    fieldLayout->setContentsMargins(0, 0, 0, 0);
+    fieldLayout->setSpacing(0);
+    fieldLayout->addWidget(field, 0, Qt::AlignRight | Qt::AlignVCenter);
+    fieldHost->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    layout->addWidget(fieldHost, 0, Qt::AlignVCenter);
+
+    if (auto *edit = qobject_cast<QLineEdit *>(field)) {
+        edit->setMinimumWidth(260);
+        edit->setMaximumWidth(400);
+    } else if (auto *dropdown = qobject_cast<M3::Dropdown *>(field)) {
+        dropdown->setMinimumWidth(180);
+        dropdown->setMaximumWidth(280);
+    } else if (auto *slider = qobject_cast<M3::Slider *>(field)) {
+        slider->setMinimumWidth(200);
+        slider->setMaximumWidth(320);
+    } else if (auto *number = qobject_cast<M3::NumberField *>(field)) {
+        number->setFixedWidth(132);
+    } else if (auto *toggle = qobject_cast<M3::Switch *>(field)) {
+        toggle->setFixedWidth(52);
+    }
     return row;
 }
 
-// 分组卡容器（F10）：每个设置分组都套一层半透明底板，让"这一组从哪到哪"
-// 一眼可见。QSS 用 `QWidget#settingsGroup`（app.qss 的「设置分组卡」一节）。
-//
-// 为什么同样要 WA_StyledBackground：理由同上 —— 不设属性 = QSS 的
-// background-color 静默失效，分组卡会变成"只有边框没有底"的怪东西。
-// 内边距 12 与圆角 12 对齐 app.qss 里 #settingsGroup 的 radius。
+M3::Switch *makeSwitch(const QString &objectName, QWidget *parent, bool checked = false)
+{
+    auto *toggle = new M3::Switch(parent);
+    toggle->setObjectName(objectName);
+    toggle->setChecked(checked);
+    return toggle;
+}
+
 QWidget *settingsGroup(QWidget *parent)
 {
-    auto *box = new QWidget(parent);
+    auto *box = new M3::Card(M3::CardRole::SurfaceContainer, M3::Shape::Xl, parent);
     box->setObjectName(QStringLiteral("settingsGroup"));
-    box->setAttribute(Qt::WA_StyledBackground, true);
     return box;
 }
 
-// 给分组卡里加行的统一入口：外层 QVBoxLayout 由调用方持有。
-QVBoxLayout *groupLayout(QWidget *box, QVBoxLayout *root)
+QVBoxLayout *settingsGroupBlock(QVBoxLayout *root, const QString &title, QWidget *parent)
 {
+    auto *block = new QWidget(parent);
+    block->setObjectName(QStringLiteral("settingsGroupBlock"));
+    block->setAttribute(Qt::WA_StyledBackground, true);
+
+    auto *blockLayout = new QVBoxLayout(block);
+    blockLayout->setContentsMargins(0, 0, 0, 0);
+    blockLayout->setSpacing(8);
+
+    auto *label = new QLabel(title, block);
+    label->setObjectName(QStringLiteral("settingsSection"));
+    blockLayout->addWidget(label);
+
+    auto *box = settingsGroup(block);
     auto *inner = new QVBoxLayout(box);
     inner->setContentsMargins(16, 12, 16, 12);
-    // 组内行距 4：行本身有 40px 最小高度与 hover 底色，靠行高形成节奏；
-    // 组间 20 才是"换了一组"的感知来源。
     inner->setSpacing(4);
-    root->addWidget(box);
+    blockLayout->addWidget(box);
+
+    root->addWidget(block);
     return inner;
 }
 
 } // namespace
 
 SettingsPage::SettingsPage(QWidget *parent)
-    : QWidget(parent)
+    : M3::Page(QStringLiteral(":/icons/settings.svg"), QStringLiteral("设置"),
+               QStringLiteral("外观、连接与数据管理。改动即时生效并自动保存。"), parent)
 {
-    auto *outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
+    auto *outer = bodyLayout();
 
-    auto *header = new QVBoxLayout;
-    header->setContentsMargins(0, 0, 0, 0);
-    header->setSpacing(2);
-    auto *title = new QLabel(QStringLiteral("设置"), this);
-    title->setObjectName(QStringLiteral("pageTitle"));
-    header->addWidget(title);
-    auto *subtitle = new QLabel(QStringLiteral("外观、连接与数据管理。改动即时生效并自动保存。"), this);
-    subtitle->setObjectName(QStringLiteral("pageSubtitle"));
-    header->addWidget(subtitle);
-    outer->addLayout(header);
-
-    // 可滚动：设置项会越来越多，小窗口下不能把底部的项挤出去。
     auto *scroll = new QScrollArea(this);
+    scroll->setObjectName(QStringLiteral("settingsScroll"));
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setMaximumWidth(960);
 
-    // ---- 整页布局：严格单列纵向排列 ----
-    //
-    // 用户明确要求（2026-11-29）：设置页禁止多列 / 网格 / 左右并排。
-    // 所以这里不再按宽度在两列与单列之间切换，而是一条固定的纵向流：
-    //   外观 → 连接 → 数据 → 关于
-    // 每个分组自身也是一张卡、组内行继续纵向排列。
-    // 单列的内容宽度仍受 kFormMaxWidth 约束，超宽窗口下多余空间留在右侧。
     auto *column = new QWidget;
     column->setObjectName(QStringLiteral("settingsColumn"));
-    // 初始给一个最小可用宽度；真实宽度在第一次 resizeEvent 里按页面宽度夹取。
-    column->setFixedWidth(360);
+    column->setFixedWidth(920);
     m_column = column;
 
     auto *root = new QVBoxLayout(column);
-    root->setContentsMargins(0, 12, 0, 12);
-    // 组与组的间距 20：分组卡内部行距只有 4，
-    // 组间留白是"换了一组"的感知来源。
-    root->setSpacing(20);
+    root->setContentsMargins(0, 16, 0, 24);
+    root->setSpacing(24);
     buildAppearance(root);
     buildConnection(root);
+    buildSystem(root);
     buildData(root);
     buildAbout(root);
     root->addStretch(1);
 
-    // QScrollArea 需要 QWidget 作为内容；外层 QHBoxLayout + 尾部 stretch
-    // 让单列**贴左**。列宽由 resizeEvent 夹到 min(720, 可用宽度)。
     auto *host = new QWidget;
     host->setObjectName(QStringLiteral("settingsContent"));
     auto *hostLayout = new QHBoxLayout(host);
     hostLayout->setContentsMargins(0, 0, 0, 0);
     hostLayout->setSpacing(0);
+    hostLayout->addStretch(1);
     hostLayout->addWidget(column, 0, Qt::AlignTop);
     hostLayout->addStretch(1);
 
     scroll->setWidget(host);
 
-    // ⚠️ 这行必须在 scroll->setWidget(host) **之后**（顺序是会踩坑的，别调换）：
-    //   QScrollArea::setWidget() 会把塞进去的控件**强制设成
-    //   autoFillBackground(true)**（它认为"内容控件应该自己刷底"）。
-    //   于是整块设置内容用 QPalette::Window（当前主题的窗口色）刷一遍，
-    //   把整页底板（Theme::palette().pageSurface）盖住 —— 实测症状正是
-    //   "设置页是一整块比其它页亮一档的灰底"。
-    //   app.qss 那边用 `QScrollArea QWidget#qt_scrollarea_viewport` 只把
-    //   viewport 刷透明了，**内容控件**这一层不在它的管辖内（那段注释里也写了：
-    //   "内容控件默认不画背景；只有被显式设了 autoFillBackground 时才需要处理"）。
-    //   这里就是那个例外 —— 在 C++ 里关掉最稳，不必为它加一条 QSS 规则。
     host->setAutoFillBackground(false);
 
-    outer->addWidget(scroll, 1);
+    auto *scrollHost = new QWidget(this);
+    auto *scrollHostLayout = new QHBoxLayout(scrollHost);
+    scrollHostLayout->setContentsMargins(0, 0, 0, 0);
+    scrollHostLayout->setSpacing(0);
+    scrollHostLayout->addStretch(1);
+    scrollHostLayout->addWidget(scroll, 0);
+    scrollHostLayout->addStretch(1);
+    outer->addWidget(scrollHost, 1);
+    m_scroll = scroll;
 
     reload();
 }
@@ -219,19 +239,17 @@ void SettingsPage::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
 
-    // 严格单列：这里只改宽度，不改变列数 / 不搬动任何分组。
-    // 预留 16px 给纵向滚动条与描边，避免出现横向滚动。
+    const int scrollWidth = qBound(320, event->size().width() - 48, 960);
+    if (m_scroll)
+        m_scroll->setFixedWidth(scrollWidth);
     if (m_column) {
-        const int available = qMax(320, event->size().width() - 16);
+        const int available = qMax(280, scrollWidth - 40);
         m_column->setFixedWidth(qMin(kFormMaxWidth, available));
     }
 }
 
 SettingsPage::~SettingsPage()
 {
-    // 见头文件：版本探测是异步的，用户可能在 5s 超时内就关掉窗口。
-    // 这里显式收掉，避免 Qt 打印 "QProcess: Destroyed while process is still running"
-    // 以及留下未回收的子进程。
     if (m_versionProbe && m_versionProbe->state() != QProcess::NotRunning) {
         m_versionProbe->kill();
         m_versionProbe->waitForFinished(300);
@@ -240,57 +258,34 @@ SettingsPage::~SettingsPage()
 
 void SettingsPage::buildAppearance(QVBoxLayout *root)
 {
-    root->addWidget(sectionLabel(QStringLiteral("外观"), this));
+    auto *g = settingsGroupBlock(root, QStringLiteral("外观"), this);
 
-    // 每个分组用一张半透明卡片兜住：分组标题留在卡片外，
-    // 卡片负责"这一组从哪到哪"的视觉边界。理由见 settingsGroup() 的注释。
-    auto *card = settingsGroup(this);
-    auto *g = groupLayout(card, root);
-
-    // ---- 主题（深色 / 浅色）----
-    // 分段按钮而不是下拉框：只有两个选项，分段一眼可见当前值，
-    // 也符合 Material 3 的 segmented button 语言。
     auto *themeRow = new QWidget(this);
     auto *themeLayout = new QHBoxLayout(themeRow);
     themeLayout->setContentsMargins(0, 0, 0, 0);
     themeLayout->setSpacing(8);
 
-    auto *segment = new QWidget(themeRow);
-    segment->setObjectName(QStringLiteral("themeSegment"));
-    auto *segmentLayout = new QHBoxLayout(segment);
-    segmentLayout->setContentsMargins(4, 4, 4, 4);
-    segmentLayout->setSpacing(2);
-
-    m_themeGroup = new QButtonGroup(segment);
-    m_themeGroup->setExclusive(true);
-    struct ThemeOption { const char *text; int mode; };
-    static const ThemeOption kThemeOptions[] = {{"深色", 0}, {"浅色", 1}};
-    for (const ThemeOption &option : kThemeOptions) {
-        auto *button = new QToolButton(segment);
-        button->setObjectName(QStringLiteral("segmentButton"));
-        button->setText(QString::fromUtf8(option.text));
-        button->setCheckable(true);
-        button->setCursor(Qt::PointingHandCursor);
-        m_themeGroup->addButton(button, option.mode);
-        segmentLayout->addWidget(button);
-        connect(button, &QToolButton::clicked, this, [this, mode = option.mode] {
-            emit themeModeChanged(mode);
-            QSettings().setValue(QStringLiteral("ui/themeMode"), mode);
-        });
-    }
-    m_themeGroup->button(0)->setChecked(true);
-
-    themeLayout->addWidget(segment);
+    m_themeSegment = new M3::SegmentedControl(themeRow);
+    m_themeSegment->setObjectName(QStringLiteral("themeSegment"));
+    m_themeSegment->addOption(QStringLiteral("深色"), QStringLiteral(":/icons/moon.svg"));
+    m_themeSegment->addOption(QStringLiteral("浅色"), QStringLiteral(":/icons/sun.svg"));
+    connect(m_themeSegment, &M3::SegmentedControl::currentChanged, this, [this](int mode) {
+        emit themeModeChanged(mode);
+        QSettings().setValue(QStringLiteral("ui/themeMode"), mode);
+    });
+    themeLayout->addWidget(m_themeSegment);
     themeLayout->addStretch(1);
-    g->addWidget(formRow(QStringLiteral("主题"), themeRow, this));
+    themeRow->setMinimumWidth(260);
+    g->addWidget(formRow(QStringLiteral(":/icons/palette.svg"), QStringLiteral("主题"),
+                         QStringLiteral("深色 / 浅色即时切换，整套色调板同步更新。"),
+                         themeRow, this));
 
-    // ---- 地图透明度 ----
     auto *mapSliderRow = new QWidget(this);
     auto *mapLayout = new QHBoxLayout(mapSliderRow);
     mapLayout->setContentsMargins(0, 0, 0, 0);
     mapLayout->setSpacing(12);
 
-    m_mapOpacity = new QSlider(Qt::Horizontal, mapSliderRow);
+    m_mapOpacity = new M3::Slider(mapSliderRow);
     m_mapOpacity->setRange(0, 100);
     m_mapOpacityValue = new QLabel(QStringLiteral("100%"), mapSliderRow);
     m_mapOpacityValue->setObjectName(QStringLiteral("settingsValue"));
@@ -299,7 +294,10 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
 
     mapLayout->addWidget(m_mapOpacity, 1);
     mapLayout->addWidget(m_mapOpacityValue);
-    g->addWidget(formRow(QStringLiteral("地图透明度"), mapSliderRow, this));
+    mapSliderRow->setFixedWidth(340);
+    g->addWidget(formRow(QStringLiteral(":/icons/layers.svg"), QStringLiteral("地图透明度"),
+                         QStringLiteral("只影响地图底图；0% 时完全隐去，保留壁纸。"),
+                         mapSliderRow, this));
 
     connect(m_mapOpacity, &QSlider::valueChanged, this, [this](int v) {
         m_mapOpacityValue->setText(QStringLiteral("%1%").arg(v));
@@ -307,13 +305,12 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
         QSettings().setValue(QStringLiteral("ui/mapOpacity"), v);
     });
 
-    // ---- 界面透明度 ----
     auto *uiSliderRow = new QWidget(this);
     auto *uiLayout = new QHBoxLayout(uiSliderRow);
     uiLayout->setContentsMargins(0, 0, 0, 0);
     uiLayout->setSpacing(12);
 
-    m_uiOpacity = new QSlider(Qt::Horizontal, uiSliderRow);
+    m_uiOpacity = new M3::Slider(uiSliderRow);
     m_uiOpacity->setRange(kMinUiOpacity, 100);
     m_uiOpacityValue = new QLabel(QStringLiteral("100%"), uiSliderRow);
     m_uiOpacityValue->setObjectName(QStringLiteral("settingsValue"));
@@ -322,7 +319,11 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
 
     uiLayout->addWidget(m_uiOpacity, 1);
     uiLayout->addWidget(m_uiOpacityValue);
-    g->addWidget(formRow(QStringLiteral("界面透明度"), uiSliderRow, this));
+    uiSliderRow->setFixedWidth(340);
+    g->addWidget(formRow(QStringLiteral(":/icons/opacity.svg"), QStringLiteral("界面透明度"),
+                         QStringLiteral("最低 %1%：再低面板几乎看不见，会无法点回设置。")
+                             .arg(kMinUiOpacity),
+                         uiSliderRow, this));
 
     connect(m_uiOpacity, &QSlider::valueChanged, this, [this](int v) {
         m_uiOpacityValue->setText(QStringLiteral("%1%").arg(v));
@@ -330,23 +331,14 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
         QSettings().setValue(QStringLiteral("ui/uiOpacity"), v);
     });
 
-    auto *uiHint = new QLabel(
-        QStringLiteral("最低 %1%%：再低面板几乎看不见，会无法点回设置。").arg(kMinUiOpacity), this);
-    uiHint->setObjectName(QStringLiteral("settingsHint"));
-    uiHint->setWordWrap(true);
-    g->addWidget(formRow(QString(), uiHint, this));
-
-    // ---- 强调色 ----
     m_accentRow = new QWidget(this);
     auto *accentLayout = new QHBoxLayout(m_accentRow);
     accentLayout->setContentsMargins(0, 0, 0, 0);
     accentLayout->setSpacing(8);
 
     struct Preset { const char *name; const char *hex; };
-    // 全部选择"白字可读"的深度档位：强调色还会被用作实心按钮底色，
-    // 过浅的色（旧版的浅琥珀）会让白字对比度掉到 2:1 以下。
     static const Preset kPresets[] = {
-        {"靛蓝", "#4C8DF6"},   // 默认（Google 蓝）
+        {"靛蓝", "#4C8DF6"},
         {"天青", "#0E8FA8"},
         {"翠绿", "#1E9E63"},
         {"琥珀", "#B26A00"},
@@ -360,29 +352,24 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     auto *group = new QButtonGroup(m_accentRow);
     group->setExclusive(true);
     for (const Preset &preset : kPresets) {
-        auto *swatch = new QToolButton(m_accentRow);
-        swatch->setObjectName(QStringLiteral("accentSwatch"));
-        swatch->setFixedSize(26, 26);
-        swatch->setCursor(Qt::PointingHandCursor);
-        swatch->setToolTip(QString::fromUtf8(preset.name));
-        swatch->setCheckable(true);
         const QString hex = QString::fromLatin1(preset.hex);
+        auto *swatch = new M3::ColorSwatch(QColor(hex), m_accentRow);
+        swatch->setObjectName(QStringLiteral("accentSwatch"));
+        swatch->setToolTip(QString::fromUtf8(preset.name));
         swatch->setChecked(hex.compare(currentAccent, Qt::CaseInsensitive) == 0);
-        // 只写底色；边框 / 选中环交给 app.qss（带 @ON_SURFACE@ token），
-        // 这样换主题时不用重建色板按钮。
-        swatch->setStyleSheet(QStringLiteral(
-            "QToolButton#accentSwatch { background-color: %1; }").arg(hex));
         group->addButton(swatch);
         accentLayout->addWidget(swatch);
-        connect(swatch, &QToolButton::clicked, this, [this, hex] {
+        connect(swatch, &QAbstractButton::clicked, this, [this, hex] {
             emit accentColorChanged(hex);
             QSettings().setValue(QStringLiteral("ui/accentColor"), hex);
         });
     }
     accentLayout->addStretch(1);
-    g->addWidget(formRow(QStringLiteral("强调色"), m_accentRow, this));
+    m_accentRow->setMinimumWidth(280);
+    g->addWidget(formRow(QStringLiteral(":/icons/colorize.svg"), QStringLiteral("强调色"),
+                         QStringLiteral("强调色只做种子，自动展开为完整色调板；只做点缀。"),
+                         m_accentRow, this));
 
-    // ---- 壁纸 ----
     auto *wallpaperRow = new QWidget(this);
     auto *wallpaperLayout = new QHBoxLayout(wallpaperRow);
     wallpaperLayout->setContentsMargins(0, 0, 0, 0);
@@ -391,29 +378,25 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     m_wallpaperName = new QLabel(wallpaperRow);
     m_wallpaperName->setObjectName(QStringLiteral("settingsValue"));
     m_wallpaperName->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    // 允许换行：窄窗口下"（未选择，使用默认渐变）"这类长文案会把
-    // 后面的选择/清除按钮挤出可视区（520px 实测）。
     m_wallpaperName->setWordWrap(true);
 
-    auto *pickButton = new QPushButton(wallpaperRow);
+    auto *pickButton = new M3::PillButton(QString(), wallpaperRow);
     pickButton->setObjectName(QStringLiteral("settingsWallpaperPick"));
-    pickButton->setText(QString());
+    pickButton->setButtonSize(M3::ButtonSize::Medium);
+    pickButton->setVariant(M3::ButtonVariant::Text);
+    pickButton->setIconOnly(true);
+    pickButton->setLeadingIcon(QStringLiteral(":/icons/image.svg"), 20);
     pickButton->setToolTip(QStringLiteral("选择壁纸图片"));
-    pickButton->setProperty("iconOnly", true);
-    pickButton->setFixedSize(40, 40);
-    pickButton->setIcon(themedIcon(QStringLiteral(":/icons/image.svg"),
-                                   Theme::palette().onSurfaceVariant));
-    pickButton->setIconSize(QSize(20, 20));
     connect(pickButton, &QPushButton::clicked, this, &SettingsPage::pickWallpaper);
-    auto *clearButton = new QPushButton(wallpaperRow);
+    m_iconButtons.append(pickButton);
+    auto *clearButton = new M3::PillButton(QString(), wallpaperRow);
     clearButton->setObjectName(QStringLiteral("settingsWallpaperClear"));
-    clearButton->setText(QString());
+    clearButton->setButtonSize(M3::ButtonSize::Medium);
+    clearButton->setVariant(M3::ButtonVariant::Text);
+    clearButton->setIconOnly(true);
+    clearButton->setLeadingIcon(QStringLiteral(":/icons/trash.svg"), 20);
     clearButton->setToolTip(QStringLiteral("清除壁纸"));
-    clearButton->setProperty("iconOnly", true);
-    clearButton->setFixedSize(40, 40);
-    clearButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
-                                    Theme::palette().onSurfaceVariant));
-    clearButton->setIconSize(QSize(20, 20));
+    m_iconButtons.append(clearButton);
     connect(clearButton, &QPushButton::clicked, this, [this] {
         QSettings().remove(QStringLiteral("ui/wallpaperPath"));
         emit wallpaperCleared();
@@ -423,17 +406,16 @@ void SettingsPage::buildAppearance(QVBoxLayout *root)
     wallpaperLayout->addWidget(m_wallpaperName, 1);
     wallpaperLayout->addWidget(pickButton);
     wallpaperLayout->addWidget(clearButton);
-    g->addWidget(formRow(QStringLiteral("壁纸"), wallpaperRow, this));
+    wallpaperRow->setMinimumWidth(340);
+    g->addWidget(formRow(QStringLiteral(":/icons/image.svg"), QStringLiteral("壁纸"),
+                         QStringLiteral("支持 PNG / JPG / WebP；清除后回到主题默认渐变。"),
+                         wallpaperRow, this));
 }
 
 void SettingsPage::buildConnection(QVBoxLayout *root)
 {
-    root->addWidget(sectionLabel(QStringLiteral("连接"), this));
+    auto *g = settingsGroupBlock(root, QStringLiteral("连接与系统代理"), this);
 
-    auto *group = settingsGroup(this);
-    auto *g = groupLayout(group, root);
-
-    // ---- 内核路径 ----
     auto *coreRow = new QWidget(this);
     auto *coreLayout = new QHBoxLayout(coreRow);
     coreLayout->setContentsMargins(0, 0, 0, 0);
@@ -443,23 +425,23 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
     m_corePath->setPlaceholderText(QStringLiteral("xray 可执行文件路径"));
     m_corePath->setReadOnly(true);
 
-    auto *browseButton = new QPushButton(coreRow);
+    auto *browseButton = new M3::PillButton(QString(), coreRow);
     browseButton->setObjectName(QStringLiteral("settingsCoreBrowse"));
-    browseButton->setText(QString());
+    browseButton->setButtonSize(M3::ButtonSize::Medium);
+    browseButton->setVariant(M3::ButtonVariant::Text);
+    browseButton->setIconOnly(true);
+    browseButton->setLeadingIcon(QStringLiteral(":/icons/folder-open.svg"), 20);
     browseButton->setToolTip(QStringLiteral("浏览、选择 xray 可执行文件"));
-    browseButton->setProperty("iconOnly", true);
-    browseButton->setFixedSize(40, 40);
-    browseButton->setIcon(themedIcon(QStringLiteral(":/icons/folder-open.svg"),
-                                     Theme::palette().onSurfaceVariant));
-    browseButton->setIconSize(QSize(20, 20));
     connect(browseButton, &QPushButton::clicked, this, &SettingsPage::pickCore);
+    m_iconButtons.append(browseButton);
 
     coreLayout->addWidget(m_corePath, 1);
     coreLayout->addWidget(browseButton);
-    g->addWidget(formRow(QStringLiteral("内核"), coreRow, this));
+    coreRow->setMinimumWidth(380);
+    g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"), QStringLiteral("Xray 内核路径"),
+                         QStringLiteral("用于启动 Xray 核心；自动搜索应用目录与系统路径。"),
+                         coreRow, this, &m_coreHint));
 
-    // ---- 本地端口 ----
-    // 用户要知道代理挂在哪个端口，否则浏览器/系统代理没处填。
     auto *portRow = new QWidget(this);
     auto *portLayout = new QHBoxLayout(portRow);
     portLayout->setContentsMargins(0, 0, 0, 0);
@@ -467,141 +449,328 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
 
     auto *socksLabel = new QLabel(QStringLiteral("SOCKS"), portRow);
     socksLabel->setObjectName(QStringLiteral("settingsValue"));
-    m_socksPort = new QSpinBox(portRow);
-    m_socksPort->setRange(1024, 65535);
+    m_socksPort = new M3::NumberField(portRow);
+    m_socksPort->setObjectName(QStringLiteral("socksPortField"));
+    m_socksPort->setRange(1, 65535);
     m_socksPort->setValue(10808);
-    // 窄窗口下限宽：默认 sizeHint 会把「SOCKS + HTTP」两行挤出可视区。
-    m_socksPort->setMinimumWidth(72);
-    m_socksPort->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_socksPort->setMinimumWidth(132);
 
     auto *httpLabel = new QLabel(QStringLiteral("HTTP"), portRow);
     httpLabel->setObjectName(QStringLiteral("settingsValue"));
-    m_httpPort = new QSpinBox(portRow);
-    m_httpPort->setRange(1024, 65535);
+    m_httpPort = new M3::NumberField(portRow);
+    m_httpPort->setObjectName(QStringLiteral("httpPortField"));
+    m_httpPort->setRange(1, 65535);
     m_httpPort->setValue(10809);
-    m_httpPort->setMinimumWidth(72);
-    m_httpPort->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_httpPort->setMinimumWidth(132);
 
     portLayout->addWidget(socksLabel);
     portLayout->addWidget(m_socksPort);
-    portLayout->addSpacing(12);
+    portLayout->addSpacing(16);
     portLayout->addWidget(httpLabel);
     portLayout->addWidget(m_httpPort);
-    portLayout->addStretch(1);
-    g->addWidget(formRow(QStringLiteral("本地端口"), portRow, this));
+    portLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    portRow->setMinimumWidth(320);
+    g->addWidget(formRow(QStringLiteral(":/icons/lan.svg"), QStringLiteral("本地端口"),
+                         QStringLiteral("改动在下次连接时生效；端口被占用会自动向后顺延。"),
+                         portRow, this, &m_portConflictHint));
 
-    connect(m_socksPort, &QSpinBox::valueChanged, this, [this](int v) {
-        // 本页只负责「控件 → 信号」和「界面回显用的 QSettings」。
-        // 权威存储（Settings 单例，settings.json）由 MainWindow 的接线统一写 ——
-        // 写入方只留一个，避免两边各写一次、字段规则悄悄分叉（这正是
-        // "设置页说 2080、连接用 10808" 的成因）。
-        emit socksPortChanged(v);
-        QSettings().setValue(QStringLiteral("net/socksPort"), v);
-    });
-    connect(m_httpPort, &QSpinBox::valueChanged, this, [this](int v) {
-        emit httpPortChanged(v);
-        QSettings().setValue(QStringLiteral("net/httpPort"), v);
-    });
+    auto updatePortConflict = [this] {
+        if (!m_portConflictHint || !m_socksPort || !m_httpPort)
+            return;
+        const bool conflict = m_socksPort->value() == m_httpPort->value();
+        m_portConflictHint->setText(conflict
+                                        ? QStringLiteral("SOCKS 与 HTTP 端口不能相同。")
+                                        : QStringLiteral("改动在下次连接时生效；"
+                                                         "端口被占用会自动向后顺延。"));
+        m_portConflictHint->setProperty("level", conflict ? "danger" : QVariant());
+        m_portConflictHint->style()->unpolish(m_portConflictHint);
+        m_portConflictHint->style()->polish(m_portConflictHint);
+        m_portConflictHint->update();
+    };
 
-    // 端口改动什么时候生效，必须写明白：端口是写进内核配置文件的，
-    // 已连接的进程不会热改 —— 用户按了数字却什么都没发生会以为是 bug。
-    auto *portHint = new QLabel(
-        QStringLiteral("改动在下次连接时生效（内核按新端口重新生成配置）。"
-                       "若端口被占用，会自动向后顺延尝试。"), this);
-    portHint->setObjectName(QStringLiteral("settingsHint"));
-    portHint->setWordWrap(true);
-    g->addWidget(formRow(QString(), portHint, this));
+    connect(m_socksPort, &M3::NumberField::valueChanged, this,
+            [this, updatePortConflict](int v) {
+                emit socksPortChanged(v);
+                QSettings().setValue(QStringLiteral("net/socksPort"), v);
+                updatePortConflict();
+            });
+    connect(m_httpPort, &M3::NumberField::valueChanged, this,
+            [this, updatePortConflict](int v) {
+                emit httpPortChanged(v);
+                QSettings().setValue(QStringLiteral("net/httpPort"), v);
+                updatePortConflict();
+            });
+
+    m_systemProxyMode = new M3::Dropdown(this);
+    m_systemProxyMode->setObjectName(QStringLiteral("systemProxyModeDropdown"));
+    m_systemProxyMode->addItem(QStringLiteral("仅本地端口"));
+    m_systemProxyMode->addItem(QStringLiteral("连接时自动设置系统代理"));
+    m_systemProxyMode->addItem(QStringLiteral("TUN 虚拟网卡（当前构建不可用）"));
+    connect(m_systemProxyMode, &M3::Dropdown::currentIndexChanged, this, [this](int mode) {
+        if (mode >= 2) {
+            const QSignalBlocker blocker(m_systemProxyMode);
+            m_systemProxyMode->setCurrentIndex(0);
+            mode = 0;
+        }
+        emit systemProxyModeChanged(mode);
+        emit systemProxyAutoChanged(mode == 1);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/power.svg"),
+                         QStringLiteral("系统代理接管"),
+                         QStringLiteral("支持 KDE Plasma 与 GNOME；断开或退出时自动恢复原状。"),
+                         m_systemProxyMode, this));
+
+    m_systemProxyBypass = new QLineEdit(this);
+    m_systemProxyBypass->setObjectName(QStringLiteral("systemProxyBypassEdit"));
+    m_systemProxyBypass->setPlaceholderText(
+        QStringLiteral("localhost,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1"));
+    connect(m_systemProxyBypass, &QLineEdit::editingFinished, this, [this] {
+        emit systemProxyBypassChanged(m_systemProxyBypass->text());
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/lan.svg"),
+                         QStringLiteral("系统代理绕过地址"),
+                         QStringLiteral("逗号分隔；支持 CIDR 与 ::1，匹配的地址直连。"),
+                         m_systemProxyBypass, this));
+
+    m_systemProxyNow = makeSwitch(QStringLiteral("systemProxyNowSwitch"), this);
+    connect(m_systemProxyNow, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit systemProxyToggled(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"),
+                         QStringLiteral("立即启用系统代理"),
+                         QStringLiteral("接管 HTTP / HTTPS / SOCKS5；关闭时恢复接管前的设置，"
+                                        "退出应用会安全清理。"),
+                         m_systemProxyNow, this));
+
+    m_routingMode = new M3::Dropdown(this);
+    m_routingMode->setObjectName(QStringLiteral("routingModeDropdown"));
+    m_routingMode->addItem(QStringLiteral("规则分流（绕过局域网与大陆）"));
+    m_routingMode->addItem(QStringLiteral("全局代理"));
+    m_routingMode->addItem(QStringLiteral("全局直连"));
+    m_routingMode->addItem(QStringLiteral("纯自定义规则模式"));
+    connect(m_routingMode, &M3::Dropdown::currentIndexChanged, this, [this](int index) {
+        emit routingModeChanged(index);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"), QStringLiteral("路由模式"),
+                         QStringLiteral("规则分流绕过私网与大陆站点；纯自定义只执行你写的规则。"
+                                        "完整编辑在「规则」页。"),
+                         m_routingMode, this));
+
+    m_allowLan = makeSwitch(QStringLiteral("allowLanSwitch"), this);
+    connect(m_allowLan, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit allowLanChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/lan.svg"), QStringLiteral("允许局域网连接 (LAN)"),
+                         QStringLiteral("开启后绑定 0.0.0.0，同一局域网的设备也能使用本机代理；"
+                                        "关闭时只绑定 127.0.0.1。"),
+                         m_allowLan, this));
+
+    // ---- Mux ----
+    m_mux = makeSwitch(QStringLiteral("muxSwitch"), this);
+    connect(m_mux, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit muxChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/layers.svg"), QStringLiteral("Mux 多路复用"),
+                         QStringLiteral("多条连接复用一条底层连接；VLESS xhttp / Vision "
+                                        "流控节点通常建议保持关闭以发挥最佳性能。"),
+                         m_mux, this));
+
+    m_allowInsecure = makeSwitch(QStringLiteral("allowInsecureSwitch"), this);
+    connect(m_allowInsecure, &QAbstractButton::toggled, this, [this](bool checked) {
+        if (m_allowInsecureHint) {
+            m_allowInsecureHint->setText(
+                checked ? QStringLiteral("⚠ 当前 Xray 26.x 已移除 allowInsecure：开启不会写入配置，"
+                                         "连接时会给出警告。请改用有效证书。")
+                        : QString());
+            m_allowInsecureHint->setVisible(checked);
+        }
+        emit allowInsecureChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/signal.svg"), QStringLiteral("允许不安全 TLS"),
+                         QStringLiteral("跳过证书校验；仅用于自签名测试环境。"),
+                         m_allowInsecure, this, &m_allowInsecureHint, "danger"));
+    m_allowInsecureHint->setVisible(false);
+}
+
+void SettingsPage::buildSystem(QVBoxLayout *root)
+{
+    auto *g = settingsGroupBlock(root, QStringLiteral("测速与连接诊断"), this);
+
+    auto *urlRow = new QWidget(this);
+    auto *urlLayout = new QHBoxLayout(urlRow);
+    urlLayout->setContentsMargins(0, 0, 0, 0);
+    urlLayout->setSpacing(6);
+    m_realDelayUrl = new QLineEdit(urlRow);
+    m_realDelayUrl->setObjectName(QStringLiteral("realDelayUrlEdit"));
+    m_realDelayUrl->setPlaceholderText(QStringLiteral("https://www.gstatic.com/generate_204"));
+    m_realDelayUrl->setMinimumWidth(220);
+    connect(m_realDelayUrl, &QLineEdit::editingFinished, this, [this] {
+        emit realDelayUrlChanged(m_realDelayUrl->text().trimmed());
+    });
+    auto *gstatic = new M3::PillButton(QStringLiteral("gstatic"), urlRow);
+    gstatic->setObjectName(QStringLiteral("realDelayPresetGstatic"));
+    gstatic->setButtonSize(M3::ButtonSize::Small);
+    gstatic->setVariant(M3::ButtonVariant::Text);
+    connect(gstatic, &QPushButton::clicked, this, [this] {
+        m_realDelayUrl->setText(QStringLiteral("https://www.gstatic.com/generate_204"));
+        emit realDelayUrlChanged(m_realDelayUrl->text());
+    });
+    auto *cloudflare = new M3::PillButton(QStringLiteral("cloudflare"), urlRow);
+    cloudflare->setObjectName(QStringLiteral("realDelayPresetCloudflare"));
+    cloudflare->setButtonSize(M3::ButtonSize::Small);
+    cloudflare->setVariant(M3::ButtonVariant::Text);
+    connect(cloudflare, &QPushButton::clicked, this, [this] {
+        m_realDelayUrl->setText(QStringLiteral("https://cp.cloudflare.com/generate_204"));
+        emit realDelayUrlChanged(m_realDelayUrl->text());
+    });
+    urlLayout->addWidget(m_realDelayUrl, 1);
+    urlLayout->addWidget(gstatic);
+    urlLayout->addWidget(cloudflare);
+    g->addWidget(formRow(QStringLiteral(":/icons/signal.svg"),
+                         QStringLiteral("真测速目标 URL"),
+                         QStringLiteral("建议使用 generate_204 类接口；支持并发与取消。"),
+                         urlRow, this));
+
+    auto *probeRow = new QWidget(this);
+    auto *probeLayout = new QHBoxLayout(probeRow);
+    probeLayout->setContentsMargins(0, 0, 0, 0);
+    probeLayout->setSpacing(8);
+    probeLayout->addWidget(new QLabel(QStringLiteral("并发"), probeRow));
+    m_realDelayConcurrency = new M3::NumberField(probeRow);
+    m_realDelayConcurrency->setObjectName(QStringLiteral("realDelayConcurrencyField"));
+    m_realDelayConcurrency->setRange(1, 32);
+    m_realDelayConcurrency->setValue(8);
+    m_realDelayConcurrency->setMinimumWidth(132);
+    connect(m_realDelayConcurrency, &M3::NumberField::valueChanged, this,
+            [this](int value) { emit realDelayConcurrencyChanged(value); });
+    probeLayout->addWidget(m_realDelayConcurrency);
+    probeLayout->addSpacing(12);
+    probeLayout->addWidget(new QLabel(QStringLiteral("超时(ms)"), probeRow));
+    m_realDelayTimeout = new M3::NumberField(probeRow);
+    m_realDelayTimeout->setObjectName(QStringLiteral("realDelayTimeoutField"));
+    m_realDelayTimeout->setRange(1000, 60000);
+    m_realDelayTimeout->setValue(8000);
+    m_realDelayTimeout->setStep(500);
+    m_realDelayTimeout->setMinimumWidth(132);
+    connect(m_realDelayTimeout, &M3::NumberField::valueChanged, this,
+            [this](int ms) { emit realDelayTimeoutChanged(ms); });
+    probeLayout->addWidget(m_realDelayTimeout);
+    g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"),
+                         QStringLiteral("测速并发数与超时"),
+                         QStringLiteral("并发过高会打满文件描述符；超时用于判定「节点已失效」。"),
+                         probeRow, this));
+
+    m_exitIpLookup = makeSwitch(QStringLiteral("exitIpLookupSwitch"), this, true);
+    connect(m_exitIpLookup, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit exitIpLookupChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"),
+                         QStringLiteral("出口 IP 查询"),
+                         QStringLiteral("连接后查询出口 IP 与归属地，用于地图标点；"
+                                        "关闭可减少第三方请求。"),
+                         m_exitIpLookup, this));
+
+    m_dnsEnabled = makeSwitch(QStringLiteral("dnsEnabledSwitch"), this);
+    connect(m_dnsEnabled, &QAbstractButton::toggled, this, [this](bool checked) {
+        if (m_dnsRemote)
+            m_dnsRemote->setEnabled(checked);
+        if (m_dnsDirect)
+            m_dnsDirect->setEnabled(checked);
+        emit dnsEnabledChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/database.svg"), QStringLiteral("安全 DNS"),
+                         QStringLiteral("由内核接管 DNS，代理流量走远程 DoH，避免 DNS 泄漏。"),
+                         m_dnsEnabled, this));
+
+    m_dnsRemote = new QLineEdit(this);
+    m_dnsRemote->setObjectName(QStringLiteral("dnsRemoteEdit"));
+    m_dnsRemote->setPlaceholderText(QStringLiteral("https://1.1.1.1/dns-query"));
+    connect(m_dnsRemote, &QLineEdit::editingFinished, this, [this] {
+        emit dnsRemoteChanged(m_dnsRemote->text().trimmed());
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"), QStringLiteral("远程 DNS"),
+                         QStringLiteral("用于代理流量（DoH / 经代理解析）。"),
+                         m_dnsRemote, this));
+
+    m_dnsDirect = new QLineEdit(this);
+    m_dnsDirect->setObjectName(QStringLiteral("dnsDirectEdit"));
+    m_dnsDirect->setPlaceholderText(QStringLiteral("223.5.5.5"));
+    connect(m_dnsDirect, &QLineEdit::editingFinished, this, [this] {
+        emit dnsDirectChanged(m_dnsDirect->text().trimmed());
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/lan.svg"), QStringLiteral("直连 DNS"),
+                         QStringLiteral("只用于国内直连域名解析。"),
+                         m_dnsDirect, this));
 }
 
 void SettingsPage::buildData(QVBoxLayout *root)
 {
-    root->addWidget(sectionLabel(QStringLiteral("数据"), this));
+    auto *g = settingsGroupBlock(root, QStringLiteral("系统与启动"), this);
 
-    auto *group = settingsGroup(this);
-    auto *g = groupLayout(group, root);
-
-    // ---- 地理定位方式 ----
-    // 三档：名称启发式（离线、零请求）/ 离线 GeoIP 库 / 在线 API。
-    // 默认用启发式：不联网、瞬时、绝大多数机场节点名里就带地名。
-    m_geoMode = new QComboBox(this);
-    m_geoMode->addItem(QStringLiteral("名称启发式（离线，推荐）"));
-    m_geoMode->addItem(QStringLiteral("离线 GeoIP 库"));
-    m_geoMode->addItem(QStringLiteral("在线 API（ip-api.com）"));
-    m_geoMode->setCurrentIndex(0);
-    g->addWidget(formRow(QStringLiteral("定位方式"), m_geoMode, this));
-
-    connect(m_geoMode, &QComboBox::currentIndexChanged, this, [this](int idx) {
-        // 同上：这里只广播 + 写回显用的 QSettings；
-        // Settings 单例（权威）由 MainWindow 的接线写。
-        emit geoModeChanged(idx);
-        QSettings().setValue(QStringLiteral("geo/mode"), idx);
+    m_autostart = makeSwitch(QStringLiteral("autostartSwitch"), this);
+    connect(m_autostart, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit autostartChanged(checked);
     });
+    g->addWidget(formRow(QStringLiteral(":/icons/refresh.svg"), QStringLiteral("开机自启动"),
+                         QStringLiteral("写入 ~/.config/autostart/xraya.desktop，"
+                                        "不依赖 systemd / root 权限。"),
+                         m_autostart, this));
 
-    auto *geoHint = new QLabel(
-        QStringLiteral("名称启发式：从节点名里识别国家/城市，不发起任何网络请求。"
-                       "在线 API 会把节点地址发给第三方，仅在需要时启用。"),
-        this);
-    geoHint->setObjectName(QStringLiteral("settingsHint"));
-    geoHint->setWordWrap(true);
-    g->addWidget(formRow(QString(), geoHint, this));
+    m_autoConnectLast = makeSwitch(QStringLiteral("autoConnectLastSwitch"), this);
+    connect(m_autoConnectLast, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit autoConnectLastChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/power.svg"),
+                         QStringLiteral("启动时自动连接上次节点"),
+                         QStringLiteral("启动后自动连接上次使用的节点（若仍存在）。"),
+                         m_autoConnectLast, this));
 
-    // ---- GeoIP 库更新 ----
-    auto *geoRow = new QWidget(this);
-    auto *geoLayout = new QHBoxLayout(geoRow);
-    geoLayout->setContentsMargins(0, 0, 0, 0);
-    geoLayout->setSpacing(8);
+    m_closeToTray = makeSwitch(QStringLiteral("closeToTraySwitch"), this);
+    connect(m_closeToTray, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit closeToTrayChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/close.svg"),
+                         QStringLiteral("关闭窗口时最小化到系统托盘"),
+                         QStringLiteral("点关闭按钮只隐藏窗口；从托盘右键菜单「退出 Xraya」"
+                                        "才会彻底结束内核。"),
+                         m_closeToTray, this));
 
-    auto *updateButton = new QPushButton(QStringLiteral("更新 GeoIP 数据"), geoRow);
-    connect(updateButton, &QPushButton::clicked, this, &SettingsPage::geoUpdateRequested);
-
-    geoLayout->addWidget(updateButton);
-    geoLayout->addStretch(1);
-    g->addWidget(formRow(QStringLiteral("GeoIP 库"), geoRow, this));
+    m_startMinimized = makeSwitch(QStringLiteral("startMinimizedSwitch"), this);
+    connect(m_startMinimized, &QAbstractButton::toggled, this, [this](bool checked) {
+        emit startMinimizedChanged(checked);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/download.svg"),
+                         QStringLiteral("启动时最小化到托盘"),
+                         QStringLiteral("登录桌面后直接驻留托盘；本地代理仍会按上次节点连接。"),
+                         m_startMinimized, this));
 }
 
 void SettingsPage::buildAbout(QVBoxLayout *root)
 {
-    // ---- 「关于」分组（UI-STYLE.md §4.6 的 Z1 / Z2 / Z5）----
-    //
-    // 为什么放在最底部、且**只读**：
-    //   用户反馈"设置选项少了很多东西"。排障时用户的第一句话永远是
-    //   "我这是哪个版本 / 内核是什么版本 / 配置到底存在哪" ——
-    //   这三条以前只能去翻日志或猜，现在有一个固定落点。
-    //   全部只读展示，不给任何会改状态的按钮：这一组的存在目的是"回答问题"，
-    //   不是"操作"，混进操作按钮会让它变成又一个功能区块。
-    root->addWidget(sectionLabel(QStringLiteral("关于"), this));
+    auto *g = settingsGroupBlock(root, QStringLiteral("数据管理与关于"), this);
 
-    // 虽然只有 3 行，仍然套分组卡：整页四个分组若三个有卡、一个没有，
-    // 读者会以为「关于」是漏排的散行。一致的结构比"按行数省一层框"重要。
-    auto *group = settingsGroup(this);
-    auto *g = groupLayout(group, root);
+    auto *backupRow = new QWidget(this);
+    auto *backupLayout = new QHBoxLayout(backupRow);
+    backupLayout->setContentsMargins(0, 0, 0, 0);
+    backupLayout->setSpacing(8);
+    auto *exportButton = new M3::PillButton(QStringLiteral("导出备份 JSON"), backupRow);
+    exportButton->setObjectName(QStringLiteral("settingsBackupExport"));
+    exportButton->setButtonSize(M3::ButtonSize::Medium);
+    exportButton->setVariant(M3::ButtonVariant::Tonal);
+    connect(exportButton, &QPushButton::clicked, this, &SettingsPage::backupExportRequested);
+    auto *importButton = new M3::PillButton(QStringLiteral("从备份恢复"), backupRow);
+    importButton->setObjectName(QStringLiteral("settingsBackupImport"));
+    importButton->setButtonSize(M3::ButtonSize::Medium);
+    importButton->setVariant(M3::ButtonVariant::Outlined);
+    connect(importButton, &QPushButton::clicked, this, &SettingsPage::backupImportRequested);
+    backupLayout->addWidget(exportButton);
+    backupLayout->addWidget(importButton);
+    backupLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral(":/icons/database.svg"),
+                         QStringLiteral("配置导入与导出"),
+                         QStringLiteral("备份包含所有节点、订阅、分流规则与设置，可用于迁移设备。"),
+                         backupRow, this));
 
-    auto *versionRow = new QWidget(this);
-    auto *versionLayout = new QHBoxLayout(versionRow);
-    versionLayout->setContentsMargins(0, 0, 0, 0);
-    versionLayout->setSpacing(8);
-    m_appVersion = new QLabel(versionRow);
-    // 复用 #settingsValue（等宽 + 正文色）：版本号是"一串数字"，等宽才对得齐。
-    m_appVersion->setObjectName(QStringLiteral("settingsValue"));
-    m_appVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    versionLayout->addWidget(m_appVersion);
-    versionLayout->addStretch(1);
-    g->addWidget(formRow(QStringLiteral("应用版本"), versionRow, this));
-
-    auto *coreVersionRow = new QWidget(this);
-    auto *coreVersionLayout = new QHBoxLayout(coreVersionRow);
-    coreVersionLayout->setContentsMargins(0, 0, 0, 0);
-    coreVersionLayout->setSpacing(8);
-    m_coreVersion = new QLabel(coreVersionRow);
-    m_coreVersion->setObjectName(QStringLiteral("settingsValue"));
-    m_coreVersion->setWordWrap(true);
-    // 可选中复制：用户报 bug 时要把版本号贴给开发者，不能选中就得手抄。
-    m_coreVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    coreVersionLayout->addWidget(m_coreVersion, 1);
-    g->addWidget(formRow(QStringLiteral("内核版本"), coreVersionRow, this));
-
-    // 项目路径：用户说"项目路径"，这里给**数据目录**（配置 / 日志 / 节点都在其中）。
-    // 显示的是静态文本，避免只读 QLineEdit 的"像一个输入框"的误导。
     auto *pathRow = new QWidget(this);
     auto *pathLayout = new QHBoxLayout(pathRow);
     pathLayout->setContentsMargins(0, 0, 0, 0);
@@ -610,21 +779,16 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     m_projectPath->setObjectName(QStringLiteral("settingsValue"));
     m_projectPath->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_projectPath->setWordWrap(true);
-    // ellipsis 收窄：路径可能很长（/home/xxx/.local/share/Xraya），
-    // 这里不给横向滚动条，宁可截断 —— 完整值在 tooltip 与"打开"按钮里。
     m_projectPath->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
-    auto *openDirButton = new QPushButton(pathRow);
+    auto *openDirButton = new M3::PillButton(QString(), pathRow);
     openDirButton->setObjectName(QStringLiteral("settingsOpenDir"));
-    openDirButton->setText(QString());
+    openDirButton->setButtonSize(M3::ButtonSize::Medium);
+    openDirButton->setVariant(M3::ButtonVariant::Text);
+    openDirButton->setIconOnly(true);
+    openDirButton->setLeadingIcon(QStringLiteral(":/icons/folder.svg"), 20);
     openDirButton->setToolTip(QStringLiteral("在文件管理器中打开数据目录"));
-    openDirButton->setProperty("iconOnly", true);
-    openDirButton->setFixedSize(40, 40);
-    openDirButton->setIcon(themedIcon(QStringLiteral(":/icons/folder.svg"),
-                                      Theme::palette().onSurfaceVariant));
-    openDirButton->setIconSize(QSize(20, 20));
-    // 点击用 QDesktopServices 交给系统，不自己拼 `xdg-open`：
-    // 跨平台、且不阻塞 UI 线程。
+    m_iconButtons.append(openDirButton);
     connect(openDirButton, &QPushButton::clicked, this, [this] {
         const QString dir = Paths::dataDir();
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(dir)))
@@ -633,14 +797,145 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
 
     pathLayout->addWidget(m_projectPath, 1);
     pathLayout->addWidget(openDirButton);
-    g->addWidget(formRow(QStringLiteral("数据目录"), pathRow, this));
+    pathRow->setMinimumWidth(360);
+    g->addWidget(formRow(QStringLiteral(":/icons/folder.svg"), QStringLiteral("数据目录"),
+                         QStringLiteral("配置、日志与节点数据都保存在这里，可选中复制。"),
+                         pathRow, this));
 
-    auto *aboutHint = new QLabel(
-        QStringLiteral("内核版本由当前内核路径执行 `xray version` 得到（只读）。"),
-        this);
-    aboutHint->setObjectName(QStringLiteral("settingsHint"));
-    aboutHint->setWordWrap(true);
-    g->addWidget(formRow(QString(), aboutHint, this));
+    m_subscriptionFetchMode = new M3::Dropdown(this);
+    m_subscriptionFetchMode->setObjectName(QStringLiteral("subscriptionFetchDropdown"));
+    m_subscriptionFetchMode->addItem(QStringLiteral("直连拉取"));
+    m_subscriptionFetchMode->addItem(QStringLiteral("通过当前代理"));
+    m_subscriptionFetchMode->addItem(QStringLiteral("直连优先，失败后走代理"));
+    connect(m_subscriptionFetchMode, &M3::Dropdown::currentIndexChanged, this, [this](int index) {
+        emit subscriptionFetchModeChanged(index);
+    });
+    g->addWidget(formRow(QStringLiteral(":/icons/download.svg"), QStringLiteral("订阅拉取"),
+                         QStringLiteral("直连更省节点流量；走代理适合订阅源被墙的情况。"),
+                         m_subscriptionFetchMode, this));
+
+    m_geoMode = new M3::Dropdown(this);
+    m_geoMode->addItem(QStringLiteral("名称启发式（离线，推荐）"));
+    m_geoMode->addItem(QStringLiteral("离线 GeoIP 库"));
+    m_geoMode->addItem(QStringLiteral("在线 API（第三方，需要联网）"));
+    m_geoMode->setCurrentIndex(0);
+    g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"), QStringLiteral("定位方式"),
+                         QStringLiteral("名称启发式不联网；在线 API 会把节点地址发给第三方。"),
+                         m_geoMode, this));
+    connect(m_geoMode, &M3::Dropdown::currentIndexChanged, this, [this](int idx) {
+        emit geoModeChanged(idx);
+        QSettings().setValue(QStringLiteral("geo/mode"), idx);
+    });
+
+    auto *geoRow = new QWidget(this);
+    auto *geoLayout = new QHBoxLayout(geoRow);
+    geoLayout->setContentsMargins(0, 0, 0, 0);
+    geoLayout->setSpacing(8);
+    auto *updateButton = new M3::PillButton(QStringLiteral("更新 GeoIP 数据"), geoRow);
+    updateButton->setObjectName(QStringLiteral("settingsGeoUpdate"));
+    updateButton->setButtonSize(M3::ButtonSize::Medium);
+    updateButton->setVariant(M3::ButtonVariant::Outlined);
+    connect(updateButton, &QPushButton::clicked, this, &SettingsPage::geoUpdateRequested);
+    geoLayout->addWidget(updateButton);
+    geoLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral(":/icons/database.svg"), QStringLiteral("GeoIP 库"),
+                         QStringLiteral("下载离线 geoip.dat / geosite.dat，用于离线定位与分流。"),
+                         geoRow, this));
+
+    auto *rulesRow = new QWidget(this);
+    auto *rulesLayout = new QHBoxLayout(rulesRow);
+    rulesLayout->setContentsMargins(0, 0, 0, 0);
+    rulesLayout->setSpacing(8);
+    auto *rulesButton = new M3::PillButton(QStringLiteral("管理路由规则…"), rulesRow);
+    rulesButton->setObjectName(QStringLiteral("routingRulesButton"));
+    rulesButton->setButtonSize(M3::ButtonSize::Medium);
+    rulesButton->setVariant(M3::ButtonVariant::Outlined);
+    connect(rulesButton, &QPushButton::clicked, this, [this] {
+        RoutingRulesDialog dialog(&RoutingRuleStore::shared(), this);
+        dialog.exec();
+    });
+    rulesLayout->addWidget(rulesButton);
+    rulesLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral(":/icons/layers.svg"), QStringLiteral("分流规则"),
+                         QStringLiteral("规则页提供完整编辑器；这里是快速入口。"),
+                         rulesRow, this));
+
+    auto *configRow = new QWidget(this);
+    auto *configLayout = new QHBoxLayout(configRow);
+    configLayout->setContentsMargins(0, 0, 0, 0);
+    configLayout->setSpacing(8);
+    auto *previewButton = new M3::PillButton(QStringLiteral("查看运行配置"), configRow);
+    previewButton->setObjectName(QStringLiteral("settingsConfigPreview"));
+    previewButton->setButtonSize(M3::ButtonSize::Medium);
+    previewButton->setVariant(M3::ButtonVariant::Outlined);
+    connect(previewButton, &QPushButton::clicked, this, &SettingsPage::configPreviewRequested);
+    configLayout->addWidget(previewButton);
+    configLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"), QStringLiteral("运行配置"),
+                         QStringLiteral("查看即将写入内核的 JSON（凭据自动脱敏）。"),
+                         configRow, this));
+
+    auto *coreUpdateRow = new QWidget(this);
+    auto *coreUpdateLayout = new QHBoxLayout(coreUpdateRow);
+    coreUpdateLayout->setContentsMargins(0, 0, 0, 0);
+    coreUpdateLayout->setSpacing(8);
+    auto *coreUpdateButton = new M3::PillButton(QStringLiteral("检查内核更新"), coreUpdateRow);
+    coreUpdateButton->setObjectName(QStringLiteral("settingsCoreUpdate"));
+    coreUpdateButton->setButtonSize(M3::ButtonSize::Medium);
+    coreUpdateButton->setVariant(M3::ButtonVariant::Outlined);
+    connect(coreUpdateButton, &QPushButton::clicked, this, &SettingsPage::coreUpdateRequested);
+    coreUpdateLayout->addWidget(coreUpdateButton);
+    coreUpdateLayout->addStretch(1);
+    g->addWidget(formRow(QStringLiteral(":/icons/download.svg"), QStringLiteral("内核更新"),
+                         QStringLiteral("从 GitHub Releases 下载对应架构压缩包并校验替换。"),
+                         coreUpdateRow, this));
+
+    auto *versionRow = new QWidget(this);
+    auto *versionLayout = new QHBoxLayout(versionRow);
+    versionLayout->setContentsMargins(0, 0, 0, 0);
+    versionLayout->setSpacing(8);
+    m_appVersion = new QLabel(versionRow);
+    m_appVersion->setObjectName(QStringLiteral("settingsValue"));
+    m_appVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_appVersion->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    versionLayout->addWidget(m_appVersion, 1);
+    versionRow->setMinimumWidth(160);
+    g->addWidget(formRow(QStringLiteral(":/icons/info.svg"), QStringLiteral("应用版本"),
+                         QStringLiteral("Xraya 客户端构建版本。"),
+                         versionRow, this));
+
+    auto *coreVersionRow = new QWidget(this);
+    auto *coreVersionLayout = new QHBoxLayout(coreVersionRow);
+    coreVersionLayout->setContentsMargins(0, 0, 0, 0);
+    coreVersionLayout->setSpacing(8);
+    m_coreVersion = new QLabel(coreVersionRow);
+    m_coreVersion->setObjectName(QStringLiteral("settingsValue"));
+    m_coreVersion->setWordWrap(true);
+    m_coreVersion->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_coreVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    coreVersionLayout->addWidget(m_coreVersion, 1);
+    coreVersionRow->setMinimumWidth(300);
+    g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"), QStringLiteral("内核版本"),
+                         QStringLiteral("由当前内核执行 `xray version` 得到（只读）。"),
+                         coreVersionRow, this));
+
+    auto *qtRow = new QWidget(this);
+    auto *qtLayout = new QHBoxLayout(qtRow);
+    qtLayout->setContentsMargins(0, 0, 0, 0);
+    qtLayout->setSpacing(8);
+    m_qtVersion = new QLabel(qtRow);
+    m_qtVersion->setObjectName(QStringLiteral("settingsValue"));
+    m_qtVersion->setWordWrap(true);
+    m_qtVersion->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_qtVersion->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_qtVersion->setText(QStringLiteral("Qt %1 · C++23 · %2")
+                             .arg(QString::fromLatin1(qVersion()),
+                                  QSysInfo::currentCpuArchitecture()));
+    qtLayout->addWidget(m_qtVersion, 1);
+    g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"),
+                         QStringLiteral("运行时与架构"),
+                         QStringLiteral("Qt6 Widgets + 自绘 M3E 组件；无 QML / WebEngine。"),
+                         qtRow, this));
 }
 
 void SettingsPage::probeCoreVersion(const QString &corePath)
@@ -648,38 +943,31 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
     if (!m_coreVersion)
         return;
 
-    // 空路径 / 文件不存在：直接给结论，不起进程。
-    // "未设置"与"检测失败"是两件事，文案必须分开 —— 前者是用户没配，
-    // 后者是配了但跑不起来（权限、架构不对、选错了文件），对排障意义完全不同。
     if (corePath.isEmpty() || !QFileInfo::exists(corePath)) {
         m_coreVersion->setText(QStringLiteral("未检测到内核"));
         m_coreVersion->setToolTip(QString());
+        if (m_coreHint)
+            m_coreHint->setText(QStringLiteral("当前内核：未检测到可执行文件"));
         return;
     }
 
     if (!m_versionProbe) {
         m_versionProbe = new QProcess(this);
-        // 合并 stderr：`xray version` 的问候语有时走 stderr，
-        // 只读 stdout 会得到一个空字符串，看起来像探测失败。
         m_versionProbe->setProcessChannelMode(QProcess::MergedChannels);
     }
-    // 同一时刻只允许一个探测：用户连续点两次"浏览…"时，
-    // 旧进程的结果会覆盖新路径的结论（乱序完成），先杀掉再起。
     if (m_versionProbe->state() != QProcess::NotRunning) {
         m_versionProbe->kill();
         m_versionProbe->waitForFinished(500);
     }
 
-    // 断掉上一次的连接（路径换过一次就重新绑，避免同一个 lambda 被触发两次
-    // 而把旧路径的残留输出写进新结论）。
     QObject::disconnect(m_versionProbe, nullptr, this, nullptr);
 
     m_coreVersion->setText(QStringLiteral("正在检测…"));
+    if (m_coreHint)
+        m_coreHint->setText(QStringLiteral("当前内核：正在检测版本…"));
 
     connect(m_versionProbe, &QProcess::errorOccurred, this,
             [this](QProcess::ProcessError) {
-                // 起不来（没有执行权限 / 不是可执行文件）也算有结论，
-                // 不能让界面永远停在"正在检测…"。
                 m_coreVersion->setText(QStringLiteral("无法执行：%1").arg(m_versionProbe->errorString()));
             });
     connect(m_versionProbe, &QProcess::finished, this,
@@ -690,20 +978,17 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
                         QStringLiteral("检测失败（退出码 %1）").arg(exitCode));
                     return;
                 }
-                // 只取第一行：`xray version` 第一行是 "Xray 26.11.9 (...)"，
-                // 第二行是宣传语，放进设置页只是噪音。
                 const QString firstLine = out.section(QLatin1Char('\n'), 0, 0).trimmed();
                 m_coreVersion->setText(firstLine);
-                m_coreVersion->setToolTip(out);   // 完整输出挂 tooltip，排障要看
-                // 顺手存进 Settings：SPEC 的 coreVersion 字段本来就该有值，
-                // 而 Settings 是权威存储（setup 里 coreVersion 一直是空的）。
+                m_coreVersion->setToolTip(out);
+                if (m_coreHint)
+                    m_coreHint->setText(QStringLiteral("当前内核：%1").arg(firstLine));
                 Settings &s = Settings::instance();
                 s.setCoreVersion(firstLine);
                 s.save();
             });
 
     m_versionProbe->start(corePath, {QStringLiteral("version")});
-    // 5s 超时：网络盘 / 卡死的可执行文件不该让标签永远停在"正在检测…"。
     QTimer::singleShot(5000, this, [this] {
         if (m_versionProbe && m_versionProbe->state() != QProcess::NotRunning) {
             m_versionProbe->kill();
@@ -714,38 +999,37 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
 
 void SettingsPage::reloadAbout()
 {
-    // 应用版本：编译期由 CMake 注入（CMakeLists.txt 的 XRAYA_VERSION）。
-    // 不用 QCoreApplication::applicationVersion()：那依赖 main.cpp 先调
-    // setApplicationVersion()，而设置页可能在测试里被单独构造 —— 直接读宏，
-    // 任何构造路径都能拿到值，且和构建产物一一对应。
     if (m_appVersion)
         m_appVersion->setText(QStringLiteral(XRAYA_VERSION));
 
     if (m_projectPath) {
         const QString dir = Paths::dataDir();
-        // 直接显示完整路径 + 自动换行，**不做**中间省略：
-        // reload() 在构造期就会被调用，那时控件还没被布局赋宽（width() 是个
-        // 几十像素的默认值），按宽度算省略号会把路径截成 "…a" 这种无信息量
-        // 的样子，而且之后窗口变化也不会重算。换行是这里唯一稳的做法。
         m_projectPath->setText(dir);
         m_projectPath->setToolTip(dir);
     }
 
-    // 内核版本：路径口径与上面完全一致 —— 直接问 CoreLocator 要"可用路径"，
-    // 不读 m_corePath 控件里的展示文本（那里可能是"未检测到内核"或一个
-    // 存在但不可执行的错误路径）。这样就不存在第二套路径判断。
     if (!m_coreVersion)
         return;
     const CoreLocator::Result located = CoreLocator::locate(
         Settings::instance().corePath(),
         QSettings().value(QStringLiteral("core/path")).toString());
-    const QString usableCorePath = located.path;   // 未命中时为空
+    const QString usableCorePath = located.path;
     const QString stored = Settings::instance().coreVersion();
     if (!usableCorePath.isEmpty() && !stored.isEmpty()) {
         m_coreVersion->setText(stored);
+        if (m_coreHint)
+            m_coreHint->setText(QStringLiteral("当前内核：%1").arg(stored));
         return;
     }
     probeCoreVersion(usableCorePath);
+}
+
+void SettingsPage::setSystemProxyActive(bool active)
+{
+    if (!m_systemProxyNow || m_systemProxyNow->isChecked() == active)
+        return;
+    const QSignalBlocker blocker(m_systemProxyNow);
+    m_systemProxyNow->setChecked(active);
 }
 
 void SettingsPage::pickWallpaper()
@@ -764,28 +1048,38 @@ void SettingsPage::reload()
 {
     QSettings qs;
 
-    // 端口 / 定位方式 / 内核路径从 **Settings 单例**读，而不是 QSettings。
-    // 原因：连接逻辑（ConnectionController）只认 Settings（settings.json），
-    // 本页若从 QSettings 回显，就会出现"界面显示 2080、实际连 10808"的分裂。
-    // 外观三项仍从 QSettings 读：MainWindow 已经把它们同时写进两边，
-    // 而 SettingsDialog（遗留代码，不许改）也只认 QSettings。
     Settings &settings = Settings::instance();
 
-    // 用 QSignalBlocker 阻断：否则 setValue() 会把信号再打一轮，
-    // 导致"打开设置页就把当前值又写了一遍盘"的无意义写入。
     {
         const QSignalBlocker b1(m_mapOpacity);
         const QSignalBlocker b2(m_uiOpacity);
         const QSignalBlocker b3(m_socksPort);
         const QSignalBlocker b4(m_httpPort);
         const QSignalBlocker b5(m_geoMode);
+        const QSignalBlocker b6(m_routingMode);
+        const QSignalBlocker b7(m_allowLan);
+        const QSignalBlocker b8(m_mux);
+        const QSignalBlocker b9(m_allowInsecure);
+        const QSignalBlocker b10(m_systemProxyMode);
+        const QSignalBlocker b11(m_systemProxyBypass);
+        const QSignalBlocker b12(m_closeToTray);
+        const QSignalBlocker b13(m_autoConnectLast);
+        const QSignalBlocker b14(m_autostart);
+        const QSignalBlocker b21(m_startMinimized);
+        const QSignalBlocker b22(m_exitIpLookup);
+        const QSignalBlocker b23(m_realDelayConcurrency);
+        const QSignalBlocker b15(m_dnsEnabled);
+        const QSignalBlocker b16(m_dnsRemote);
+        const QSignalBlocker b17(m_dnsDirect);
+        const QSignalBlocker b18(m_subscriptionFetchMode);
+        const QSignalBlocker b19(m_realDelayUrl);
+        const QSignalBlocker b20(m_realDelayTimeout);
 
         m_mapOpacity->setValue(qs.value(QStringLiteral("ui/mapOpacity"), 100).toInt());
         m_uiOpacity->setValue(qs.value(QStringLiteral("ui/uiOpacity"), 100).toInt());
         m_socksPort->setValue(settings.socksPort());
         m_httpPort->setValue(settings.httpPort());
 
-        // 枚举 → 下拉框索引（顺序必须与 addItem 的三档一致）
         int geoIndex = 0;
         switch (settings.geoMode()) {
         case Settings::GeoMode::Heuristic: geoIndex = 0; break;
@@ -793,17 +1087,53 @@ void SettingsPage::reload()
         case Settings::GeoMode::Online:    geoIndex = 2; break;
         }
         m_geoMode->setCurrentIndex(geoIndex);
+
+        m_routingMode->setCurrentIndex(qBound(0, settings.routingMode(), 3));
+        m_allowLan->setChecked(settings.allowLan());
+        m_mux->setChecked(settings.muxEnabled());
+        m_allowInsecure->setChecked(settings.allowInsecure());
+        if (m_allowInsecureHint) {
+            m_allowInsecureHint->setText(
+                settings.allowInsecure()
+                    ? QStringLiteral("⚠ 当前 Xray 26.x 已移除 allowInsecure：开启不会写入配置，"
+                                     "连接时会给出警告。请改用有效证书。")
+                    : QString());
+            m_allowInsecureHint->setVisible(settings.allowInsecure());
+        }
+        if (m_systemProxyMode)
+            m_systemProxyMode->setCurrentIndex(settings.systemProxyAuto() ? 1 : 0);
+        m_systemProxyBypass->setText(settings.systemProxyBypass());
+        m_closeToTray->setChecked(settings.closeToTray());
+        m_autoConnectLast->setChecked(settings.autoConnectLast());
+        m_autostart->setChecked(Autostart::isEnabled());
+        if (m_startMinimized)
+            m_startMinimized->setChecked(settings.startMinimized());
+        if (m_exitIpLookup)
+            m_exitIpLookup->setChecked(settings.exitIpLookup());
+        if (m_realDelayConcurrency)
+            m_realDelayConcurrency->setValue(settings.realDelayConcurrency());
+
+        m_dnsEnabled->setChecked(settings.dnsEnabled());
+        m_dnsRemote->setText(settings.dnsRemote());
+        m_dnsDirect->setText(settings.dnsDirect());
+        m_dnsRemote->setEnabled(settings.dnsEnabled());
+        m_dnsDirect->setEnabled(settings.dnsEnabled());
+        m_subscriptionFetchMode->setCurrentIndex(qBound(0, settings.subscriptionFetchMode(), 2));
+        m_realDelayUrl->setText(settings.realDelayUrl());
+        m_realDelayTimeout->setValue(qBound(1000, settings.realDelayTimeoutMs(), 60000));
+
+        for (QLineEdit *edit : {m_systemProxyBypass, m_dnsRemote, m_dnsDirect,
+                                m_realDelayUrl}) {
+            if (edit)
+                edit->setCursorPosition(0);
+        }
     }
 
     m_mapOpacityValue->setText(QStringLiteral("%1%").arg(m_mapOpacity->value()));
     m_uiOpacityValue->setText(QStringLiteral("%1%").arg(m_uiOpacity->value()));
 
-    // 主题分段按钮跟随持久化值（外部切主题后再打开本页也能对上）。
-    if (m_themeGroup) {
-        const int themeMode = qs.value(QStringLiteral("ui/themeMode"), 0).toInt();
-        if (auto *button = m_themeGroup->button(themeMode == 1 ? 1 : 0))
-            button->setChecked(true);
-    }
+    if (m_themeSegment)
+        m_themeSegment->setCurrentIndex(qs.value(QStringLiteral("ui/themeMode"), 0).toInt());
 
     const QString wallpaper = qs.value(QStringLiteral("ui/wallpaperPath")).toString();
     m_wallpaperName->setText(wallpaper.isEmpty()
@@ -811,10 +1141,6 @@ void SettingsPage::reload()
                                  : QFileInfo(wallpaper).fileName());
     m_wallpaperName->setToolTip(wallpaper);
 
-    // 内核路径：与 MainWindow 用同一套自动定位（CoreLocator）。
-    // explicit = Settings（权威），legacy = QSettings（旧版本兼容）。
-    // 本页不再自行回落 /usr/bin/xray —— 候选顺序只存在于 CoreLocator 一处，
-    // 否则会出现"实际连的路径"与"这里显示的路径"分裂。
     const QString explicitCore = settings.corePath();
     const QString legacyCore = qs.value(QStringLiteral("core/path")).toString();
     const CoreLocator::Result located = CoreLocator::locate(explicitCore, legacyCore);
@@ -823,8 +1149,6 @@ void SettingsPage::reload()
         m_corePath->setText(located.path);
         m_corePath->setToolTip(located.path);
     } else if (!explicitCore.trimmed().isEmpty() && QFileInfo::exists(explicitCore)) {
-        // explicit 存在但不可执行：把路径显示出来，让用户看到自己配错了；
-        // 但它**不算可用内核**，「关于」里的版本探测不会拿它去跑。
         m_corePath->setText(explicitCore);
         m_corePath->setToolTip(QStringLiteral(
             "该路径存在，但不是可执行文件（或没有执行权限），不能作为内核使用。"));
@@ -833,29 +1157,71 @@ void SettingsPage::reload()
         m_corePath->setToolTip(QStringLiteral(
             "请将 xray 放到应用目录或应用目录下的 bin 目录，或点「浏览…」手动选择。"));
     }
+    m_corePath->setCursorPosition(0);
 
-    // 「关于」组：必须在 m_corePath 填好之后再刷 —— 它要用内核路径决定
-    // 是回显已存版本、还是去起一次 `xray version` 探测。
     reloadAbout();
 
-    // 图标是预先染色的位图：任何 reload（含构造 / 切主题）都按当前色板重刷。
     applyTheme();
 }
 
 void SettingsPage::applyTheme()
 {
-    const QColor iconColor = Theme::palette().onSurfaceVariant;
-    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsWallpaperPick"))) {
-        button->setIcon(themedIcon(QStringLiteral(":/icons/image.svg"), iconColor));
+    header()->refreshTheme();
+    for (M3::PillButton *button : std::as_const(m_iconButtons)) {
+        if (button)
+            button->refreshTheme();
     }
-    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsWallpaperClear"))) {
-        button->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"), iconColor));
-    }
-    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsCoreBrowse"))) {
-        button->setIcon(themedIcon(QStringLiteral(":/icons/folder-open.svg"), iconColor));
-    }
-    if (auto *button = findChild<QPushButton *>(QStringLiteral("settingsOpenDir"))) {
-        button->setIcon(themedIcon(QStringLiteral(":/icons/folder.svg"), iconColor));
+    if (m_themeSegment)
+        m_themeSegment->update();
+    const QColor iconColor = Theme::palette().onSecondaryContainer;
+    const QList<QPair<QString, QString>> rowIcons = {
+        {QStringLiteral(":/icons/palette.svg"), QStringLiteral("主题")},
+        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("地图透明度")},
+        {QStringLiteral(":/icons/opacity.svg"), QStringLiteral("界面透明度")},
+        {QStringLiteral(":/icons/colorize.svg"), QStringLiteral("强调色")},
+        {QStringLiteral(":/icons/image.svg"), QStringLiteral("壁纸")},
+        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("内核")},
+        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("本地端口")},
+        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("路由模式")},
+        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("允许局域网")},
+        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("Mux 多路复用")},
+        {QStringLiteral(":/icons/signal.svg"), QStringLiteral("允许不安全 TLS")},
+        {QStringLiteral(":/icons/power.svg"), QStringLiteral("系统代理接管")},
+        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("立即启用系统代理")},
+        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("系统代理绕过地址")},
+        {QStringLiteral(":/icons/close.svg"), QStringLiteral("关闭窗口时最小化到系统托盘")},
+        {QStringLiteral(":/icons/power.svg"), QStringLiteral("启动时自动连接上次节点")},
+        {QStringLiteral(":/icons/refresh.svg"), QStringLiteral("开机自启动")},
+        {QStringLiteral(":/icons/download.svg"), QStringLiteral("启动时最小化到托盘")},
+        {QStringLiteral(":/icons/database.svg"), QStringLiteral("安全 DNS")},
+        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("远程 DNS")},
+        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("直连 DNS")},
+        {QStringLiteral(":/icons/download.svg"), QStringLiteral("订阅拉取")},
+        {QStringLiteral(":/icons/signal.svg"), QStringLiteral("真测速目标 URL")},
+        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("测速并发数与超时")},
+        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("出口 IP 查询")},
+        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("运行配置")},
+        {QStringLiteral(":/icons/download.svg"), QStringLiteral("内核更新")},
+        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("分流规则")},
+        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("定位方式")},
+        {QStringLiteral(":/icons/database.svg"), QStringLiteral("GeoIP 库")},
+        {QStringLiteral(":/icons/database.svg"), QStringLiteral("配置导入与导出")},
+        {QStringLiteral(":/icons/info.svg"), QStringLiteral("应用版本")},
+        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("内核版本")},
+        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("运行时与架构")},
+        {QStringLiteral(":/icons/folder.svg"), QStringLiteral("数据目录")},
+    };
+    for (QWidget *row : findChildren<QWidget *>(QStringLiteral("settingsRow"))) {
+        auto *label = row->findChild<QLabel *>(QStringLiteral("settingsLabel"));
+        auto *icon = row->findChild<QLabel *>(QStringLiteral("settingsRowIcon"));
+        if (!label || !icon)
+            continue;
+        for (const auto &entry : rowIcons) {
+            if (label->text() == entry.second) {
+                icon->setPixmap(themedIcon(entry.first, iconColor, 20).pixmap(20, 20));
+                break;
+            }
+        }
     }
 }
 
@@ -866,12 +1232,7 @@ void SettingsPage::pickCore()
         QStringLiteral("可执行文件 (*)"));
     if (path.isEmpty())
         return;
-    // QSettings 负责本页回显与遗留 SettingsDialog 的兼容；
-    // Settings 单例（权威）由 MainWindow 的 corePathChanged 接线写。
     QSettings().setValue(QStringLiteral("core/path"), path);
-    // 换了内核文件 → 旧版本号必然失效，先清掉再探测，
-    // 否则"关于"里会一直显示上一个内核的版本（用户换了内核却显示旧版本号，
-    // 是最容易让人怀疑"选没选上"的那类不一致）。
     Settings &s = Settings::instance();
     s.setCoreVersion(QString());
     s.save();

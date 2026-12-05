@@ -1,11 +1,3 @@
-//
-// ProfileStore.cpp —— 实现见头文件的设计说明。
-//
-// 本文件里所有"为什么这么写"的注释都指向三类真实故障：
-//   ① 幂等性丢失 → 用户刷新订阅后"正在连接的节点"从列表里消失；
-//   ② 外键不一致 → 订阅删了节点还在（孤儿），或者节点在订阅不在（点不动）；
-//   ③ 兼容断裂 → 老用户升级后节点列表清空。
-//
 
 #include "store/ProfileStore.h"
 
@@ -29,13 +21,12 @@ namespace {
 
 constexpr char kKeyVersion[] = "version";
 constexpr char kKeyProfiles[] = "profiles";
-constexpr char kKeyNodes[] = "nodes";           // CONTRACT §3.3 的键名
+constexpr char kKeyNodes[] = "nodes";
 constexpr char kKeySubscriptions[] = "subscriptions";
-constexpr char kKeySubscription[] = "subscription";  // version 1 的"订阅名"字段
+constexpr char kKeySubscription[] = "subscription";
 
 constexpr int kCurrentVersion = 2;
 
-// 新节点 id。UUID 去花括号并强制 36 位 —— Profile::validate() 对 id 长度有硬要求。
 QString newUuid()
 {
     return QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -47,10 +38,6 @@ int intOrZero(const QJsonObject &o, const char *key)
     return v.isDouble() ? v.toInt() : 0;
 }
 
-// 内容比对：忽略 id / subscriptionId / createdAt / updatedAt 这四项"记账字段"，
-// 用于判断"这次刷新到底有没有变化"。
-// 为什么需要它：refresh 一次订阅时绝大多数节点其实一字未改，若把 updatedAt
-// 无条件刷成 now，UI 按"更新时间"排序就会把整个列表打乱，用户会以为全变了。
 bool sameContent(const Profile &a, const Profile &b)
 {
     QJsonObject ja = a.toJson();
@@ -65,19 +52,13 @@ bool sameContent(const Profile &a, const Profile &b)
 
 } // namespace
 
-// ============================================================================
-// 常量与身份
-// ============================================================================
-
 QString ProfileStore::manualSubscriptionId()
 {
-    // 与 CONTRACT §3.1 对 subscriptionId 的约定逐字一致（"手工节点 = manual"）。
     return QStringLiteral("manual");
 }
 
 QString ProfileStore::legacySubscriptionId()
 {
-    // 固定 id：见头文件说明（随机生成会让每次启动都清一遍老数据）。
     return QStringLiteral("legacy-v1");
 }
 
@@ -88,9 +69,7 @@ ProfileStore::ProfileStore(QObject *parent)
 
 ProfileStore::~ProfileStore() = default;
 
-// ============================================================================
 // load / save
-// ============================================================================
 
 bool ProfileStore::load()
 {
@@ -103,9 +82,6 @@ bool ProfileStore::load()
     auto doc = JsonStore::load(path);
 
     if (!doc) {
-        // 文件损坏：JsonStore 已经把原文件改名成 .corrupt-<ts> 留证。
-        // 这里按"空数据 + 可以继续启动"处理 —— 启动失败比丢数据更糟，
-        // 用户至少还能手动把 .corrupt 文件找回来。
         AppLog::instance().warn(
             QStringLiteral("profiles.json 读取失败，按空数据继续：%1").arg(doc.error()));
         m_loaded = true;
@@ -114,7 +90,6 @@ bool ProfileStore::load()
     }
 
     if (doc->isNull()) {
-        // 文件不存在 = 首次启动，属于正常路径，不算失败。
         m_loaded = true;
         emit loaded();
         return true;
@@ -130,16 +105,10 @@ bool ProfileStore::load()
 
     const QJsonObject root = doc->object();
 
-    // —— 版本识别 ——
-    // 三种形态都要认（见头文件"两条关键取舍 ②"）：
-    //   · version 2（本类自己写的）          → subscriptions + profiles
-    //   · version 1（MainWindow 旧代码写的） → subscription(名字) + profiles
-    //   · schemaVersion 1（CONTRACT §3.3）   → nodes
     const int version = intOrZero(root, kKeyVersion);
     const bool isLegacyV1 = (version <= 1) && !root.contains(QLatin1String(kKeySubscriptions))
                             && root.contains(QLatin1String(kKeySubscription));
 
-    // —— 节点 ——
     const QJsonArray nodes = root.contains(QLatin1String(kKeyProfiles))
                                  ? root.value(QLatin1String(kKeyProfiles)).toArray()
                                  : root.value(QLatin1String(kKeyNodes)).toArray();
@@ -152,7 +121,6 @@ bool ProfileStore::load()
         m_profiles.append(p);
     }
 
-    // —— 订阅 ——
     const QJsonArray subs = root.value(QLatin1String(kKeySubscriptions)).toArray();
     m_subscriptions.reserve(subs.size());
     for (const QJsonValue &v : subs) {
@@ -161,9 +129,6 @@ bool ProfileStore::load()
         m_subscriptions.append(Subscription::fromJson(v.toObject()));
     }
 
-    // 独立 subscriptions.json 的兼容：CONTRACT §3.4 把订阅单独存一份，
-    // 只有当 profiles.json 里**没有** subscriptions 键时才去读它做补充，
-    // 否则两份同时存在时会互相覆盖，无法判断谁是权威。
     if (m_subscriptions.isEmpty() && !isLegacyV1) {
         auto subsDoc = JsonStore::load(Paths::subsFile());
         if (subsDoc && subsDoc->isObject()) {
@@ -176,24 +141,17 @@ bool ProfileStore::load()
         }
     }
 
-    // —— version 1 → 默认订阅 ——
     if (isLegacyV1) {
         Subscription legacy;
         legacy.id = legacySubscriptionId();
         legacy.name = root.value(QLatin1String(kKeySubscription)).toString().trimmed();
         if (legacy.name.isEmpty())
             legacy.name = QStringLiteral("历史订阅");
-        // 旧格式只存了订阅**名字**（旧代码写的是 QUrl(url).host()），
-        // 原始 URL 已经丢失。这里不编造 URL —— 空 url 表示"不可再刷新"，
-        // 用户下次粘贴完整订阅链接时会作为新订阅导入（R7 归一化查重）。
         legacy.url = QString();
         if (legacy.name.size() > kMaxSubscriptionNameLength)
             legacy.name.truncate(kMaxSubscriptionNameLength);
         m_subscriptions.append(legacy);
 
-        // 旧代码落盘时**从不**给节点填 subscriptionId（解析器只产出 draft），
-        // 所以老数据的 subscriptionId 全是空串。这里统一归到 legacy 名下，
-        // 否则 purgeOrphans() 会把用户攒了半年的节点当成孤儿全删掉。
         for (Profile &p : m_profiles) {
             if (p.subscriptionId.isEmpty())
                 p.subscriptionId = legacy.id;
@@ -211,9 +169,6 @@ bool ProfileStore::load()
                 .arg(m_profiles.size()));
     }
 
-    // —— 兜底补齐身份字段 ——
-    // 任何格式里 subscriptionId 为空的节点都当成手工节点（手工粘贴确实没有订阅记录）。
-    // 放在这里而不是 purgeOrphans 里，是因为"删数据"绝不该是补数据的副产品。
     int filled = 0;
     for (Profile &p : m_profiles) {
         if (p.subscriptionId.isEmpty()) {
@@ -228,7 +183,6 @@ bool ProfileStore::load()
             p.createdAt = QDateTime::currentDateTimeUtc();
         if (!p.updatedAt.isValid())
             p.updatedAt = p.createdAt;
-        // 派生属性永远由 protocol 反推，不信磁盘上可能被手改的结果
         p.supported = isKernelSupported(p.protocol);
     }
     if (filled > 0) {
@@ -236,9 +190,6 @@ bool ProfileStore::load()
             QStringLiteral("载入时补齐了 %1 个缺失的身份字段（id / subscriptionId）").arg(filled));
     }
 
-    // —— 总量上限 ——
-    // 上限挡在**读**这一侧而不只是写侧：用户手改文件塞 5000 条时，
-    // 内存里也只该有 2000 条，否则 UI 渲染会直接卡住。
     if (m_profiles.size() > kMaxProfiles) {
         AppLog::instance().warn(QStringLiteral("profiles.json 超过 %1 条，已截断（原 %2 条）")
                                     .arg(kMaxProfiles)
@@ -253,9 +204,6 @@ bool ProfileStore::load()
         m_subscriptions.resize(kMaxSubscriptions);
     }
 
-    // 启动时扫一次孤儿（SPEC：warning，不弹窗）。**不写盘** ——
-    // 读一次文件就写一次盘，会让"只读浏览"也改动用户的文件时间戳，
-    // 也让 .bak 备份被无意义地刷掉。
     const int orphans = purgeOrphansImpl();
     if (orphans > 0) {
         AppLog::instance().warn(
@@ -273,8 +221,6 @@ QJsonObject ProfileStore::toJsonObject() const
     for (const Profile &p : m_profiles)
         profileArray.append(p.toJson());
 
-    // nodeCount 落盘时按实时值写，但读回来仍会重算（见 subscriptions() 的注释）。
-    // 写它是为了让用户 `jq` 一眼能看到条数，不是为了让程序信任它。
     QJsonArray subArray;
     for (const Subscription &s : m_subscriptions) {
         Subscription copy = s;
@@ -297,8 +243,6 @@ bool ProfileStore::save()
 {
     const QString path = Paths::profilesFile();
 
-    // 落盘前先留一份 .bak：JSON 再原子写也挡不住"逻辑写坏了"，
-    // 而 nodeCount/级联删除这类批量操作一旦写错就是整份列表没了。
     JsonStore::backup(path);
 
     auto saved = JsonStore::save(path, QJsonDocument(toJsonObject()));
@@ -311,10 +255,6 @@ bool ProfileStore::save()
     }
     return true;
 }
-
-// ============================================================================
-// 节点读取
-// ============================================================================
 
 QVector<Profile> ProfileStore::profiles() const
 {
@@ -349,18 +289,11 @@ int ProfileStore::count() const
 
 QString ProfileStore::dedupKey(const Profile &p)
 {
-    // server 小写：域名大小写不敏感，同一台机器的 "US1.Example.COM" 与
-    // "us1.example.com" 必须算重复，否则刷新一次订阅就会多出一份。
-    // 协议用枚举序号而非显示名：显示名可能将来改文案，序号稳定。
     return QStringLiteral("%1|%2|%3")
         .arg(p.server.trimmed().toLower())
         .arg(p.port)
         .arg(static_cast<int>(p.protocol));
 }
-
-// ============================================================================
-// 节点写入
-// ============================================================================
 
 Profile ProfileStore::materialize(const Profile &input, const QString &subscriptionId,
                                   const Profile *seed) const
@@ -374,14 +307,9 @@ Profile ProfileStore::materialize(const Profile &input, const QString &subscript
         p.subscriptionId = manualSubscriptionId();
 
     if (seed != nullptr) {
-        // 幂等核心：同一条节点（server+port+protocol 相同）复用旧 id 与 createdAt。
-        // 不复用的话，用户"刷新订阅"后正在连接的节点 id 变了，
-        // ConnectionController 记的 profileId 就成了野指针，UI 会显示"未连接"
-        // 而内核其实还在跑 —— 这类错位极难排查。
         if (p.id.isEmpty())
             p.id = seed->id;
         p.createdAt = seed->createdAt.isValid() ? seed->createdAt : now;
-        // 内容没变就不动 updatedAt（见 sameContent 的理由）。
         p.updatedAt = sameContent(input, *seed) ? (seed->updatedAt.isValid() ? seed->updatedAt : now)
                                                 : now;
     } else {
@@ -392,7 +320,6 @@ Profile ProfileStore::materialize(const Profile &input, const QString &subscript
         p.updatedAt = now;
     }
 
-    // 派生属性：不信任入参里的 supported（可能来自旧文件或手改）
     p.supported = isKernelSupported(p.protocol);
     return p;
 }
@@ -405,16 +332,12 @@ void ProfileStore::replaceSubscription(const QString &subscriptionId,
 
     m_truncated = false;
 
-    // ① 旧数据留作 seed 表：key → 旧节点（同订阅内按 key 唯一）
     QHash<QString, const Profile *> seeds;
     for (const Profile &old : m_profiles) {
         if (old.subscriptionId == subscriptionId)
             seeds.insert(dedupKey(old), &old);
     }
 
-    // ② 其他订阅的节点原样保留 —— 这是"只替换目标订阅"的语义保证。
-    //    注意：这里刻意不做任何 re-materialize，所以别的订阅的 id / updatedAt
-    //    一个字节都不会变（T10 验收项明确要求）。
     QVector<Profile> next;
     next.reserve(m_profiles.size());
     for (const Profile &old : m_profiles) {
@@ -422,16 +345,15 @@ void ProfileStore::replaceSubscription(const QString &subscriptionId,
             next.append(old);
     }
 
-    // ③ 批内去重 + 幂等继承 + 总量截断
     QSet<QString> seen;
     for (const Profile &draft : profiles) {
         const QString key = dedupKey(draft);
         if (seen.contains(key))
-            continue;  // 批内重复：同一份订阅里重复出现同一台机器，只留第一条
+            continue;
         seen.insert(key);
 
         if (next.size() >= static_cast<qsizetype>(kMaxProfiles)) {
-            m_truncated = true;   // 超限：截断并置标志，UI 提示"已截断至 2000 条"
+            m_truncated = true;
             continue;
         }
         const Profile *seed = seeds.value(key, nullptr);
@@ -444,7 +366,6 @@ void ProfileStore::replaceSubscription(const QString &subscriptionId,
 void ProfileStore::addProfile(const Profile &p)
 {
     const Profile *seed = nullptr;
-    // 同一条（同 id 或同 key）已存在则视为替换，避免手工导入出重复行
     for (const Profile &old : m_profiles) {
         if ((!p.id.isEmpty() && old.id == p.id)
             || (old.subscriptionId == p.subscriptionId && dedupKey(old) == dedupKey(p))) {
@@ -491,16 +412,9 @@ bool ProfileStore::removeProfiles(const QStringList &ids)
     return removed;
 }
 
-// ============================================================================
-// 订阅
-// ============================================================================
-
 QVector<Subscription> ProfileStore::subscriptions() const
 {
     QVector<Subscription> out = m_subscriptions;
-    // nodeCount 实时重算，**不信任**落盘值也不缓存：
-    // 缓存过一次就会出现"删了节点但分组标题还是 12 个"，而且这种错位会
-    // 一直持续到下次重启，用户完全无法理解。
     for (Subscription &s : out) {
         s.nodeCount = 0;
         for (const Profile &p : m_profiles) {
@@ -522,12 +436,9 @@ const Subscription *ProfileStore::findSubscription(const QString &subscriptionId
 
 bool ProfileStore::upsertSubscription(const Subscription &s)
 {
-    // ① 按 id 命中 → 更新（保留 id）
     for (int i = 0; i < m_subscriptions.size(); ++i) {
         if (!s.id.isEmpty() && m_subscriptions.at(i).id == s.id) {
             Subscription copy = s;
-            // 名称上限在 Subscription 侧已定义；这里做兜底截断，
-            // 保证落盘值永远满足 Schema（maxLength: 40）。
             if (copy.name.size() > kMaxSubscriptionNameLength)
                 copy.name.truncate(kMaxSubscriptionNameLength);
             m_subscriptions[i] = copy;
@@ -536,9 +447,6 @@ bool ProfileStore::upsertSubscription(const Subscription &s)
         }
     }
 
-    // ② 按归一化 URL 命中 → 视为"同一订阅再次导入"（SPEC R7）：
-    //    保留原 id（否则该订阅的节点会瞬间变成孤儿），更新其余字段。
-    //    这就是旧临时代码做不到的"重复导入不产生重复节点"的前提。
     const QString normalized = normalizeUrl(s.url);
     if (!normalized.isEmpty()) {
         for (int i = 0; i < m_subscriptions.size(); ++i) {
@@ -554,7 +462,6 @@ bool ProfileStore::upsertSubscription(const Subscription &s)
         }
     }
 
-    // ③ 新增：受 50 条上限约束（SPEC R10 → XE-SUB-LIMIT-007）
     if (m_subscriptions.size() >= static_cast<qsizetype>(kMaxSubscriptions)) {
         AppLog::instance().warn(QStringLiteral("订阅数已达上限 %1，拒绝新增").arg(kMaxSubscriptions));
         return false;
@@ -583,10 +490,6 @@ bool ProfileStore::removeSubscription(const QString &subscriptionId)
                           m_subscriptions.end());
     const bool subRemoved = m_subscriptions.size() != subBefore;
 
-    // —— 级联 ——
-    // 这是本模块存在的第一号理由：删订阅必须连带删节点。
-    // 少了这一步，subscriptions.json 少一条、profiles.json 里那一批节点却还在，
-    // 于是节点页出现"没有分组、点了也没反应"的幽灵行（孤儿）。
     const auto profBefore = m_profiles.size();
     m_profiles.erase(std::remove_if(m_profiles.begin(), m_profiles.end(),
                                     [&subscriptionId](const Profile &p) {
@@ -600,11 +503,24 @@ bool ProfileStore::removeSubscription(const QString &subscriptionId)
     return subRemoved || nodesRemoved;
 }
 
+bool ProfileStore::removeSubscriptionRecord(const QString &subscriptionId)
+{
+    if (subscriptionId.isEmpty())
+        return false;
+    const auto before = m_subscriptions.size();
+    m_subscriptions.erase(std::remove_if(m_subscriptions.begin(), m_subscriptions.end(),
+                                         [&subscriptionId](const Subscription &s) {
+                                             return s.id == subscriptionId;
+                                         }),
+                          m_subscriptions.end());
+    if (m_subscriptions.size() == before)
+        return false;
+    emit changed();
+    return true;
+}
+
 int ProfileStore::purgeOrphansImpl()
 {
-    // 合法归属：已登记的订阅 id + 手工节点伪订阅。
-    // 注意 "manual" 必须放行：粘贴导入的节点本来就没有 Subscription 记录，
-    // 若把它当孤儿清掉，用户每次启动都会丢一次手工节点。
     QSet<QString> known;
     known.insert(manualSubscriptionId());
     for (const Subscription &s : m_subscriptions)
@@ -637,10 +553,10 @@ int ProfileStore::deduplicateImpl(const QString &subscriptionId)
     m_profiles.erase(std::remove_if(m_profiles.begin(), m_profiles.end(),
                                     [&](const Profile &p) {
                                         if (p.subscriptionId != subscriptionId)
-                                            return false;   // 别的订阅不参与
+                                            return false;
                                         const QString key = dedupKey(p);
                                         if (seen.contains(key))
-                                            return true;    // 重复：删掉后出现的那条
+                                            return true;
                                         seen.insert(key);
                                         return false;
                                     }),
@@ -670,10 +586,6 @@ void ProfileStore::clear()
     emit changed();
 }
 
-// ============================================================================
-// URL 归一化（SPEC R7）
-// ============================================================================
-
 QString ProfileStore::normalizeUrl(const QString &url)
 {
     const QString trimmed = url.trimmed();
@@ -682,25 +594,16 @@ QString ProfileStore::normalizeUrl(const QString &url)
 
     QUrl parsed(trimmed, QUrl::StrictMode);
     if (!parsed.isValid() || parsed.scheme().isEmpty() || parsed.host().isEmpty()) {
-        // 不是可解析的 URL（例如被手工写坏的行）：只做 trim，保持"能比就比"，
-        // 绝不因为一条脏数据让整次导入失败。
         return trimmed;
     }
 
     parsed.setScheme(parsed.scheme().toLower());
     parsed.setHost(parsed.host().toLower());
 
-    // 去掉结尾的 '/'（但保留根路径为空，避免 "https://a.com/" 与
-    // "https://a.com" 被当成两个不同订阅 —— 它们指向同一个机场入口）。
     QString path = parsed.path();
     while (path.endsWith(QLatin1Char('/')))
         path.chop(1);
     parsed.setPath(path);
 
-    // query **保留原样**：机场 token 几乎都在 query 里（?token=xxx），
-    // 丢掉 query 会把两个不同订阅判成同一个，用户点"重新拉取"就拉错了机场。
-    // 用 FullyEncoded 而不是 FullyDecoded：入参本来就是"已编码的 URL 文本"，
-    // FullyEncoded 能逐字往返；选 FullyDecoded 时 Qt 会直接拒绝序列化
-    // （QUrl::FullyDecoded is not permitted when reconstructing the full URL）。
     return parsed.toString(QUrl::FullyEncoded);
 }

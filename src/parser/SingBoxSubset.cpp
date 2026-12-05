@@ -1,22 +1,3 @@
-//
-// SingBoxSubset.cpp —— sing-box 配置 JSON 的 outbounds → Profile
-//
-// 关键取舍：
-//   ① 只处理**不是节点**的 outbound 直接略过，且不计入 skipped。
-//      sing-box 配置里 selector / urltest / direct / block / dns 是路由骨架，
-//      把它们算成"跳过 M 行"会让用户以为节点丢了 —— 这是纯粹的文案陷阱。
-//
-//   ② `transport.type` 与 `tls.enabled` 是安全/传输的唯一真相，
-//      映射到 Transport/Security 仍走 UriParser::detail 的同一套函数。
-//
-//   ③ reality：`tls.reality.public_key` 缺了 → supported=false + 人话原因
-//      （不是 skipped：节点本身是有效的，只是这份配置不完整）。
-//
-//   ④ hysteria2：sing-box 的 `type: hysteria2`，端口/密码在 server/server_port、
-//      password 字段。security 恒 tls、transport 恒 hysteria。
-//
-//   ⑤ ss 的 `method` 一样要过白名单（与 parse_ss.cpp / ClashSubset 同一张表）。
-//
 
 #include "SingBoxSubset.h"
 
@@ -52,7 +33,6 @@ QString jsonString(const QJsonObject &object, const char *key)
         return value.toString().trimmed();
     }
     if (value.isDouble()) {
-        // 端口写成数字是常态
         return QString::number(value.toInt());
     }
     return QString();
@@ -100,13 +80,11 @@ QStringList jsonStringList(const QJsonObject &object, const char *key)
     return out;
 }
 
-// ss 加密方式白名单：与 parse_ss.cpp / ClashSubset.cpp 共用一份（见 parse_internal.h）。
 bool isSupportedSsCipher(const QString &cipher)
 {
     return UriParser::detail::isSupportedSsMethod(cipher);
 }
 
-// sing-box 的 transport.type → Transport（经 mapTransport，不另写映射）
 void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *warnings)
 {
     const QJsonObject transport = outbound.value(QStringLiteral("transport")).toObject();
@@ -133,7 +111,6 @@ void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *
     const QString path = jsonString(transport, "path");
     const QString effectivePath = path.isEmpty() ? QStringLiteral("/") : path;
 
-    // host：ws 是 transport.headers.Host；http/httpupgrade 也可写 transport.host
     QString host = jsonString(transport, "host");
     if (host.isEmpty()) {
         const QJsonObject headers = transport.value(QStringLiteral("headers")).toObject();
@@ -159,7 +136,6 @@ void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *
     case Transport::Grpc: {
         const QString serviceName = jsonString(transport, "service_name");
         profile->grpcServiceName = serviceName;
-        // sing-box 的 grpc 没有 multiMode 概念
         break;
     }
     default:
@@ -205,7 +181,6 @@ void applyTls(const QJsonObject &outbound, Profile *profile, QStringList *warnin
         profile->security = Security::None;
     }
 
-    // 指纹：tls.utls.fingerprint
     QString fingerprint;
     const QJsonObject utls = tls.value(QStringLiteral("utls")).toObject();
     if (jsonBool(utls, "enabled", false)) {
@@ -216,7 +191,6 @@ void applyTls(const QJsonObject &outbound, Profile *profile, QStringList *warnin
         profile->fingerprint = QStringLiteral("chrome");
     }
 
-    // SNI：tls.server_name；reality 缺省时回落 reality.handshake.server
     QString sni = jsonString(tls, "server_name");
     if (sni.isEmpty() && hasReality) {
         const QJsonObject handshake = reality.value(QStringLiteral("handshake")).toObject();
@@ -232,7 +206,6 @@ void applyTls(const QJsonObject &outbound, Profile *profile, QStringList *warnin
 
     profile->alpn = jsonStringList(tls, "alpn");
 
-    // insecure 是 allowInsecure 家族
     if (jsonBool(tls, "insecure", false)) {
         if (warnings != nullptr) {
             warnings->append(detail::kAllowInsecureWarning);
@@ -276,18 +249,6 @@ bool looksLikeSingBox(const QString &text)
         return false;
     }
 
-    // 【2026-11-28 修：判据曾经过严，把合法的最小配置挡在门外】
-    //
-    // 早期版本除 `outbounds` 外还要求有 log/dns/inbounds/route 之一，理由是
-    // "只有 outbounds 可能是巧合"。实测反例（QA 报，我复核）：
-    //     {"outbounds":[{type:vless,...}]}                → 0 节点 + FMT-004
-    //     同一份 + 一个无关的 "log" 键                     → 立刻解析出 1 节点
-    // 机场只吐 outbounds 是完全合法的 sing-box 配置，用户看到的就是"导不进来"。
-    //
-    // 那"防巧合"还需要吗？需要，但**判据不该是别的骨架键**，而是 outbounds 里
-    // 的**元素本身**：至少有一个对象带 `type` 字符串。这才是"这是一份配置"
-    // 的证据 —— 巧合撞上一份 `{"outbounds": [...]}` 且元素带 type 的概率，
-    // 比撞上一个 log 键低得多。
     for (const QJsonValue &item : outbounds.toArray()) {
         if (item.isObject() && item.toObject().value(QStringLiteral("type")).isString()) {
             return true;
@@ -329,7 +290,6 @@ Result parse(const QString &jsonText)
         const QJsonObject outbound = item.toObject();
         const QString type = jsonString(outbound, "type").toLower();
 
-        // 路由骨架不是节点：略过且**不计入 skipped**
         if (isNonNodeType(type)) {
             ++result.nonNodeOutbounds;
             continue;
@@ -450,10 +410,6 @@ Result parse(const QString &jsonText)
             profile.transport = Transport::Hysteria;
             profile.security = Security::Tls;
         } else if (type == QLatin1String("tuic")) {
-            // 内核不支持，但必须**可见地**落库（与分享链接 / Clash 两条路径同口径）。
-            // 早期版本让 tuic 落进下面的 else 分支，结果是 protocol=Unsupported
-            // 而 unsupportedScheme="tuic" —— UI 上看起来一样灰显，但数据模型里
-            // 少了 Tuic 这个协议身份，将来内核支持时无法按协议批量启用。
             profile.protocol = Protocol::Tuic;
             profile.unsupportedScheme = QStringLiteral("tuic");
             profile.unsupportedReason = QStringLiteral("不支持的协议（Xray 内核不支持）");
@@ -470,7 +426,6 @@ Result parse(const QString &jsonText)
             result.nodes.append(lineResult);
             continue;
         } else {
-            // 认不出的类型：可见地不支持（与 Clash / 分享链接同口径）
             profile.protocol = Protocol::Unsupported;
             profile.unsupportedScheme = type.isEmpty() ? QStringLiteral("unknown") : type;
             profile.unsupportedReason = QStringLiteral("不支持的协议（Xray 内核不支持）");
@@ -487,7 +442,6 @@ Result parse(const QString &jsonText)
             continue;
         }
 
-        // 传输 / 安全：ss 与 hysteria2 已硬绑，跳过通用组装
         if (profile.protocol != Protocol::Shadowsocks
             && profile.protocol != Protocol::Hysteria2) {
             applyTransport(outbound, &profile, &outcome.warnings);

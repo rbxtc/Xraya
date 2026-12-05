@@ -41,13 +41,10 @@ qint64 int64Or(const QJsonObject &o, const QString &key)
     if (!v.isDouble()) {
         return 0;
     }
-    // JSON 数字在 Qt 里是 double：流量字段最大到 1e15 量级仍能精确表示，
-    // 这里显式转 qint64 并挡住负值（Schema 有 minimum: 0）。
     const qint64 value = static_cast<qint64>(v.toDouble(0));
     return value < 0 ? 0 : value;
 }
 
-// 字节数 → 人类可读（1.0 GB / 512 MB）。UI 展示与测试都用它，保证口径一致。
 QString formatBytes(qint64 bytes)
 {
     constexpr double kKiB = 1024.0;
@@ -75,7 +72,6 @@ QString formatBytes(qint64 bytes)
 
 QString SubscriptionMeta::summaryText() const
 {
-    // total==0 表示不限量：只显示已用部分（CONTRACT §4.9）。
     QString text = QStringLiteral("已用 %1").arg(formatBytes(usedBytes()));
     if (total > 0) {
         text += QStringLiteral(" / %1").arg(formatBytes(total));
@@ -102,24 +98,28 @@ QJsonObject Subscription::toJson() const
     o.insert(QStringLiteral("lastRefreshAt"), dateToJson(lastRefreshAt));
     o.insert(QStringLiteral("lastRefreshError"), lastRefreshError);
     o.insert(QStringLiteral("nodeCount"), nodeCount);
+    if (!enabled)
+        o.insert(QStringLiteral("enabled"), false);
+    if (!userAgent.trimmed().isEmpty())
+        o.insert(QStringLiteral("userAgent"), userAgent.trimmed());
 
-    // userInfo 可缺省（没有 #subscription-userinfo 行时整块不写，
-    // 这样 jq 一眼睛就能看出"这个订阅没给流量信息"）。
     if (userInfo.hasUserInfo || !userInfo.title.isEmpty()
-        || userInfo.updateIntervalHours > 0) {
+        || userInfo.updateIntervalHours != 0) {
         QJsonObject info;
-        info.insert(QStringLiteral("upload"), userInfo.upload);
-        info.insert(QStringLiteral("download"), userInfo.download);
-        info.insert(QStringLiteral("total"), userInfo.total);
-        if (userInfo.expire.isValid()) {
-            info.insert(QStringLiteral("expire"), dateToJson(userInfo.expire));
-        } else {
-            info.insert(QStringLiteral("expire"), QJsonValue(QJsonValue::Null));
+        if (userInfo.hasUserInfo) {
+            info.insert(QStringLiteral("upload"), userInfo.upload);
+            info.insert(QStringLiteral("download"), userInfo.download);
+            info.insert(QStringLiteral("total"), userInfo.total);
+            if (userInfo.expire.isValid()) {
+                info.insert(QStringLiteral("expire"), dateToJson(userInfo.expire));
+            } else {
+                info.insert(QStringLiteral("expire"), QJsonValue(QJsonValue::Null));
+            }
         }
         if (!userInfo.title.isEmpty()) {
             info.insert(QStringLiteral("title"), userInfo.title);
         }
-        if (userInfo.updateIntervalHours > 0) {
+        if (userInfo.updateIntervalHours != 0) {
             info.insert(QStringLiteral("updateIntervalHours"), userInfo.updateIntervalHours);
         }
         o.insert(QStringLiteral("userInfo"), info);
@@ -138,6 +138,10 @@ Subscription Subscription::fromJson(const QJsonObject &o)
     s.lastRefreshAt = dateFromJson(o.value(QStringLiteral("lastRefreshAt")));
     s.lastRefreshError = stringOr(o, QStringLiteral("lastRefreshError"));
     s.nodeCount = static_cast<int>(int64Or(o, QStringLiteral("nodeCount")));
+    s.enabled = o.contains(QStringLiteral("enabled"))
+                    ? o.value(QStringLiteral("enabled")).toBool(true)
+                    : true;
+    s.userAgent = stringOr(o, QStringLiteral("userAgent"));
 
     const QJsonValue infoValue = o.value(QStringLiteral("userInfo"));
     if (infoValue.isObject()) {
@@ -150,8 +154,9 @@ Subscription Subscription::fromJson(const QJsonObject &o)
         s.userInfo.total = int64Or(info, QStringLiteral("total"));
         s.userInfo.expire = dateFromJson(info.value(QStringLiteral("expire")));
         s.userInfo.title = stringOr(info, QStringLiteral("title"));
-        s.userInfo.updateIntervalHours =
-            static_cast<int>(int64Or(info, QStringLiteral("updateIntervalHours")));
+        const QJsonValue interval = info.value(QStringLiteral("updateIntervalHours"));
+        if (interval.isDouble())
+            s.userInfo.updateIntervalHours = interval.toInt(0);
     }
 
     return s;
@@ -163,8 +168,6 @@ std::expected<void, QString> Subscription::validate() const
         return std::unexpected(QStringLiteral("订阅缺少 id"));
     }
 
-    // url 必须是 http(s)：订阅可能是纯正文粘贴（那种情况由 ImportReport 处理，
-    // 不进 subscriptions.json），落库的订阅源只能是可再次拉取的 URL。
     const QString trimmed = url.trimmed();
     if (!trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)
         && !trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)) {
@@ -183,7 +186,6 @@ std::expected<void, QString> Subscription::validate() const
         return std::unexpected(QStringLiteral("节点数不能为负"));
     }
 
-    // 流量字段：负数一律视为非法（Schema 有 minimum: 0）
     if (userInfo.upload < 0 || userInfo.download < 0 || userInfo.total < 0) {
         return std::unexpected(QStringLiteral("流量字段不能为负"));
     }

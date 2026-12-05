@@ -1,20 +1,3 @@
-//
-// parse_unsupported.cpp —— 内核不支持的协议族（CONTRACT.md §4.8）
-//
-// 核心口径（用户要求"被识别的节点必须能显示"）：
-//   这些链接一律返回 **ok=true**，让条目落库、在列表里看得见、可删除；
-//   由 isKernelSupported(profile.protocol) 决定灰显与禁止连接。
-//   只有连 server/port 都缺的残行才 ok=false（进 skipped[]）。
-//
-// 为什么不能"直接丢掉"：节点凭空消失，用户会以为软件漏解析/有 bug，
-//   而且删不掉那些垃圾行。能显示 + 灰显 + 可删，才是可用的行为。
-//
-// 落库的 protocol 取值：
-//   tuic       → Protocol::Tuic        （枚举里已有，独立一类）
-//   wireguard  → Protocol::Unsupported + unsupportedScheme
-//   ssr / ssh  → 同上
-//   socks/http → Protocol::Socks / Http（内核支持，P2 才实现生成）
-//
 
 #include "Base64.h"
 #include "UriParser.h"
@@ -35,11 +18,6 @@ ParseOutcome failure(const QString &code, const QString &field, const QString &d
     return outcome;
 }
 
-// ----------------------------------------------------------------------------
-// tuic://<uuid>:<password>@host:port?...#name
-// 字段缺失也**不报错**（这类行本来就不该被当可连接对象），
-// 但 server/port 都缺的残行仍然 ok=false。
-// ----------------------------------------------------------------------------
 ParseOutcome parseTuic(const QString &uri)
 {
     UriParser::detail::UriParts parts;
@@ -66,10 +44,8 @@ ParseOutcome parseTuic(const QString &uri)
     profile.protocol = Protocol::Tuic;
     profile.server = host;
 
-    // tuic 的端口在真实订阅里几乎总是有；缺失时按 443 惯例补，不报错
     int port = 443;
     if (!portText.trimmed().isEmpty()) {
-        // 越界不在这里拒绝（反正不可连接），只把能解析的填进去
         bool ok = false;
         const int parsed = portText.trimmed().toInt(&ok);
         if (ok && parsed >= 1 && parsed <= 65535) {
@@ -78,7 +54,6 @@ ParseOutcome parseTuic(const QString &uri)
     }
     profile.port = port;
 
-    // userinfo = uuid:password（两者都可缺）
     const QString credential = QUrl::fromPercentEncoding(userinfo.toUtf8());
     const qsizetype colon = credential.indexOf(QLatin1Char(':'));
     if (colon < 0) {
@@ -88,7 +63,6 @@ ParseOutcome parseTuic(const QString &uri)
         profile.credentialPw = credential.mid(colon + 1);
     }
 
-    // 显示所需的元信息：传输/安全能认出多少填多少（只用于展示，不生成配置）
     const QString sni = UriParser::detail::queryValue(parts.queryRaw, QStringLiteral("sni"))
                             .trimmed();
     profile.sni = sni.isEmpty() ? profile.server : sni;
@@ -108,11 +82,6 @@ ParseOutcome parseTuic(const QString &uri)
     return outcome;
 }
 
-// ----------------------------------------------------------------------------
-// ssr:// / ssh:// / wireguard:// → Protocol::Unsupported + unsupportedScheme
-// 只尽力抽 server/port/name；抽不到就用占位名，但**不能**返回 ok=false 以外
-// 更严重的后果 —— 这里统一：有 host 就 ok=true（可显示可删），没 host 就 skipped。
-// ----------------------------------------------------------------------------
 ParseOutcome parseGenericUnsupported(const QString &uri, const QString &scheme)
 {
     UriParser::detail::UriParts parts;
@@ -129,13 +98,11 @@ ParseOutcome parseGenericUnsupported(const QString &uri, const QString &scheme)
     profile.unsupportedReason = QStringLiteral("不支持的协议（Xray 内核不支持）");
     profile.supported = false;
 
-    // ssr 的正文是整段 base64，里面才是 host:port:...；不做完整解析（没必要），
-    // 但仍尽量从 base64 里捞出 "host:port" 以便列表显示与地图定位。
     QString authority = parts.authorityAndPath;
     if ((authority.isEmpty() || authority == QLatin1String("-"))
         && !parts.queryRaw.isEmpty()
         && scheme == QLatin1String("ssr")) {
-        authority = parts.queryRaw; // ssr 所有参数在 "?remarks=…" 里，host 在 base64 中
+        authority = parts.queryRaw;
     }
 
     QString userinfo;
@@ -146,7 +113,6 @@ ParseOutcome parseGenericUnsupported(const QString &uri, const QString &scheme)
     Q_UNUSED(userinfo);
     Q_UNUSED(hasUserInfo);
 
-    // ssr 常见形态：ssr://base64(host:port:protocol:method:obfs:base64pass/?params)
     if (host.isEmpty()) {
         QByteArray decoded;
         if (Base64::decode(parts.authorityAndPath, &decoded)) {
@@ -164,7 +130,6 @@ ParseOutcome parseGenericUnsupported(const QString &uri, const QString &scheme)
     }
 
     if (host.isEmpty()) {
-        // 连地址都抽不出来 → 这种行没有展示价值，进 skipped
         return failure(codes::kNodeField, QStringLiteral("add"),
                        QStringLiteral("该协议的链接无法识别出服务器地址"));
     }
@@ -187,11 +152,6 @@ ParseOutcome parseGenericUnsupported(const QString &uri, const QString &scheme)
     return outcome;
 }
 
-// ----------------------------------------------------------------------------
-// socks://host:port 与 http://host:port
-// 内核支持（P2 才实现出站生成），所以 supported=true。
-// 注意：这两个 scheme 出现在订阅里通常是"链式代理"的入口，凭据可有可无。
-// ----------------------------------------------------------------------------
 ParseOutcome parseProxyLike(const QString &uri, Protocol protocol, const QString &scheme)
 {
     UriParser::detail::UriParts parts;
@@ -230,7 +190,6 @@ ParseOutcome parseProxyLike(const QString &uri, Protocol protocol, const QString
     profile.security = Security::None;
 
     if (hasUserInfo) {
-        // socks5 的 userinfo 可能是 base64(user:pass) 也可能是明文
         const QString raw = QUrl::fromPercentEncoding(userinfo.toUtf8());
         QString credential = raw;
         QByteArray decoded;
@@ -245,8 +204,6 @@ ParseOutcome parseProxyLike(const QString &uri, Protocol protocol, const QString
             profile.credentialId = credential;
         }
     }
-    // socks5 的「账号」在这类 URI 里也常直接当作用户名；两者都存了，
-    // 生成出站（P2）时按需取用。
 
     profile.name = UriParser::detail::finalizeName(
         QUrl::fromPercentEncoding(parts.fragmentRaw.toUtf8()),
@@ -254,7 +211,6 @@ ParseOutcome parseProxyLike(const QString &uri, Protocol protocol, const QString
     return outcome;
 }
 
-// 下面这些函数各自绑定一个 scheme（注册宏要求 fn 是**裸标识符**，不能带 ::）
 ParseOutcome parseSsr(const QString &uri)
 {
     return parseGenericUnsupported(uri, QStringLiteral("ssr"));
@@ -278,9 +234,6 @@ ParseOutcome parseHttp(const QString &uri)
 
 } // namespace
 
-// 每条注册都必须落在 UriParser::detail 命名空间**内部**（SchemeRegistrar 在那里）。
-// 上面这些函数在 detail::{anonymous} 里，从 detail 内层作用域可见；
-// 注册器是 static（内部链接），因此不会跨 TU 冲突。
 XRAYA_REGISTER_SCHEME("tuic", parseTuic);
 XRAYA_REGISTER_SCHEME("ssr", parseSsr);
 XRAYA_REGISTER_SCHEME("ssh", parseSsh);

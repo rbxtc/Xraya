@@ -17,8 +17,6 @@
 
 namespace {
 
-// 读数字字段：ipwho.is 正常返回 JSON number；这里也接受数字字符串，
-// 但 NaN / Inf 一律视为无效。
 bool readNumber(const QJsonObject &o, const char *key, double *out)
 {
     const QJsonValue v = o.value(QLatin1String(key));
@@ -44,10 +42,8 @@ bool readNumber(const QJsonObject &o, const char *key, double *out)
 IpGeoLookup::IpGeoLookup(QObject *parent)
     : QObject(parent)
 {
-    // 本类的结果要通过信号（可能跨线程）投递，先登记元类型。
     qRegisterMetaType<IpGeoLookup::GeoInfo>("IpGeoLookup::GeoInfo");
 
-    // 独立 NAM：不与主窗口的订阅拉取互相 abort。
     m_net = new QNetworkAccessManager(this);
 
     m_timeout = new QTimer(this);
@@ -81,8 +77,6 @@ IpGeoLookup::GeoInfo IpGeoLookup::parseIpWho(const QByteArray &body, const QStri
     }
     const QJsonObject o = doc.object();
 
-    // 失败响应形如 {"success":false,"message":"invalid IP address"}，
-    // 不判 success 就会把 message 当城市名用。
     if (!o.value(QStringLiteral("success")).toBool(false)) {
         const QString message = o.value(QStringLiteral("message")).toString().trimmed();
         info.error = message.isEmpty()
@@ -96,7 +90,6 @@ IpGeoLookup::GeoInfo IpGeoLookup::parseIpWho(const QByteArray &body, const QStri
         info.error = QStringLiteral("响应缺少 IP 地址");
         return info;
     }
-    // 问谁就验谁：参数丢了会返回请求者自己的位置，数据看着特别可信。
     if (!requestedIp.isEmpty() && info.ip != requestedIp) {
         info.error = QStringLiteral("返回的 IP 与查询目标不一致");
         return info;
@@ -108,7 +101,6 @@ IpGeoLookup::GeoInfo IpGeoLookup::parseIpWho(const QByteArray &body, const QStri
         info.error = QStringLiteral("响应缺少有效的经纬度");
         return info;
     }
-    // (0,0) 在几内亚湾，是"没查到"的常见伪装，不是坐标。
     if (lat == 0.0 && lon == 0.0) {
         info.error = QStringLiteral("未获取到有效坐标");
         return info;
@@ -129,7 +121,6 @@ IpGeoLookup::GeoInfo IpGeoLookup::parseIpWho(const QByteArray &body, const QStri
     const QJsonObject conn = o.value(QStringLiteral("connection")).toObject();
     info.isp = conn.value(QStringLiteral("isp")).toString();
     info.org = conn.value(QStringLiteral("org")).toString();
-    // asn 在 ipwho.is 里可能是数字，也可能是字符串 —— 统一转成字符串。
     info.asn = conn.value(QStringLiteral("asn")).toVariant().toString();
     return info;
 }
@@ -148,7 +139,6 @@ void IpGeoLookup::clearResponseForTest()
 
 QUrl IpGeoLookup::serviceUrl(const QString &serviceIpv4, const QString &targetIp)
 {
-    // 服务地址用 IPv4 字面量；目标 IP 原样放进路径（IPv6 的冒号在 path 里合法）。
     return QUrl(QStringLiteral("https://%1/%2").arg(serviceIpv4, targetIp));
 }
 
@@ -169,13 +159,10 @@ void IpGeoLookup::lookup(const QString &ipOrHost)
 
     QHostAddress literal;
     if (literal.setAddress(target) && !literal.isNull()) {
-        // IP 字面量：规范化后再查（IPv6 会被压成标准写法，顺带统一缓存键）。
         requestGeo(literal.toString(), gen);
         return;
     }
 
-    // 域名：异步解析。同步 QHostInfo::fromName 既会卡界面，也有首次调用
-    // 偶发 HostNotFound 的线程池竞态（LatencyProbe 已实测，这里沿用异步）。
     m_timeout->start(kTimeoutMs);
     QHostInfo::lookupHost(target, this, [this, gen](const QHostInfo &info) {
         onHostResolved(gen, info);
@@ -192,7 +179,6 @@ void IpGeoLookup::onHostResolved(int gen, const QHostInfo &info)
         return;
     }
 
-    // IPv6 优先、IPv4 回退，取第一个可用地址（与 LatencyProbe 同口径）。
     QHostAddress v4;
     QHostAddress chosen;
     for (const QHostAddress &a : info.addresses()) {
@@ -221,7 +207,6 @@ void IpGeoLookup::onServiceResolved(int gen, const QHostInfo &info)
     if (!m_busy || gen != m_generation)
         return;
 
-    // 只选 IPv4：本机有 IPv6 DNS 却没有 IPv6 出口，选 AAAA 会一路卡到超时。
     QHostAddress v4;
     if (info.error() == QHostInfo::NoError) {
         for (const QHostAddress &a : info.addresses()) {
@@ -247,8 +232,6 @@ void IpGeoLookup::requestGeo(const QString &ip, int gen)
 
     m_pendingIp = ip;
 
-    // 命中缓存：排队异步返回。行为与真实请求一致（不在 lookup() 内同步
-    // 重入回调），同时证明不会重复发网络请求。
     const auto it = m_cache.constFind(ip);
     if (it != m_cache.constEnd()) {
         const GeoInfo cached = it.value();
@@ -262,8 +245,6 @@ void IpGeoLookup::requestGeo(const QString &ip, int gen)
 
     m_timeout->start(kTimeoutMs);
 
-    // 测试缝：直接喂响应体，跳过网络（只作用于下一次请求）。
-    // 必须先于服务地址解析判断，否则单测会真实联网解析 ipwho.is。
     if (m_hasTestResponse) {
         const QByteArray body = m_testResponse;
         m_hasTestResponse = false;
@@ -280,7 +261,6 @@ void IpGeoLookup::requestGeo(const QString &ip, int gen)
         return;
     }
 
-    // 服务地址只异步解析一次并缓存：同步 fromName 会卡界面，且首次偶发失败。
     QHostInfo::lookupHost(QStringLiteral("ipwho.is"), this,
                           [this, gen](const QHostInfo &info) {
                               onServiceResolved(gen, info);
@@ -293,11 +273,8 @@ void IpGeoLookup::startGeoRequest(const QString &ip, int gen)
         return;
 
     QNetworkRequest req{serviceUrl(m_serviceIpv4, ip)};
-    // 证书按域名校验、Host 头保持域名：Cloudflare 只认域名，IP 会 403。
     req.setPeerVerifyName(QStringLiteral("ipwho.is"));
     req.setRawHeader(QByteArrayLiteral("Host"), QByteArrayLiteral("ipwho.is"));
-    // HTTP/2 的 :authority 用的是 URL 里的 IP，会绕过 Host 头导致 403；
-    // 实测 HTTP/1.1 + Host 头返回 200。
     req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
@@ -343,7 +320,6 @@ void IpGeoLookup::onBodyReceived(const QByteArray &body, int gen)
         return;
     }
 
-    // 只缓存成功结果：失败可能是限流 / 临时网络问题，缓存住会让重试永无意义。
     m_cache.insert(info.ip, info);
     deliver(info);
 }
@@ -374,7 +350,6 @@ void IpGeoLookup::cancel()
     abortReply();
     m_busy = false;
     m_pendingIp.clear();
-    // 让在途的 DNS / 网络 / 排队回调全部失效。
     ++m_generation;
 }
 
@@ -382,8 +357,6 @@ void IpGeoLookup::abortReply()
 {
     if (m_reply == nullptr)
         return;
-    // 先断信号再 abort：abort 期间可能再发一次 finished，
-    // 那会让已经收敛的查询被二次处理（一次查询弹两条结果）。
     m_reply->disconnect(this);
     m_reply->abort();
     m_reply->deleteLater();

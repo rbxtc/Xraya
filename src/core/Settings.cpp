@@ -8,20 +8,15 @@
 
 namespace {
 
-// 外观三项在界面层 QSettings 里的键。**与 src/SettingsDialog.cpp 逐字一致** ——
-// 那边是已实现且禁止改动的代码，这里只能对齐它，不能反过来要求它改。
-// （SettingsDialog 的常量在匿名命名空间里，无法直接 include，故此处重复一遍；
-//  一旦两边不一致，改动会在首次 loadFromQSettings 的测试里立刻暴露。）
 [[maybe_unused]] constexpr const char *kUiGroup = "ui";
 constexpr const char *kKeyMapOpacity = "ui/mapOpacity";
 constexpr const char *kKeyUiOpacity = "ui/uiOpacity";
 constexpr const char *kKeyWallpaper = "ui/wallpaperPath";
 
-// 界面层用百分比整数存（0..100），本类内部用 0.0..1.0 的 double。
 int toPercent(double ratio)
 {
     const double clamped = qBound(0.0, ratio, 1.0);
-    return static_cast<int>(clamped * 100.0 + 0.5);  // 四舍五入
+    return static_cast<int>(clamped * 100.0 + 0.5);
 }
 
 double fromPercent(int percent)
@@ -29,8 +24,6 @@ double fromPercent(int percent)
     return qBound(0, percent, 100) / 100.0;
 }
 
-// QSettings 的构造参数与 SettingsDialog 完全一致：显式传 ("Xraya","Xraya")，
-// 路径固定 ~/.config/Xraya/Xraya.conf，与 QCoreApplication 的初始化顺序无关。
 QSettings makeUiSettings()
 {
     return QSettings(QStringLiteral("Xraya"), QStringLiteral("Xraya"));
@@ -42,14 +35,11 @@ Settings::Settings() = default;
 
 Settings &Settings::instance()
 {
-    // 函数内静态：线程安全的首次初始化，且规避静态初始化顺序问题。
     static Settings s_instance;
     static bool s_loaded = false;
     if (!s_loaded) {
         s_loaded = true;
-        // 首次访问自动读盘。读失败就用默认值继续 —— 绝不因为配置文件坏了而崩。
         s_instance.load();
-        // 再把界面层已有的外观设置拉进来（老用户升级后不会突然变回全不透明）
         s_instance.loadFromQSettings();
     }
     return s_instance;
@@ -90,13 +80,8 @@ Settings::GeoMode Settings::geoModeFromKey(const QString &key)
     if (k == QLatin1String("offline")) {
         return GeoMode::Offline;
     }
-    // 未知值 → Heuristic：三档里最保守的一档（不联网、不依赖数据库文件）。
     return GeoMode::Heuristic;
 }
-
-// ============================================================================
-// 读写
-// ============================================================================
 
 void Settings::resetToDefaults()
 {
@@ -114,18 +99,37 @@ void Settings::resetToDefaults()
     m_statsEnabled = true;
     m_lastProfileId.clear();
     m_onboardingDone = false;
+
+    m_routingMode = 0;
+    m_allowLan = false;
+    m_dnsEnabled = false;
+    m_dnsRemote = QStringLiteral("https://1.1.1.1/dns-query");
+    m_dnsDirect = QStringLiteral("223.5.5.5");
+    m_muxEnabled = false;
+    m_allowInsecure = false;
+    m_systemProxyAuto = false;
+    m_systemProxyBypass =
+        QStringLiteral("localhost,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1");
+    m_closeToTray = false;
+    m_autoConnectLast = false;
+    m_autostartEnabled = false;
+    m_startMinimized = false;
+    m_exitIpLookup = true;
+    m_subscriptionFetchMode = 2;
+    m_dnsStrategy = 1;
+    m_adBlockEnabled = false;
+    m_realDelayUrl = QStringLiteral("https://www.gstatic.com/generate_204");
+    m_realDelayTimeoutMs = 8000;
+    m_realDelayConcurrency = 8;
 }
 
 bool Settings::load()
 {
-    // 先回到默认值：否则重复 load 时，文件里被删掉的键会保留上一次的值。
     resetToDefaults();
 
     const QString path = Paths::settingsFile();
     auto result = JsonStore::readObject(path);
     if (!result) {
-        // 文件损坏（JsonStore 已改名 .corrupt-<ts> 留证）→ 默认值继续。
-        // 首启时文件不存在走的是"空对象"分支，不会进这里。
         return false;
     }
 
@@ -141,8 +145,6 @@ bool Settings::save()
 
 QJsonObject Settings::toJson() const
 {
-    // 键名逐字对齐 CONTRACT §3.5（该 Schema 是 additionalProperties:false，
-    // 多写一个键就是违约，所以这里只写 Schema 里有的键 + 本轮任务书新增的三项）。
     QJsonObject o;
 
     o.insert(QStringLiteral("schemaVersion"), 1);
@@ -154,9 +156,6 @@ QJsonObject Settings::toJson() const
     o.insert(QStringLiteral("httpPort"), m_httpPort);
     o.insert(QStringLiteral("apiPort"), m_apiPort);
 
-    // geoMode：契约 Schema 只列 offline|online，本轮任务书要求三档（含 heuristic），
-    // 故实际写出的值可能是 "heuristic"。这里是**已知的、有意的**契约扩展，
-    // 已在交付说明里标出，需要 architect 追认。
     o.insert(QStringLiteral("geoMode"), geoModeToKey(m_geoMode));
     o.insert(QStringLiteral("geoQueryConsented"), m_geoQueryConsented);
     o.insert(QStringLiteral("geoipCsvPath"), m_geoipCsvPath);
@@ -165,7 +164,27 @@ QJsonObject Settings::toJson() const
     o.insert(QStringLiteral("lastProfileId"), m_lastProfileId);
     o.insert(QStringLiteral("onboardingDone"), m_onboardingDone);
 
-    // —— 外观三项（本轮任务书要求落 JSON，成为唯一权威）——
+    o.insert(QStringLiteral("routingMode"), m_routingMode);
+    o.insert(QStringLiteral("allowLan"), m_allowLan);
+    o.insert(QStringLiteral("dnsEnabled"), m_dnsEnabled);
+    o.insert(QStringLiteral("dnsRemote"), m_dnsRemote);
+    o.insert(QStringLiteral("dnsDirect"), m_dnsDirect);
+    o.insert(QStringLiteral("muxEnabled"), m_muxEnabled);
+    o.insert(QStringLiteral("allowInsecure"), m_allowInsecure);
+    o.insert(QStringLiteral("systemProxyAuto"), m_systemProxyAuto);
+    o.insert(QStringLiteral("systemProxyBypass"), m_systemProxyBypass);
+    o.insert(QStringLiteral("closeToTray"), m_closeToTray);
+    o.insert(QStringLiteral("autoConnectLast"), m_autoConnectLast);
+    o.insert(QStringLiteral("autostartEnabled"), m_autostartEnabled);
+    o.insert(QStringLiteral("startMinimized"), m_startMinimized);
+    o.insert(QStringLiteral("exitIpLookup"), m_exitIpLookup);
+    o.insert(QStringLiteral("subscriptionFetchMode"), m_subscriptionFetchMode);
+    o.insert(QStringLiteral("dnsStrategy"), m_dnsStrategy);
+    o.insert(QStringLiteral("adBlockEnabled"), m_adBlockEnabled);
+    o.insert(QStringLiteral("realDelayUrl"), m_realDelayUrl);
+    o.insert(QStringLiteral("realDelayTimeoutMs"), m_realDelayTimeoutMs);
+    o.insert(QStringLiteral("realDelayConcurrency"), m_realDelayConcurrency);
+
     o.insert(QStringLiteral("mapOpacity"), m_mapOpacity);
     o.insert(QStringLiteral("uiOpacity"), m_uiOpacity);
     o.insert(QStringLiteral("wallpaperPath"), m_wallpaperPath);
@@ -175,7 +194,6 @@ QJsonObject Settings::toJson() const
 
 void Settings::fromJson(const QJsonObject &o)
 {
-    // 每个字段都单独判类型：一个坏字段不该让整份设置回默认。
     if (o.contains(QStringLiteral("corePath")) && o.value(QStringLiteral("corePath")).isString()) {
         m_corePath = o.value(QStringLiteral("corePath")).toString();
     }
@@ -184,8 +202,6 @@ void Settings::fromJson(const QJsonObject &o)
         m_coreVersion = o.value(QStringLiteral("coreVersion")).toString();
     }
 
-    // 端口：越界就夹回合法区间（不是直接用 0/70000）。
-    // 内核对 inbound 越界端口会静默截断，绝不能把坏值原样传下去。
     if (o.value(QStringLiteral("socksPort")).isDouble()) {
         m_socksPort = clampPort(o.value(QStringLiteral("socksPort")).toInt(kDefaultSocksPort));
     }
@@ -218,7 +234,50 @@ void Settings::fromJson(const QJsonObject &o)
         m_onboardingDone = o.value(QStringLiteral("onboardingDone")).toBool();
     }
 
-    // 外观：透明度必须夹到 0..1，否则 UI 可能整个不可见（不可恢复状态）。
+    if (o.value(QStringLiteral("routingMode")).isDouble()) {
+        m_routingMode = qBound(0, o.value(QStringLiteral("routingMode")).toInt(), 3);
+    }
+    auto readBool = [&o](const char *key, bool *target) {
+        const QJsonValue value = o.value(QString::fromLatin1(key));
+        if (value.isBool())
+            *target = value.toBool();
+    };
+    readBool("allowLan", &m_allowLan);
+    readBool("dnsEnabled", &m_dnsEnabled);
+    readBool("muxEnabled", &m_muxEnabled);
+    readBool("allowInsecure", &m_allowInsecure);
+    readBool("systemProxyAuto", &m_systemProxyAuto);
+    readBool("closeToTray", &m_closeToTray);
+    readBool("autoConnectLast", &m_autoConnectLast);
+    readBool("autostartEnabled", &m_autostartEnabled);
+    readBool("startMinimized", &m_startMinimized);
+    readBool("exitIpLookup", &m_exitIpLookup);
+    readBool("adBlockEnabled", &m_adBlockEnabled);
+    auto readString = [&o](const char *key, QString *target) {
+        const QJsonValue value = o.value(QString::fromLatin1(key));
+        if (value.isString())
+            *target = value.toString();
+    };
+    readString("dnsRemote", &m_dnsRemote);
+    readString("dnsDirect", &m_dnsDirect);
+    readString("systemProxyBypass", &m_systemProxyBypass);
+    readString("realDelayUrl", &m_realDelayUrl);
+    if (o.value(QStringLiteral("subscriptionFetchMode")).isDouble()) {
+        m_subscriptionFetchMode =
+            qBound(0, o.value(QStringLiteral("subscriptionFetchMode")).toInt(), 2);
+    }
+    if (o.value(QStringLiteral("realDelayTimeoutMs")).isDouble()) {
+        m_realDelayTimeoutMs =
+            qBound(1000, o.value(QStringLiteral("realDelayTimeoutMs")).toInt(), 60000);
+    }
+    if (o.value(QStringLiteral("realDelayConcurrency")).isDouble()) {
+        m_realDelayConcurrency =
+            qBound(1, o.value(QStringLiteral("realDelayConcurrency")).toInt(), 32);
+    }
+    if (o.value(QStringLiteral("dnsStrategy")).isDouble()) {
+        m_dnsStrategy = qBound(0, o.value(QStringLiteral("dnsStrategy")).toInt(), 2);
+    }
+
     if (o.value(QStringLiteral("mapOpacity")).isDouble()) {
         m_mapOpacity = qBound(0.0, o.value(QStringLiteral("mapOpacity")).toDouble(), 1.0);
     }
@@ -231,16 +290,10 @@ void Settings::fromJson(const QJsonObject &o)
     }
 }
 
-// ============================================================================
-// 与界面层 QSettings 的桥接
-// ============================================================================
-
 void Settings::loadFromQSettings()
 {
     QSettings ui = makeUiSettings();
 
-    // 读不到时**保持当前值**（不覆盖 JSON 里的值）：
-    // 两种存储同时存在时，"有值的那个"才算数，避免任一方把另一方冲掉。
     if (ui.contains(QString::fromLatin1(kKeyMapOpacity))) {
         m_mapOpacity = fromPercent(ui.value(QString::fromLatin1(kKeyMapOpacity), 100).toInt());
     }
@@ -261,9 +314,7 @@ void Settings::saveToQSettings() const
     ui.sync();
 }
 
-// ============================================================================
 // getter / setter
-// ============================================================================
 
 QString Settings::corePath() const
 {
@@ -413,4 +464,49 @@ bool Settings::onboardingDone() const
 void Settings::setOnboardingDone(bool done)
 {
     m_onboardingDone = done;
+}
+
+int Settings::routingMode() const { return m_routingMode; }
+void Settings::setRoutingMode(int mode) { m_routingMode = qBound(0, mode, 3); }
+bool Settings::allowLan() const { return m_allowLan; }
+void Settings::setAllowLan(bool enabled) { m_allowLan = enabled; }
+bool Settings::dnsEnabled() const { return m_dnsEnabled; }
+void Settings::setDnsEnabled(bool enabled) { m_dnsEnabled = enabled; }
+QString Settings::dnsRemote() const { return m_dnsRemote; }
+void Settings::setDnsRemote(const QString &server) { m_dnsRemote = server.trimmed(); }
+QString Settings::dnsDirect() const { return m_dnsDirect; }
+void Settings::setDnsDirect(const QString &server) { m_dnsDirect = server.trimmed(); }
+bool Settings::muxEnabled() const { return m_muxEnabled; }
+void Settings::setMuxEnabled(bool enabled) { m_muxEnabled = enabled; }
+bool Settings::allowInsecure() const { return m_allowInsecure; }
+void Settings::setAllowInsecure(bool enabled) { m_allowInsecure = enabled; }
+
+bool Settings::systemProxyAuto() const { return m_systemProxyAuto; }
+void Settings::setSystemProxyAuto(bool enabled) { m_systemProxyAuto = enabled; }
+QString Settings::systemProxyBypass() const { return m_systemProxyBypass; }
+void Settings::setSystemProxyBypass(const QString &bypass) { m_systemProxyBypass = bypass; }
+bool Settings::closeToTray() const { return m_closeToTray; }
+void Settings::setCloseToTray(bool enabled) { m_closeToTray = enabled; }
+bool Settings::autoConnectLast() const { return m_autoConnectLast; }
+void Settings::setAutoConnectLast(bool enabled) { m_autoConnectLast = enabled; }
+bool Settings::autostartEnabled() const { return m_autostartEnabled; }
+void Settings::setAutostartEnabled(bool enabled) { m_autostartEnabled = enabled; }
+bool Settings::startMinimized() const { return m_startMinimized; }
+void Settings::setStartMinimized(bool enabled) { m_startMinimized = enabled; }
+bool Settings::exitIpLookup() const { return m_exitIpLookup; }
+void Settings::setExitIpLookup(bool enabled) { m_exitIpLookup = enabled; }
+int Settings::dnsStrategy() const { return m_dnsStrategy; }
+void Settings::setDnsStrategy(int strategy) { m_dnsStrategy = qBound(0, strategy, 2); }
+bool Settings::adBlockEnabled() const { return m_adBlockEnabled; }
+void Settings::setAdBlockEnabled(bool enabled) { m_adBlockEnabled = enabled; }
+int Settings::subscriptionFetchMode() const { return m_subscriptionFetchMode; }
+void Settings::setSubscriptionFetchMode(int mode) { m_subscriptionFetchMode = qBound(0, mode, 2); }
+QString Settings::realDelayUrl() const { return m_realDelayUrl; }
+void Settings::setRealDelayUrl(const QString &url) { m_realDelayUrl = url.trimmed(); }
+int Settings::realDelayTimeoutMs() const { return m_realDelayTimeoutMs; }
+void Settings::setRealDelayTimeoutMs(int ms) { m_realDelayTimeoutMs = qBound(1000, ms, 60000); }
+int Settings::realDelayConcurrency() const { return m_realDelayConcurrency; }
+void Settings::setRealDelayConcurrency(int concurrency)
+{
+    m_realDelayConcurrency = qBound(1, concurrency, 32);
 }

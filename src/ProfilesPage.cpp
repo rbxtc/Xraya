@@ -1,7 +1,12 @@
 #include "ProfilesPage.h"
 
+#include "ConfigBuilder.h"
+#include "NodeEditorDialog.h"
 #include "Profile.h"
 #include "ProfileStore.h"
+#include "QrCode.h"
+#include "Settings.h"
+#include "ShareUri.h"
 #include "Subscription.h"
 #include "Theme.h"
 #include "UriParser.h"
@@ -10,59 +15,61 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QColor>
+#include <QCursor>
 #include <QDate>
 #include <QDateTime>
+#include <QFileDialog>
 #include <QFont>
+#include <QFontDatabase>
+#include <QSaveFile>
+#include <QFontMetrics>
+#include <QFrame>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
-#include <QMessageBox>
+#include <QItemSelectionModel>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPixmap>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSet>
 #include <QStackedWidget>
+#include <QStyle>
+#include <QStyleOptionViewItem>
+#include <QWheelEvent>
+#include <QStyledItemDelegate>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <limits>
+
 namespace {
 
-// ---------------------------------------------------------------------------
-// 树里存什么：只存 id，绝不存 Profile 指针
-// ---------------------------------------------------------------------------
-//
-// 为什么必须这样（这是本文件最容易写错的一处）：
-//   ProfileStore 里节点存在 QVector<Profile> 中。删一个节点、刷新一次订阅
-//   都会让 vector 重新分配并把元素搬走 —— 之前存进去的指针会指向已释放内存。
-//   症状是"删完节点后随便点一下列表就崩溃"，且不一定每次复现（取决于容量）。
-//   所以 UserRole 只放 id，取数据一律回 store 查（find）。
 constexpr int kRoleKind = Qt::UserRole;          // "group" | "profile"
 constexpr int kRoleId = Qt::UserRole + 1;        // subscriptionId / profileId
+constexpr int kRoleLatencyText = Qt::UserRole + 2;
+constexpr int kRoleLatencyLevel = Qt::UserRole + 3;
+constexpr int kRoleConnected = Qt::UserRole + 4;
 
 constexpr const char *kKindGroup = "group";
 constexpr const char *kKindProfile = "profile";
 
-// 按钮内图标尺寸：与 MainWindow 里 kButtonIconPixels 同值（16px 是深色 UI 通行值）。
 constexpr int kIconPixels = 16;
 
-// 图标染色（与 MainWindow 的 makeThemedIcon 同一套做法，但这里只需要单 DPR 场景）。
-//
-// 为什么不能直接 QIcon(":/icons/plus.svg")：本项目 SVG 用 stroke="currentColor"，
-// Qt 的 SVG 渲染不解析 currentColor，绝大多数情况按黑色画 —— 深色底上等于隐形。
-// 这里先把 SVG 渲染成 pixmap，再用 CompositionMode_SourceIn 把非透明像素
-// 无条件染成目标色。副作用是同一个 SVG 能出多种颜色（常态灰 / 危险红 / 主按钮白）。
 QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = kIconPixels)
 {
     const QIcon source(resourcePath);
     if (source.isNull())
-        return source;   // 资源没挂上：返回空图标，不崩（与 MainWindow 同策略）
+        return source;
 
     QPixmap glyph = source.pixmap(QSize(pixels, pixels), QIcon::Normal, QIcon::Off);
     if (glyph.isNull())
@@ -80,9 +87,18 @@ QIcon themedIcon(const QString &resourcePath, const QColor &color, int pixels = 
     return QIcon(canvas);
 }
 
-// 统一的时间显示：今天只显示时分（"14:20"），更早显示月日（"11-26"）。
-// 为什么不一律显示完整日期：订阅列表里最常见的是"刚刷新过"，
-// 一串 2026-11-28 14:20:31 会把右列撑得很宽，而用户真正想看的只是"新不新"。
+QString quotaBytes(qint64 bytes)
+{
+    const double value = static_cast<double>(qMax<qint64>(0, bytes));
+    if (value < 1024.0)
+        return QStringLiteral("%1 B").arg(qRound64(value));
+    if (value < 1024.0 * 1024.0)
+        return QStringLiteral("%1 KB").arg(value / 1024.0, 0, 'f', 1);
+    if (value < 1024.0 * 1024.0 * 1024.0)
+        return QStringLiteral("%1 MB").arg(value / (1024.0 * 1024.0), 0, 'f', 1);
+    return QStringLiteral("%1 GB").arg(value / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
+}
+
 QString shortTime(const QDateTime &utc)
 {
     if (!utc.isValid())
@@ -93,17 +109,408 @@ QString shortTime(const QDateTime &utc)
     return local.toString(QStringLiteral("MM-dd"));
 }
 
-// 树的四档前景色全部从主题现取（深色 / 浅色各一套），
-// 不在文件里写死第二份色值 —— 否则切主题后分组树仍是旧配色。
 QColor disabledText() { return Theme::palette().textDisabled; }
 QColor profileText() { return Theme::palette().onSurfaceVariant; }
 QColor groupText() { return Theme::palette().onSurface; }
 QColor metaText() { return Theme::palette().textTertiary; }
 
+enum class RowAction {
+    Connect = 0,
+    Latency = 1,
+    Copy = 2,
+    Edit = 3,
+    Delete = 4,
+};
+
+constexpr int kRowActionCount = 5;
+constexpr int kRowActionSize = 26;
+constexpr int kRowActionGap = 4;
+constexpr int kRowActionMargin = 10;
+
+QRect rowActionRect(const QRect &cell, int index)
+{
+    const int total = kRowActionCount * kRowActionSize + (kRowActionCount - 1) * kRowActionGap;
+    const int left = cell.right() - kRowActionMargin - total + 1;
+    return QRect(left + index * (kRowActionSize + kRowActionGap),
+                 cell.center().y() - kRowActionSize / 2, kRowActionSize, kRowActionSize);
+}
+
+int rowActionAt(const QRect &cell, const QPoint &pos)
+{
+    for (int i = 0; i < kRowActionCount; ++i) {
+        if (rowActionRect(cell, i).contains(pos))
+            return i;
+    }
+    return -1;
+}
+
+class MorePopup : public QWidget
+{
+public:
+    explicit MorePopup(QWidget *parent)
+        : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint)
+    {
+        setAttribute(Qt::WA_TranslucentBackground, true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        const Theme::Palette &p = Theme::palette();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        painter.setPen(QPen(p.outlineVariant, 1.0));
+        painter.setBrush(p.surfaceHigh);
+        painter.drawRoundedRect(box, 16, 16);
+    }
+};
+
+class ChipScrollArea : public QScrollArea
+{
+public:
+    explicit ChipScrollArea(QWidget *parent = nullptr)
+        : QScrollArea(parent)
+    {
+    }
+
+protected:
+    void wheelEvent(QWheelEvent *event) override
+    {
+        QScrollBar *bar = horizontalScrollBar();
+        if (bar && bar->maximum() > 0) {
+            bar->setValue(bar->value() - event->angleDelta().y());
+            event->accept();
+            return;
+        }
+        QScrollArea::wheelEvent(event);
+    }
+};
+
+class ProfileTree : public QTreeWidget
+{
+public:
+    explicit ProfileTree(QWidget *parent = nullptr)
+        : QTreeWidget(parent)
+    {
+        setMouseTracking(true);
+        viewport()->setAttribute(Qt::WA_Hover, true);
+    }
+
+    std::function<void(const QString &, RowAction)> rowActionHandler;
+
+protected:
+    void drawRow(QPainter *painter, const QStyleOptionViewItem &option,
+                 const QModelIndex &index) const override
+    {
+        if (index.data(kRoleKind).toString() != QLatin1String(kKindProfile)) {
+            const bool groupSelected = selectionModel() && selectionModel()->isSelected(index);
+            if (groupSelected) {
+                painter->save();
+                painter->setRenderHint(QPainter::Antialiasing, true);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(Theme::palette().secondaryContainer);
+                painter->drawRoundedRect(option.rect.adjusted(8, 3, -8, -3), 14, 14);
+                painter->restore();
+            }
+            QStyleOptionViewItem groupOption(option);
+            if (groupSelected)
+                groupOption.state &= ~QStyle::State_Selected;
+            QTreeView::drawRow(painter, groupOption, index);
+            return;
+        }
+
+        const Theme::Palette &p = Theme::palette();
+        const bool selected = selectionModel() && selectionModel()->isSelected(index);
+        const bool connected = index.data(kRoleConnected).toBool();
+
+        const QRect rowRect = option.rect.adjusted(8, 3, -8, -3);
+        QColor background = Qt::transparent;
+        if (selected)
+            background = p.secondaryContainer;
+        else if (connected)
+            background = p.successContainer;
+        else if (option.state & QStyle::State_MouseOver)
+            background = p.surfaceHigh;
+
+        if (background.alpha() > 0) {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(background);
+            painter->drawRoundedRect(rowRect, 14, 14);
+            painter->restore();
+        }
+        if (connected) {
+            painter->save();
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(p.success);
+            painter->drawRoundedRect(QRect(rowRect.left() + 4, rowRect.top() + 8, 3,
+                                           rowRect.height() - 16),
+                                     1.5, 1.5);
+            painter->restore();
+        }
+
+        QTreeView::drawRow(painter, option, index);
+    }
+
+    void drawBranches(QPainter *painter, const QRect &rect,
+                      const QModelIndex &index) const override
+    {
+        if (index.data(kRoleKind).toString() == QLatin1String(kKindProfile))
+            return;
+        QTreeView::drawBranches(painter, rect, index);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        QTreeWidget::mouseMoveEvent(event);
+        const QModelIndex index = indexAt(event->position().toPoint());
+        const bool onAction =
+            index.isValid() && index.column() == 1
+            && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)
+            && rowActionAt(visualRect(index), event->position().toPoint()) >= 0;
+        viewport()->setCursor(onAction ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        viewport()->update();
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        viewport()->setCursor(Qt::ArrowCursor);
+        viewport()->update();
+        QTreeWidget::leaveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            const QModelIndex index = indexAt(event->position().toPoint());
+            if (index.isValid() && index.column() == 0
+                && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)
+                && (index.flags() & Qt::ItemIsEnabled)) {
+                const QRect cell = visualRect(index);
+                const int x = event->position().toPoint().x();
+                if (x >= cell.left() + 14 && x <= cell.left() + 38) {
+                    const QModelIndex rowIndex = index.sibling(index.row(), 0);
+                    if (selectionModel()->isSelected(rowIndex)) {
+                        selectionModel()->select(rowIndex,
+                                                 QItemSelectionModel::Deselect);
+                    } else {
+                        selectionModel()->select(rowIndex,
+                                                 QItemSelectionModel::Select);
+                        setCurrentIndex(rowIndex);
+                    }
+                    event->accept();
+                    return;
+                }
+            }
+        }
+        QTreeWidget::mousePressEvent(event);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton) {
+            const QModelIndex index = indexAt(event->position().toPoint());
+            if (index.isValid() && index.column() == 1
+                && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)) {
+                const int action = rowActionAt(visualRect(index), event->position().toPoint());
+                if (action >= 0) {
+                    if (rowActionHandler) {
+                        rowActionHandler(index.data(kRoleId).toString(),
+                                         static_cast<RowAction>(action));
+                    }
+                    event->accept();
+                    return;
+                }
+            }
+        }
+        QTreeWidget::mouseReleaseEvent(event);
+    }
+};
+
+class ProfileItemDelegate : public QStyledItemDelegate
+{
+public:
+    explicit ProfileItemDelegate(QObject *parent = nullptr)
+        : QStyledItemDelegate(parent)
+    {
+    }
+
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        if (index.data(kRoleKind).toString() == QLatin1String(kKindProfile))
+            return QSize(option.rect.width(), 54);
+        return QStyledItemDelegate::sizeHint(option, index);
+    }
+
+    void paint(QPainter *painter, const QStyleOptionViewItem &option,
+               const QModelIndex &index) const override
+    {
+        if (index.data(kRoleKind).toString() != QLatin1String(kKindProfile)) {
+            QStyledItemDelegate::paint(painter, option, index);
+            return;
+        }
+
+        const Theme::Palette &p = Theme::palette();
+        const bool selected = selectionModelSelected(option);
+        const bool connected = index.data(kRoleConnected).toBool();
+        const bool enabled = index.flags() & Qt::ItemIsEnabled;
+
+        QColor textColor = enabled ? (selected ? p.onSecondaryContainer : p.onSurface)
+                                   : p.textDisabled;
+        if (connected && !selected)
+            textColor = p.onSurface;
+        if (!enabled)
+            textColor = p.textDisabled;
+
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        if (index.column() == 0) {
+            const QRectF checkRect(option.rect.left() + 18,
+                                   option.rect.center().y() - 7.0, 14.0, 14.0);
+            if (selected) {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(p.primary);
+                painter->drawRoundedRect(checkRect, 4, 4);
+                QPainterPath tick;
+                tick.moveTo(checkRect.left() + 3.5, checkRect.center().y());
+                tick.lineTo(checkRect.center().x() - 0.5, checkRect.bottom() - 4.0);
+                tick.lineTo(checkRect.right() - 3.0, checkRect.top() + 4.0);
+                painter->setPen(QPen(p.onPrimary, 1.8, Qt::SolidLine, Qt::RoundCap,
+                                     Qt::RoundJoin));
+                painter->setBrush(Qt::NoBrush);
+                painter->drawPath(tick);
+            } else {
+                painter->setPen(QPen(enabled ? p.outline : p.textDisabled, 1.3));
+                painter->setBrush(Qt::NoBrush);
+                painter->drawRoundedRect(checkRect, 4, 4);
+            }
+
+            QFont font = option.font;
+            font.setPixelSize(13);
+            font.setWeight(QFont::Medium);
+            painter->setFont(font);
+            painter->setPen(textColor);
+            const int left = option.rect.left() + 40;
+            int badgeWidth = 0;
+            if (connected) {
+                QFont badgeFont = font;
+                badgeFont.setPixelSize(10);
+                badgeFont.setWeight(QFont::DemiBold);
+                const QFontMetrics badgeMetrics(badgeFont);
+                badgeWidth = badgeMetrics.horizontalAdvance(QStringLiteral("使用中")) + 12;
+                const QRect badgeRect(option.rect.right() - badgeWidth - 8,
+                                      option.rect.center().y() - 9, badgeWidth, 18);
+                QColor badgeBg = p.success;
+                badgeBg.setAlpha(36);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(badgeBg);
+                painter->drawRoundedRect(badgeRect, 9, 9);
+                painter->setPen(p.success);
+                painter->setFont(badgeFont);
+                painter->drawText(badgeRect, Qt::AlignCenter, QStringLiteral("使用中"));
+                painter->setFont(font);
+                painter->setPen(textColor);
+            }
+            const QRect textRect(left, option.rect.top(),
+                                 qMax(0, option.rect.right() - left - 8
+                                            - (badgeWidth > 0 ? badgeWidth + 6 : 0)),
+                                 option.rect.height());
+            const QFontMetrics metrics(font);
+            const QString name = metrics.elidedText(index.data(Qt::DisplayRole).toString(),
+                                                    Qt::ElideRight, textRect.width());
+            painter->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, name);
+        } else {
+            QFont font = option.font;
+            font.setPixelSize(11);
+            painter->setFont(font);
+            const QFontMetrics metrics(font);
+            const QString meta = index.data(Qt::DisplayRole).toString();
+            const QString latency = index.data(kRoleLatencyText).toString();
+            const int level = index.data(kRoleLatencyLevel).toInt();
+
+            const bool hovered = enabled && (option.state & QStyle::State_MouseOver);
+            if (hovered) {
+                const QColor glyphColor = selected ? p.onSecondaryContainer : p.primary;
+                const struct
+                {
+                    const char *icon;
+                    QColor color;
+                    int diameter;
+                } actions[kRowActionCount] = {
+                    {":/icons/power.svg", glyphColor, kRowActionSize},
+                    {":/icons/signal.svg", glyphColor, kRowActionSize},
+                    {":/icons/copy.svg", glyphColor, kRowActionSize},
+                    {":/icons/edit.svg", glyphColor, kRowActionSize},
+                    {":/icons/trash.svg", p.danger, kRowActionSize},
+                };
+                for (int i = 0; i < kRowActionCount; ++i) {
+                    const QRect circle = rowActionRect(option.rect, i);
+                    QColor bubble = actions[i].color;
+                    bubble.setAlpha(selected ? 24 : 18);
+                    painter->setPen(Qt::NoPen);
+                    painter->setBrush(bubble);
+                    painter->drawEllipse(circle);
+                    const QIcon icon = themedIcon(QString::fromLatin1(actions[i].icon),
+                                                  actions[i].color, 14);
+                    if (!icon.isNull()) {
+                        icon.paint(painter, circle, Qt::AlignCenter, QIcon::Normal,
+                                   QIcon::Off);
+                    }
+                }
+            } else {
+                int badgeWidth = 0;
+                if (!latency.isEmpty()) {
+                    QFont badgeFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+                    badgeFont.setPixelSize(11);
+                    const QFontMetrics badgeMetrics(badgeFont);
+                    badgeWidth = badgeMetrics.horizontalAdvance(latency) + 16;
+                    const QColor badge = level == 1 ? p.success
+                                                     : level == 2 ? p.warning
+                                                                  : level == 3 ? p.danger
+                                                                               : p.textTertiary;
+                    QColor badgeBg = badge;
+                    badgeBg.setAlpha(32);
+                    const QRect badgeRect(option.rect.right() - badgeWidth - 10,
+                                          option.rect.center().y() - 10, badgeWidth, 20);
+                    painter->setPen(Qt::NoPen);
+                    painter->setBrush(badgeBg);
+                    painter->drawRoundedRect(badgeRect, 10, 10);
+                    painter->setPen(badge);
+                    painter->setFont(badgeFont);
+                    painter->drawText(badgeRect, Qt::AlignCenter, latency);
+                    painter->setFont(option.font);
+                }
+
+                painter->setPen(selected ? p.onSecondaryContainer : p.textTertiary);
+                const int rightLimit =
+                    option.rect.right() - 10 - (badgeWidth > 0 ? badgeWidth + 8 : 0);
+                const QRect metaRect(option.rect.left(), option.rect.top(),
+                                     qMax(0, rightLimit - option.rect.left()),
+                                     option.rect.height());
+                painter->drawText(metaRect, Qt::AlignRight | Qt::AlignVCenter,
+                                  metrics.elidedText(meta, Qt::ElideRight, metaRect.width()));
+            }
+        }
+
+        painter->restore();
+    }
+
+private:
+    static bool selectionModelSelected(const QStyleOptionViewItem &option)
+    {
+        return option.state & QStyle::State_Selected;
+    }
+};
+
 } // namespace
 
 ProfilesPage::ProfilesPage(QWidget *parent)
-    : QWidget(parent)
+    : M3::Page(QStringLiteral(":/icons/nodes.svg"), QStringLiteral("节点"),
+               QStringLiteral("按订阅分组管理节点，可搜索、多选与批量删除。"), parent)
 {
     buildUi();
 }
@@ -112,111 +519,376 @@ ProfilesPage::~ProfilesPage() = default;
 
 void ProfilesPage::buildUi()
 {
-    auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    auto *layout = bodyLayout();
 
-    // ---- 顶部：页标题 + 说明 + 导入按钮 ----
-    auto *topRow = new QHBoxLayout;
-    topRow->setSpacing(12);
-    auto *title = new QLabel(QStringLiteral("节点"), this);
-    title->setObjectName(QStringLiteral("pageTitle"));
-    topRow->addWidget(title);
-    topRow->addStretch(1);
-
-    auto *importButton = new QPushButton(this);
-    importButton->setObjectName(QStringLiteral("primaryButton"));
-    importButton->setText(QString());
+    auto *importButton = new M3::PillButton(QString(), this);
+    importButton->setObjectName(QStringLiteral("fabButton"));
+    importButton->setButtonSize(M3::ButtonSize::Large);
+    importButton->setVariant(M3::ButtonVariant::Tonal);
+    importButton->setIconOnly(true);
+    importButton->setCornerRadius(18);
+    importButton->setLeadingIcon(QStringLiteral(":/icons/download.svg"), 24);
     importButton->setToolTip(QStringLiteral("导入订阅：粘贴机场订阅链接，或直接粘贴分享链接文本"));
-    importButton->setProperty("iconOnly", true);
-    importButton->setFixedSize(40, 40);
     m_importButton = importButton;
-    // 主按钮是实色强调底，图标用 onPrimary（浅色强调色上会自动变深）。
-    importButton->setIcon(themedIcon(QStringLiteral(":/icons/download.svg"),
-                                     Theme::palette().onPrimary, 20));
-    importButton->setIconSize(QSize(20, 20));
-    // 导入是**窗口级**流程（要弹 QInputDialog、发 HTTP、写日志、更新订阅元信息），
-    // 不属于这一页的职责，所以只发信号；页面本身对"怎么导入"一无所知。
     connect(importButton, &QPushButton::clicked, this, &ProfilesPage::importRequested);
-    topRow->addWidget(importButton);
 
-    auto *header = new QVBoxLayout;
-    header->setContentsMargins(0, 0, 0, 0);
-    header->setSpacing(2);
-    header->addLayout(topRow);
-    auto *subtitle = new QLabel(QStringLiteral("按订阅分组管理节点，可搜索、多选与批量删除。"), this);
-    subtitle->setObjectName(QStringLiteral("pageSubtitle"));
-    header->addWidget(subtitle);
-    layout->addLayout(header);
-
-    // ---- 搜索行：输入框 + 右侧 N/M 命中计数 ----
-    //
-    // 为什么过滤放在 UI 层、不放进 ProfileStore：
-    //   过滤是**纯展示**问题（"我现在想看哪些行"），store 的职责是数据语义
-    //   （级联删除 / 孤儿清理 / 去重）。一旦让 store 记住"当前过滤串"，
-    //   任何一处忘记清空过滤，用户就会看到"节点少了"这种数据丢失级误判。
     auto *searchRow = new QHBoxLayout;
     searchRow->setSpacing(8);
 
-    m_search = new QLineEdit(this);
-    m_search->setObjectName(QStringLiteral("profileSearch"));
-    m_search->setPlaceholderText(QStringLiteral("搜索节点 / 服务器 / 订阅名…"));
-    // 清空按钮：节点名普遍很长（"🇭🇰 HK-01 IPLC 01"），手删很烦。
-    m_search->setClearButtonEnabled(true);
-    connect(m_search, &QLineEdit::textChanged, this, [this](const QString &) {
-        // 实时过滤，不防抖：几千条以内的字符串匹配是微秒级，
-        // 防抖只会让用户觉得"输入了但列表没反应"。
+    auto *searchField = new M3::SearchField(this);
+    m_searchField = searchField;
+    searchField->setEditObjectName(QStringLiteral("profileSearch"));
+    searchField->setPlaceholderText(QStringLiteral("搜索节点 / 服务器 / 订阅名…"));
+    m_search = searchField->lineEdit();
+    connect(searchField, &M3::SearchField::textChanged, this, [this](const QString &) {
         rebuild();
     });
-    searchRow->addWidget(m_search, 1);
+    searchRow->addWidget(searchField, 1);
 
     m_countLabel = new QLabel(this);
     m_countLabel->setObjectName(QStringLiteral("profileCount"));
-    // 固定最小宽度 + 右对齐：计数从 "9/9" 变成 "120/480" 时不会把搜索框挤窄，
-    // 避免用户打字打到一半控件横向跳动。
     m_countLabel->setMinimumWidth(56);
     m_countLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_countLabel->setToolTip(QStringLiteral("命中数 / 节点总数"));
-    // 颜色与等宽字体由 app.qss 的 QLabel#profileCount 统一给（跟随主题）。
     searchRow->addWidget(m_countLabel);
+
+    auto *sortRow = new QWidget(this);
+    sortRow->setObjectName(QStringLiteral("profileSortRow"));
+    auto *sortLayout = new QHBoxLayout(sortRow);
+    sortLayout->setContentsMargins(2, 0, 2, 0);
+    sortLayout->setSpacing(8);
+    auto *sortLabel = new QLabel(QStringLiteral("排序"), sortRow);
+    sortLabel->setObjectName(QStringLiteral("settingsHint"));
+    sortLayout->addWidget(sortLabel);
+
+    m_sortDropdown = new M3::Dropdown(this);
+    m_sortDropdown->setObjectName(QStringLiteral("profileSortDropdown"));
+    m_sortDropdown->addItem(QStringLiteral("默认顺序"));
+    m_sortDropdown->addItem(QStringLiteral("按名称 A-Z"));
+    m_sortDropdown->addItem(QStringLiteral("按协议"));
+    m_sortDropdown->addItem(QStringLiteral("按延迟从低到高"));
+    m_sortDropdown->setFixedWidth(160);
+    connect(m_sortDropdown, &M3::Dropdown::currentIndexChanged, this,
+            [this](int index) { setSortMode(index); });
+    sortLayout->addWidget(m_sortDropdown);
+
+    auto *multiSelectButton = new M3::PillButton(QStringLiteral("多选"), this);
+    multiSelectButton->setObjectName(QStringLiteral("profileMultiSelectButton"));
+    multiSelectButton->setButtonSize(M3::ButtonSize::Small);
+    multiSelectButton->setVariant(M3::ButtonVariant::Tonal);
+    multiSelectButton->setSelected(true);
+    connect(multiSelectButton, &QPushButton::clicked, this, [this, multiSelectButton] {
+        const bool enabling = m_tree->selectionMode() != QAbstractItemView::ExtendedSelection;
+        m_tree->setSelectionMode(enabling ? QAbstractItemView::ExtendedSelection
+                                          : QAbstractItemView::SingleSelection);
+        multiSelectButton->setSelected(enabling);
+        multiSelectButton->setVariant(enabling ? M3::ButtonVariant::Tonal
+                                               : M3::ButtonVariant::Outlined);
+        multiSelectButton->refreshTheme();
+    });
+    sortLayout->addWidget(multiSelectButton);
+
+    auto *selectAllInlineButton = new M3::PillButton(QStringLiteral("全选当前"), this);
+    selectAllInlineButton->setObjectName(QStringLiteral("profileSelectAllButton"));
+    selectAllInlineButton->setButtonSize(M3::ButtonSize::Small);
+    selectAllInlineButton->setVariant(M3::ButtonVariant::Text);
+    selectAllInlineButton->setLeadingIcon(QStringLiteral(":/icons/check.svg"), 14);
+    connect(selectAllInlineButton, &QPushButton::clicked, this,
+            &ProfilesPage::selectAllVisible);
+    sortLayout->addWidget(selectAllInlineButton);
+
+    m_moreButton = new M3::PillButton(QStringLiteral("更多"), this);
+    m_moreButton->setObjectName(QStringLiteral("profileMoreButton"));
+    m_moreButton->setButtonSize(M3::ButtonSize::Small);
+    m_moreButton->setVariant(M3::ButtonVariant::Tonal);
+    m_moreButton->setLeadingIcon(QStringLiteral(":/icons/chevron-down.svg"), 14);
+    m_moreButton->setToolTip(QStringLiteral("真测速 / 批量更新 / 清理超时 / 新增与删除"));
+    sortLayout->addStretch(1);
+    sortLayout->addWidget(m_moreButton);
     layout->addLayout(searchRow);
 
-    // ---- 订阅流量/到期行（没有元信息时整行隐藏）----
-    m_subscriptionInfoLabel = new QLabel(this);
-    m_subscriptionInfoLabel->setObjectName(QStringLiteral("subscriptionInfo"));
-    m_subscriptionInfoLabel->setVisible(false);
-    layout->addWidget(m_subscriptionInfoLabel);
+    m_filterScroll = new ChipScrollArea(this);
+    m_filterScroll->setObjectName(QStringLiteral("profileFilterScroll"));
+    m_filterScroll->setFrameShape(QFrame::NoFrame);
+    m_filterScroll->setWidgetResizable(true);
+    m_filterScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_filterScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_filterScroll->setFixedHeight(40);
+    m_filterScroll->viewport()->setAutoFillBackground(false);
+    m_filterScroll->setStyleSheet(
+        QStringLiteral("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }"));
 
-    // ---- 分组树（两级：订阅 → 节点）----
-    //
-    // 为什么是 QTreeWidget 而不是"QListWidget + 自己画缩进"：
-    //   折叠/展开、键盘上下移动跳过父项、多选、右键定位，这些行为 QTreeWidget
-    //   都已经正确实现且有平台一致性；自己画一遍缩进只能得到"长得像树"的列表，
-    //   实际交互（比如点父项就选中父项、搜索时父项该不该留下）全都要自己补。
-    m_tree = new QTreeWidget(this);
+    m_filterChips = new QWidget(m_filterScroll);
+    m_filterChips->setObjectName(QStringLiteral("profileFilterChips"));
+    m_filterLayout = new QHBoxLayout(m_filterChips);
+    m_filterLayout->setContentsMargins(2, 4, 2, 4);
+    m_filterLayout->setSpacing(8);
+    m_filterLayout->addStretch(1);
+    m_filterScroll->setWidget(m_filterChips);
+    layout->addWidget(m_filterScroll);
+    layout->addWidget(sortRow);
+
+    m_morePopup = new MorePopup(this);
+    m_morePopup->setObjectName(QStringLiteral("profileMorePopup"));
+    auto *moreLayout = new QVBoxLayout(m_morePopup);
+    moreLayout->setContentsMargins(10, 10, 10, 10);
+    moreLayout->setSpacing(4);
+
+    auto *moreTitle = new QLabel(QStringLiteral("更多操作"), m_morePopup);
+    moreTitle->setObjectName(QStringLiteral("profileMoreTitle"));
+    moreLayout->addWidget(moreTitle);
+
+    auto addMoreButton = [this, moreLayout](const QString &text, const QString &icon,
+                                            const QString &objectName) {
+        auto *button = new M3::PillButton(text, m_morePopup);
+        button->setObjectName(objectName);
+        button->setButtonSize(M3::ButtonSize::Small);
+        button->setVariant(M3::ButtonVariant::Text);
+        button->setLeadingIcon(icon, 16);
+        button->setFixedWidth(228);
+        moreLayout->addWidget(button);
+        return button;
+    };
+
+    auto *bestButton = addMoreButton(QStringLiteral("选择最低延迟"),
+                                     QStringLiteral(":/icons/signal.svg"),
+                                     QStringLiteral("autoBestLatencyButton"));
+    connect(bestButton, &QPushButton::clicked, this, [this] {
+        QString bestId;
+        int bestMs = std::numeric_limits<int>::max();
+        for (auto it = m_latencyById.constBegin(); it != m_latencyById.constEnd(); ++it) {
+            bool ok = false;
+            const int ms = it.value().text.section(QLatin1Char(' '), 0, 0).toInt(&ok);
+            if (ok && ms >= 0 && ms < bestMs) {
+                bestMs = ms;
+                bestId = it.key();
+            }
+        }
+        if (bestId.isEmpty()) {
+            emit statusMessage(QStringLiteral("还没有可用的延迟结果，请先测速"), 4000);
+            return;
+        }
+        selectProfile(bestId);
+        emit profileSelectionChanged(bestId);
+        emit statusMessage(QStringLiteral("已选择延迟最低的节点（%1 ms）").arg(bestMs), 4000);
+    });
+
+    auto *updateAllButton = addMoreButton(QStringLiteral("更新全部订阅"),
+                                          QStringLiteral(":/icons/refresh.svg"),
+                                          QStringLiteral("updateAllSubscriptionsButton"));
+    connect(updateAllButton, &QPushButton::clicked, this, [this] {
+        if (!m_store || m_store->subscriptions().isEmpty()) {
+            emit statusMessage(QStringLiteral("没有可更新的订阅"), 3000);
+            return;
+        }
+        emit updateAllSubscriptionsRequested();
+        emit statusMessage(QStringLiteral("正在依次更新订阅…"), 4000);
+    });
+
+    auto *clearTimeoutButton = addMoreButton(QStringLiteral("移除超时节点"),
+                                             QStringLiteral(":/icons/trash.svg"),
+                                             QStringLiteral("clearTimeoutButton"));
+    connect(clearTimeoutButton, &QPushButton::clicked, this, [this] {
+        if (!m_store)
+            return;
+        QStringList ids;
+        for (auto it = m_latencyById.constBegin(); it != m_latencyById.constEnd(); ++it) {
+            if (it.value().text == QStringLiteral("超时"))
+                ids.append(it.key());
+        }
+        if (ids.isEmpty()) {
+            emit statusMessage(QStringLiteral("没有超时节点"), 3000);
+            return;
+        }
+        if (!M3::Dialog::confirm(this, QStringLiteral("移除超时节点"),
+                                 QStringLiteral("将删除 %1 个延迟测试超时的节点，此操作不可撤销。")
+                                     .arg(ids.size()),
+                                 QStringLiteral("删除"), QStringLiteral("取消"), true))
+            return;
+        m_store->removeProfiles(ids);
+        for (const QString &id : ids)
+            m_latencyById.remove(id);
+        if (!m_store->save())
+            emit statusMessage(QStringLiteral("节点保存失败（详见日志）"), 5000);
+        else
+            emit statusMessage(QStringLiteral("已移除 %1 个超时节点").arg(ids.size()), 4000);
+    });
+
+    auto *selectAllButton = addMoreButton(QStringLiteral("全选当前可见"),
+                                          QStringLiteral(":/icons/check.svg"),
+                                          QStringLiteral("selectAllVisibleButton"));
+    connect(selectAllButton, &QPushButton::clicked, this, &ProfilesPage::selectAllVisible);
+
+    auto *clearAllButton = addMoreButton(QStringLiteral("清空节点"),
+                                         QStringLiteral(":/icons/trash.svg"),
+                                         QStringLiteral("clearAllProfilesButton"));
+    connect(clearAllButton, &QPushButton::clicked, this, &ProfilesPage::clearAllProfiles);
+
+    moreLayout->addSpacing(4);
+    auto *moreSection = new QLabel(QStringLiteral("节点"), m_morePopup);
+    moreSection->setObjectName(QStringLiteral("profileMoreSection"));
+    moreLayout->addWidget(moreSection);
+
+    connect(m_moreButton, &QPushButton::clicked, this, [this] {
+        if (!m_morePopup)
+            return;
+        m_morePopup->adjustSize();
+        const QPoint anchor =
+            m_moreButton->mapToGlobal(QPoint(m_moreButton->width(), m_moreButton->height() + 6));
+        m_morePopup->move(anchor.x() - m_morePopup->width(), anchor.y());
+        m_morePopup->show();
+        m_morePopup->raise();
+    });
+
+    auto *bulkRow = new QWidget(this);
+    bulkRow->setObjectName(QStringLiteral("profileBulkBar"));
+    auto *bulkLayout = new QHBoxLayout(bulkRow);
+    bulkLayout->setContentsMargins(2, 0, 2, 0);
+    bulkLayout->setSpacing(8);
+    auto addBulkAction = [bulkLayout, bulkRow](const QString &text,
+                                                     const QString &icon,
+                                                     const QString &objectName,
+                                                     QPushButton *target) {
+        auto *button = new M3::PillButton(text, bulkRow);
+        button->setObjectName(objectName);
+        button->setButtonSize(M3::ButtonSize::Small);
+        button->setVariant(M3::ButtonVariant::Text);
+        button->setLeadingIcon(icon, 14);
+        connect(button, &QPushButton::clicked, target, &QPushButton::click);
+        bulkLayout->addWidget(button);
+    };
+    addBulkAction(QStringLiteral("更新全部订阅"), QStringLiteral(":/icons/refresh.svg"),
+                  QStringLiteral("bulkUpdateAllButton"), updateAllButton);
+    addBulkAction(QStringLiteral("选最低延迟"), QStringLiteral(":/icons/signal.svg"),
+                  QStringLiteral("bulkBestLatencyButton"), bestButton);
+    addBulkAction(QStringLiteral("移除超时"), QStringLiteral(":/icons/trash.svg"),
+                  QStringLiteral("bulkClearTimeoutButton"), clearTimeoutButton);
+    addBulkAction(QStringLiteral("清空节点"), QStringLiteral(":/icons/trash.svg"),
+                  QStringLiteral("bulkClearAllButton"), clearAllButton);
+    bulkLayout->addStretch(1);
+    layout->addWidget(bulkRow);
+
+    m_realLatencyProgressRow = new QWidget(this);
+    m_realLatencyProgressRow->setObjectName(QStringLiteral("realLatencyProgressRow"));
+    auto *progressRowLayout = new QHBoxLayout(m_realLatencyProgressRow);
+    progressRowLayout->setContentsMargins(2, 0, 2, 0);
+    progressRowLayout->setSpacing(10);
+    m_realLatencyProgressLabel = new QLabel(m_realLatencyProgressRow);
+    m_realLatencyProgressLabel->setObjectName(QStringLiteral("realLatencyProgressLabel"));
+    m_realLatencyProgressLabel->setMinimumWidth(110);
+    m_realLatencyProgress = new M3::LinearProgress(m_realLatencyProgressRow);
+    m_realLatencyProgress->setObjectName(QStringLiteral("realLatencyProgress"));
+    progressRowLayout->addWidget(m_realLatencyProgressLabel);
+    progressRowLayout->addWidget(m_realLatencyProgress, 1);
+    m_realLatencyProgressRow->setVisible(false);
+    layout->addWidget(m_realLatencyProgressRow);
+
+    m_batchBar = new QWidget(this);
+    m_batchBar->setObjectName(QStringLiteral("profileBatchBar"));
+    auto *batchLayout = new QHBoxLayout(m_batchBar);
+    batchLayout->setContentsMargins(12, 6, 12, 6);
+    batchLayout->setSpacing(8);
+    m_selectedCountLabel = new QLabel(m_batchBar);
+    m_selectedCountLabel->setObjectName(QStringLiteral("profileBatchCount"));
+    batchLayout->addWidget(m_selectedCountLabel);
+    batchLayout->addStretch(1);
+
+    auto *testButton = new M3::PillButton(QStringLiteral("测速选中"), m_batchBar);
+    testButton->setObjectName(QStringLiteral("profileBatchLatency"));
+    testButton->setButtonSize(M3::ButtonSize::Small);
+    testButton->setVariant(M3::ButtonVariant::Tonal);
+    testButton->setLeadingIcon(QStringLiteral(":/icons/signal.svg"), 14);
+    connect(testButton, &QPushButton::clicked, this, [this] {
+        const QStringList ids = selectedProfileIds();
+        if (ids.isEmpty())
+            return;
+        setLatencyProgress(0, ids.size());
+        emit latencyTestRequested(ids);
+    });
+    batchLayout->addWidget(testButton);
+
+    auto *exportButton = new M3::PillButton(QStringLiteral("导出链接"), m_batchBar);
+    exportButton->setObjectName(QStringLiteral("profileBatchExport"));
+    exportButton->setButtonSize(M3::ButtonSize::Small);
+    exportButton->setVariant(M3::ButtonVariant::Text);
+    exportButton->setLeadingIcon(QStringLiteral(":/icons/download.svg"), 14);
+    connect(exportButton, &QPushButton::clicked, this, &ProfilesPage::exportSelectedLinks);
+    batchLayout->addWidget(exportButton);
+
+    auto *copyButton = new M3::PillButton(QStringLiteral("复制"), m_batchBar);
+    copyButton->setObjectName(QStringLiteral("profileBatchCopy"));
+    copyButton->setButtonSize(M3::ButtonSize::Small);
+    copyButton->setVariant(M3::ButtonVariant::Tonal);
+    copyButton->setLeadingIcon(QStringLiteral(":/icons/copy.svg"), 14);
+    connect(copyButton, &QPushButton::clicked, this, &ProfilesPage::copySelectedAddresses);
+    batchLayout->addWidget(copyButton);
+
+    auto *cancelSelect = new M3::PillButton(QStringLiteral("取消选择"), m_batchBar);
+    cancelSelect->setObjectName(QStringLiteral("profileBatchClearSelection"));
+    cancelSelect->setButtonSize(M3::ButtonSize::Small);
+    cancelSelect->setVariant(M3::ButtonVariant::Text);
+    connect(cancelSelect, &QPushButton::clicked, this, [this] {
+        m_tree->clearSelection();
+        updateSelectionActions();
+    });
+    batchLayout->addWidget(cancelSelect);
+
+    auto *deleteButton = new M3::PillButton(QStringLiteral("删除选中"), m_batchBar);
+    deleteButton->setObjectName(QStringLiteral("profileBatchDelete"));
+    deleteButton->setButtonSize(M3::ButtonSize::Small);
+    deleteButton->setVariant(M3::ButtonVariant::Error);
+    deleteButton->setLeadingIcon(QStringLiteral(":/icons/trash.svg"), 14);
+    connect(deleteButton, &QPushButton::clicked, this, &ProfilesPage::onRemoveClicked);
+    batchLayout->addWidget(deleteButton);
+    m_batchBar->setVisible(false);
+    layout->addWidget(m_batchBar);
+
+    m_quotaCard = new M3::Card(M3::CardRole::SurfaceLow, 24, this);
+    m_quotaCard->setObjectName(QStringLiteral("quotaCard"));
+    auto *quotaLayout = new QVBoxLayout(m_quotaCard);
+    quotaLayout->setContentsMargins(16, 12, 16, 12);
+    quotaLayout->setSpacing(8);
+
+    auto *quotaTop = new QHBoxLayout;
+    quotaTop->setContentsMargins(0, 0, 0, 0);
+    quotaTop->setSpacing(8);
+    auto *quotaTitle = new QLabel(QStringLiteral("订阅流量"), m_quotaCard);
+    quotaTitle->setObjectName(QStringLiteral("cardTitle"));
+    m_quotaText = new QLabel(m_quotaCard);
+    m_quotaText->setObjectName(QStringLiteral("quotaText"));
+    m_quotaText->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    quotaTop->addWidget(quotaTitle, 0);
+    quotaTop->addStretch(1);
+    quotaTop->addWidget(m_quotaText, 0);
+    quotaLayout->addLayout(quotaTop);
+
+    m_quotaProgress = new M3::LinearProgress(m_quotaCard);
+    m_quotaProgress->setObjectName(QStringLiteral("quotaProgress"));
+    quotaLayout->addWidget(m_quotaProgress);
+
+    m_quotaExpire = new QLabel(m_quotaCard);
+    m_quotaExpire->setObjectName(QStringLiteral("quotaExpire"));
+    quotaLayout->addWidget(m_quotaExpire);
+    m_quotaCard->setVisible(false);
+    layout->addWidget(m_quotaCard);
+
+    m_tree = new ProfileTree(this);
     m_tree->setObjectName(QStringLiteral("profileTree"));
+    m_tree->setItemDelegate(new ProfileItemDelegate(m_tree));
+    m_tree->setMouseTracking(true);
     m_tree->setColumnCount(2);
     m_tree->setHeaderHidden(true);
-    m_tree->setRootIsDecorated(true);      // 左侧展开箭头：一级项可折叠
-    m_tree->setAlternatingRowColors(false); // 分组树靠层级表达结构，隔行色只会加噪音
-    m_tree->setUniformRowHeights(true);     // 2000 条时显著更快，且本项目行高本就一致
-    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);  // 支持批量删除
+    m_tree->setRootIsDecorated(true);
+    m_tree->setAlternatingRowColors(false);
+    m_tree->setUniformRowHeights(false);
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_tree->setExpandsOnDoubleClick(true);
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
-    // 第 0 列吃掉剩余宽度（名字可以很长），第 1 列按内容自适应（"Trojan · 443/tcp"）。
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_tree->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    m_tree->setColumnWidth(1, 210);
     m_tree->header()->setStretchLastSection(false);
 
-    // ---- 空状态：与树共用同一块区域 ----
-    //
-    // 用 QStackedWidget 切换而不是把空状态浮在树上面：
-    //   浮层要自己跟 resize 挪几何，而且树在"看不见"的时候仍然会吃键盘
-    //   与滚轮事件（焦点还在它身上），空状态就变成了"看起来空、按上下键
-    //   却在操作一个不存在的列表"。栈切换从结构上避免这两件事。
-    //
-    // 文案分两种：①一个节点都没有 → 给导入入口；②搜索无命中 → 只提示换词。
-    // 两者都不是错误，所以不使用 danger 色。
     m_stage = new QStackedWidget(this);
     m_stage->setObjectName(QStringLiteral("profileStage"));
     m_stage->addWidget(m_tree);
@@ -228,16 +900,19 @@ void ProfilesPage::buildUi()
     emptyLayout->setSpacing(8);
     emptyLayout->addStretch(1);
 
-    auto *emptyIcon = new QLabel(empty);
+    auto *emptyBadge = new M3::Card(M3::CardRole::SurfaceHigh, 40, empty);
+    emptyBadge->setFixedSize(80, 80);
+    auto *emptyBadgeLayout = new QVBoxLayout(emptyBadge);
+    emptyBadgeLayout->setContentsMargins(0, 0, 0, 0);
+    auto *emptyIcon = new QLabel(emptyBadge);
     emptyIcon->setObjectName(QStringLiteral("emptyStateIcon"));
     emptyIcon->setAlignment(Qt::AlignCenter);
     m_emptyIcon = emptyIcon;
-    // 图标与侧栏同源（nodes.svg），用主题的 tertiary 色：
-    // 空状态里它只是"这里本来应该有内容"的提示，不该比下面的主按钮更抢眼。
     emptyIcon->setPixmap(themedIcon(QStringLiteral(":/icons/nodes.svg"),
                                     Theme::palette().textTertiary, 44)
                              .pixmap(44, 44));
-    emptyLayout->addWidget(emptyIcon);
+    emptyBadgeLayout->addWidget(emptyIcon, 0, Qt::AlignCenter);
+    emptyLayout->addWidget(emptyBadge, 0, Qt::AlignHCenter);
 
     m_emptyTitle = new QLabel(empty);
     m_emptyTitle->setObjectName(QStringLiteral("emptyStateTitle"));
@@ -248,13 +923,8 @@ void ProfilesPage::buildUi()
     m_emptyHint->setObjectName(QStringLiteral("emptyStateHint"));
     m_emptyHint->setAlignment(Qt::AlignCenter);
     m_emptyHint->setWordWrap(true);
-    // 限宽：一句话拉满 1000px 会断成几个词一行，读起来像报错弹窗。
     m_emptyHint->setMaximumWidth(360);
     m_emptyHint->setMinimumWidth(200);
-    // ⚠️ 不能在 addWidget 上带 Qt::AlignHCenter：
-    //   带对齐标志时布局按 sizeHint（单行 18px）给高度，而 wordWrap 实际
-    //   需要两行 36px，实测两行会叠在一起、完全不可读。
-    //   改为「HBox + 两侧 stretch」居中：布局会按 heightForWidth 正确分配高度。
     auto *hintRow = new QHBoxLayout;
     hintRow->setContentsMargins(0, 0, 0, 0);
     hintRow->setSpacing(0);
@@ -263,59 +933,168 @@ void ProfilesPage::buildUi()
     hintRow->addStretch(1);
     emptyLayout->addLayout(hintRow);
 
-    m_emptyAction = new QPushButton(QStringLiteral("导入订阅"), empty);
+    m_emptyAction = new M3::PillButton(QStringLiteral("导入订阅"), empty);
     m_emptyAction->setObjectName(QStringLiteral("primaryButton"));
-    m_emptyAction->setCursor(Qt::PointingHandCursor);
-    m_emptyAction->setIcon(themedIcon(QStringLiteral(":/icons/refresh.svg"),
-                                      Theme::palette().onPrimary));
-    m_emptyAction->setIconSize(QSize(kIconPixels, kIconPixels));
+    m_emptyAction->setButtonSize(M3::ButtonSize::Medium);
+    m_emptyAction->setVariant(M3::ButtonVariant::Filled);
+    m_emptyAction->setLeadingIcon(QStringLiteral(":/icons/download.svg"), 18);
     connect(m_emptyAction, &QPushButton::clicked, this, &ProfilesPage::importRequested);
     emptyLayout->addSpacing(8);
     emptyLayout->addWidget(m_emptyAction, 0, Qt::AlignHCenter);
     emptyLayout->addStretch(1);
 
     m_stage->addWidget(empty);
-    layout->addWidget(m_stage, 1);
-    // 首帧（store 还没注入）先落在空状态：否则用户先看到一块空树，
-    // 等 setStore() 之后才"闪"成空状态。
+
+    auto *listCard = new M3::Card(M3::CardRole::SurfaceContainer, 28, this);
+    auto *listCardLayout = new QVBoxLayout(listCard);
+    listCardLayout->setContentsMargins(8, 8, 8, 8);
+    listCardLayout->setSpacing(0);
+    listCardLayout->addWidget(m_stage);
+    layout->addWidget(listCard, 1);
     updateEmptyState();
 
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &ProfilesPage::onSelectionChanged);
     connect(m_tree, &QWidget::customContextMenuRequested,
             this, &ProfilesPage::showItemContextMenu);
 
-    // ---- 底部：新增 / 删除 ----
-    auto *buttonRow = new QHBoxLayout;
-    buttonRow->setSpacing(8);
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this,
+            [this](QTreeWidgetItem *item, int) {
+                if (!item
+                    || item->data(0, kRoleKind).toString() != QLatin1String(kKindProfile)) {
+                    return;
+                }
+                const QString id = item->data(0, kRoleId).toString();
+                if (id.isEmpty())
+                    return;
+                selectProfile(id);
+                emit profileSelectionChanged(id);
+                emit connectRequested(id);
+            });
 
-    auto *addButton = new QPushButton(this);
+    {
+        auto *tree = static_cast<ProfileTree *>(m_tree);
+        tree->rowActionHandler = [this](const QString &id, RowAction action) {
+            switch (action) {
+            case RowAction::Connect:
+                selectProfile(id);
+                emit profileSelectionChanged(id);
+                emit connectRequested(id);
+                break;
+            case RowAction::Latency:
+                emit latencyTestRequested({id});
+                break;
+            case RowAction::Copy: {
+                const Profile *p = m_store ? m_store->find(id) : nullptr;
+                if (!p)
+                    return;
+                const QString raw = p->rawUri.trimmed();
+                const bool usable = !raw.isEmpty() && !raw.contains(QStringLiteral("***"))
+                                    && !raw.contains(QStringLiteral("****"));
+                if (usable) {
+                    QApplication::clipboard()->setText(raw);
+                    emit statusMessage(QStringLiteral("已复制分享链接"), 3000);
+                } else {
+                    QApplication::clipboard()->setText(
+                        QStringLiteral("%1:%2").arg(p->server).arg(p->port));
+                    emit statusMessage(
+                        QStringLiteral("分享链接不可用，已复制节点地址"), 4000);
+                }
+                break;
+            }
+            case RowAction::Edit:
+                openNodeEditor(id);
+                break;
+            case RowAction::Delete:
+                removeSingleProfile(id);
+                break;
+            }
+        };
+    }
+
+    auto *latencyButton = new M3::PillButton(QStringLiteral("测速"), this);
+    latencyButton->setObjectName(QStringLiteral("latencyButton"));
+    latencyButton->setButtonSize(M3::ButtonSize::Medium);
+    latencyButton->setVariant(M3::ButtonVariant::Outlined);
+    latencyButton->setLeadingIcon(QStringLiteral(":/icons/signal.svg"), 18);
+    latencyButton->setToolTip(QStringLiteral("测试当前可见节点的延迟（绿 <120ms，琥珀 <300ms，红 = 超时/高延迟）"));
+    m_latencyButton = latencyButton;
+    connect(latencyButton, &QPushButton::clicked, this, [this] {
+        if (m_latencyRunning) {
+            emit latencyCancelRequested();
+            setLatencyProgress(0, 0);
+            emit statusMessage(QStringLiteral("已停止测速"), 3000);
+            return;
+        }
+        const QStringList ids = visibleProfileIds();
+        if (ids.isEmpty()) {
+            emit statusMessage(QStringLiteral("没有可测速的节点"), 3000);
+            return;
+        }
+        setLatencyProgress(0, ids.size());
+        emit latencyTestRequested(ids);
+        emit statusMessage(QStringLiteral("正在测速 %1 个节点…").arg(ids.size()), 4000);
+    });
+
+    auto *realLatencyButton = new M3::PillButton(QStringLiteral("真测速"), this);
+    realLatencyButton->setObjectName(QStringLiteral("realLatencyButton"));
+    realLatencyButton->setButtonSize(M3::ButtonSize::Medium);
+    realLatencyButton->setVariant(M3::ButtonVariant::Outlined);
+    realLatencyButton->setLeadingIcon(QStringLiteral(":/icons/globe.svg"), 18);
+    realLatencyButton->setToolTip(
+        QStringLiteral("通过临时内核发起真实代理请求（默认 generate_204），耗时更长但结果可信"));
+    m_realLatencyButton = realLatencyButton;
+    connect(realLatencyButton, &QPushButton::clicked, this, [this] {
+        if (m_realLatencyRunning) {
+            emit realLatencyCancelRequested();
+            setRealLatencyProgress(0, 0);
+            emit statusMessage(QStringLiteral("已停止真代理测速"), 3000);
+            return;
+        }
+        const QStringList ids = visibleProfileIds();
+        if (ids.isEmpty()) {
+            emit statusMessage(QStringLiteral("没有可测速的节点"), 3000);
+            return;
+        }
+        emit realLatencyTestRequested(ids);
+        emit statusMessage(QStringLiteral("正在进行真代理测速（%1 个节点）…").arg(ids.size()),
+                           5000);
+    });
+
+    auto *addButton = new M3::PillButton(QString(), this);
     addButton->setObjectName(QStringLiteral("addButton"));
-    addButton->setText(QString());
-    addButton->setToolTip(QStringLiteral("新增节点：粘贴一条（或多条）分享链接，加入「手动添加」"));
-    addButton->setProperty("iconOnly", true);
-    addButton->setFixedSize(40, 40);
+    addButton->setButtonSize(M3::ButtonSize::Medium);
+    addButton->setVariant(M3::ButtonVariant::Tonal);
+    addButton->setIconOnly(true);
+    addButton->setLeadingIcon(QStringLiteral(":/icons/plus.svg"), 20);
+    addButton->setToolTip(QStringLiteral("新建 / 手动添加节点"));
     m_addButton = addButton;
-    addButton->setIcon(themedIcon(QStringLiteral(":/icons/plus.svg"),
-                                  Theme::palette().onPrimaryContainer, 20));
-    addButton->setIconSize(QSize(20, 20));
     connect(addButton, &QPushButton::clicked, this, &ProfilesPage::onAddClicked);
 
-    auto *removeButton = new QPushButton(this);
+    auto *removeButton = new M3::PillButton(QStringLiteral("删除选中节点"), m_morePopup);
     removeButton->setObjectName(QStringLiteral("dangerButton"));
-    removeButton->setText(QString());
+    removeButton->setButtonSize(M3::ButtonSize::Small);
+    removeButton->setVariant(M3::ButtonVariant::Text);
+    removeButton->setLeadingIcon(QStringLiteral(":/icons/trash.svg"), 16);
+    removeButton->setFixedWidth(228);
     removeButton->setToolTip(QStringLiteral("删除选中的节点（可按住 Ctrl/Shift 多选）"));
-    removeButton->setProperty("iconOnly", true);
-    removeButton->setFixedSize(40, 40);
+    moreLayout->addWidget(removeButton);
     m_removeButton = removeButton;
-    removeButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
-                                     Theme::palette().danger, 20));
-    removeButton->setIconSize(QSize(20, 20));
     connect(removeButton, &QPushButton::clicked, this, &ProfilesPage::onRemoveClicked);
 
-    buttonRow->addWidget(addButton);
-    buttonRow->addWidget(removeButton);
-    buttonRow->addStretch(1);
-    layout->addLayout(buttonRow);
+    auto *manageButton = new M3::PillButton(QStringLiteral("订阅管理"), this);
+    manageButton->setObjectName(QStringLiteral("manageSubscriptionsButton"));
+    manageButton->setButtonSize(M3::ButtonSize::Medium);
+    manageButton->setVariant(M3::ButtonVariant::Outlined);
+    manageButton->setLeadingIcon(QStringLiteral(":/icons/database.svg"), 18);
+    connect(manageButton, &QPushButton::clicked, this,
+            &ProfilesPage::subscriptionManageRequested);
+    m_manageSubscriptionsButton = manageButton;
+
+    header()->addAction(m_latencyButton);
+    header()->addAction(realLatencyButton);
+    header()->addAction(manageButton);
+    header()->addAction(addButton);
+    header()->addAction(m_importButton);
 }
 
 void ProfilesPage::setStore(ProfileStore *store)
@@ -323,15 +1102,11 @@ void ProfilesPage::setStore(ProfileStore *store)
     if (m_store == store)
         return;
 
-    // 切数据源时先把旧连接断开，避免旧 store 的 changed 打进来重建一个已经
-    // 不属于它的树（本项目的 store 生命周期与窗口一致，但"能换"这件事要成立）。
     if (m_store)
         disconnect(m_store, nullptr, this, nullptr);
     m_store = store;
 
     if (m_store) {
-        // 任何修改之后重建：行号/树项的映射只在 rebuild() 里建立，
-        // 页面不另存一份节点副本（两份真相必然失同步）。
         connect(m_store, &ProfileStore::changed, this, &ProfilesPage::rebuild);
         connect(m_store, &ProfileStore::loaded, this, &ProfilesPage::rebuild);
     }
@@ -347,30 +1122,41 @@ void ProfilesPage::applyTheme()
                                           theme.textTertiary, 44)
                                    .pixmap(44, 44));
     }
-    if (m_importButton) {
-        m_importButton->setIcon(themedIcon(QStringLiteral(":/icons/download.svg"),
-                                           theme.onPrimary, 20));
+    header()->refreshTheme();
+    if (m_searchField)
+        m_searchField->refreshTheme();
+    if (m_importButton)
+        m_importButton->refreshTheme();
+    if (m_addButton)
+        m_addButton->refreshTheme();
+    if (m_removeButton)
+        m_removeButton->refreshTheme();
+    if (m_latencyButton)
+        m_latencyButton->refreshTheme();
+    if (m_realLatencyButton)
+        m_realLatencyButton->refreshTheme();
+    if (m_moreButton)
+        m_moreButton->refreshTheme();
+    if (m_morePopup)
+        m_morePopup->update();
+    if (m_emptyAction)
+        m_emptyAction->refreshTheme();
+    if (m_batchBar) {
+        const QList<M3::PillButton *> batchButtons =
+            m_batchBar->findChildren<M3::PillButton *>();
+        for (M3::PillButton *button : batchButtons)
+            button->refreshTheme();
     }
-    if (m_emptyAction) {
-        m_emptyAction->setIcon(themedIcon(QStringLiteral(":/icons/refresh.svg"),
-                                          theme.onPrimary));
-    }
-    if (m_addButton) {
-        m_addButton->setIcon(themedIcon(QStringLiteral(":/icons/plus.svg"),
-                                        theme.onPrimaryContainer, 20));
-    }
-    if (m_removeButton) {
-        m_removeButton->setIcon(themedIcon(QStringLiteral(":/icons/trash.svg"),
-                                           theme.danger, 20));
+    if (m_filterChips) {
+        m_filterChips->setProperty("chipSignature", QString());
+        rebuildFilterChips();
     }
 
-    // 树项的前景色是构造时写进 QTreeWidgetItem 的，不是 QSS 管的 ——
-    // 必须重建一遍才能换成新主题的色。选中 id 会被 rebuild() 保留。
     rebuild();
 }
 
 void ProfilesPage::setConnectedProfileIdProvider(std::function<QString()> provider)
-{    // 只存"怎么问"，不存"答案"：连接目标随时会变，缓存一份就是第二份真相。
+{
     m_connectedProfileIdProvider = std::move(provider);
 }
 
@@ -381,8 +1167,6 @@ QString ProfilesPage::connectedNameAmong(const QStringList &profileIds) const
     const QString activeId = m_connectedProfileIdProvider();
     if (activeId.isEmpty() || !profileIds.contains(activeId))
         return QString();
-    // 名字可能在"选中之后、删除之前"被订阅刷新改掉，所以现查；
-    // 查不到（已经被删了）也要返回一个非空串 —— 那个状态下照样必须先断开。
     if (const Profile *p = m_store->find(activeId))
         return p->name;
     return QStringLiteral("（已不存在的节点）");
@@ -417,18 +1201,14 @@ QString ProfilesPage::needle() const
     return m_search ? m_search->text().trimmed() : QString();
 }
 
-bool ProfilesPage::profileMatches(const QString &name, const QString &server,
-                                  const QString &needleText) const
+bool ProfilesPage::profileMatches(const Profile &profile, const QString &needleText) const
 {
     if (needleText.isEmpty())
         return true;
-    // 大小写不敏感的子串匹配。
-    //   为什么也要匹配 server：节点名常常是 "🇭🇰 01" 这种，用户真正想找的
-    //   往往是 "hk.example.com"；只搜名字会让人以为"搜不到"。
-    //   不做模糊/拼音/正则：那是"搜索"这个产品能力，需要单独设计；
-    //   这里只保证 substring 语义可预测（用户输入什么就看到什么）。
-    return name.contains(needleText, Qt::CaseInsensitive)
-           || server.contains(needleText, Qt::CaseInsensitive);
+    return profile.name.contains(needleText, Qt::CaseInsensitive)
+           || profile.server.contains(needleText, Qt::CaseInsensitive)
+           || protocolDisplayName(profile.protocol).contains(needleText, Qt::CaseInsensitive)
+           || transportName(profile.transport).contains(needleText, Qt::CaseInsensitive);
 }
 
 void ProfilesPage::buildTree()
@@ -436,13 +1216,8 @@ void ProfilesPage::buildTree()
     if (!m_tree)
         return;
 
-    // 记住"当前选中的是哪条节点"再清空：增删会让整棵树重排，
-    // 按行号恢复会跳到别的节点上。存 id 才稳（见头文件约束①）。
     const QString previousId = m_selectedProfileId;
 
-    // 记住哪些分组是**折叠**的：用户手动收起的组，重建后不该自己弹开。
-    // （重建发生在每次增删/搜索，如果一律 setExpanded(true)，
-    //   用户收起 100 个节点的组之后点一下删除，它就又全展开了。）
     QSet<QString> collapsed;
     for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
         QTreeWidgetItem *item = m_tree->topLevelItem(i);
@@ -450,10 +1225,9 @@ void ProfilesPage::buildTree()
             collapsed.insert(item->data(0, kRoleId).toString());
     }
 
-    // 重建期间 clear() 会发 itemSelectionChanged（"没有选中"），
-    // 那是程序行为不是用户意图，必须拦掉 —— 否则每次重建都会把选中记忆抹掉。
     m_rebuilding = true;
     m_tree->clear();
+    m_itemById.clear();
 
     const QString needleText = needle();
 
@@ -461,27 +1235,15 @@ void ProfilesPage::buildTree()
         m_rebuilding = false;
         updateCountLabel(0, 0);
         updateEmptyState();
+        rebuildFilterChips();
+        updateSelectionActions();
         return;
     }
 
-    // ---- 一次遍历，按归属分组 ----
-    //
-    // 为什么不直接对每个订阅调 profilesOf()：
-    //   那是 O(订阅数 × 节点数)。50 个订阅 × 2000 节点 = 10 万次比较，
-    //   而这里一次遍历就够。refreshing 一次订阅就会调 rebuild()，
-    //   所以这个常数会被用户真实感知到。
     QVector<Subscription> subs = m_store->subscriptions();
     QHash<QString, QStringList> idsByGroup;
     QStringList groupOrder;
-    QStringList unknownGroups;   // 节点还在，但订阅记录已经没了的归属 id
-    // 一次遍历建两份索引：归属 → id 列表，以及 id → Profile 副本。
-    //
-    // 为什么要把 Profile 也拷出来（看起来"多存了一份数据"）：
-    //   后面每一行都要读 name/server/protocol。若改成 `m_store->find(id)`，
-    //   那是一次线性扫描 —— 嵌在"订阅 × 节点"的两层循环里就是 O(n²)。
-    //   2000 个节点时 rebuild() 要被调用多次（增删各一次），用户能直接感觉到卡顿。
-    //   这里的拷贝是**只读快照**，用完即弃；它不会成为第二份真相
-    //   （真相仍在 store，且下一行代码就到 rebuild 的寿命尽头）。
+    QStringList unknownGroups;
     QHash<QString, Profile> byId;
     byId.reserve(m_store->count());
     for (const Profile &p : m_store->profiles()) {
@@ -495,10 +1257,57 @@ void ProfilesPage::buildTree()
     for (const Subscription &s : subs)
         knownSubIds.insert(s.id);
 
+    const QString manualId = ProfileStore::manualSubscriptionId();
+
+    const bool filterValid = m_filterSubscriptionId.isEmpty()
+                             || knownSubIds.contains(m_filterSubscriptionId)
+                             || m_filterSubscriptionId == manualId
+                             || groupOrder.contains(m_filterSubscriptionId);
+    if (!filterValid)
+        m_filterSubscriptionId.clear();
+
     int visibleCount = 0;
 
-    // ---- ① 订阅分组（有 Subscription 记录的那些）----
+    auto sortedVisible = [this, &byId](QStringList ids) {
+        if (m_sortMode == 1) {
+            std::sort(ids.begin(), ids.end(), [&byId](const QString &a, const QString &b) {
+                return byId.value(a).name.localeAwareCompare(byId.value(b).name) < 0;
+            });
+        } else if (m_sortMode == 2) {
+            std::sort(ids.begin(), ids.end(), [&byId](const QString &a, const QString &b) {
+                const Profile &pa = byId[a];
+                const Profile &pb = byId[b];
+                const int cmp = protocolDisplayName(pa.protocol)
+                                    .localeAwareCompare(protocolDisplayName(pb.protocol));
+                return cmp != 0 ? cmp < 0 : pa.name.localeAwareCompare(pb.name) < 0;
+            });
+        } else if (m_sortMode == 3) {
+            auto latencyOf = [this](const QString &id) -> int {
+                const auto it = m_latencyById.constFind(id);
+                if (it == m_latencyById.constEnd())
+                    return std::numeric_limits<int>::max();
+                bool ok = false;
+                const int ms = it.value().text.section(QLatin1Char(' '), 0, 0).toInt(&ok);
+                if (ok && ms >= 0)
+                    return ms;
+                return it.value().text == QStringLiteral("超时")
+                           ? std::numeric_limits<int>::max() - 1
+                           : std::numeric_limits<int>::max();
+            };
+            std::sort(ids.begin(), ids.end(), [&byId, &latencyOf](const QString &a,
+                                                                  const QString &b) {
+                const int la = latencyOf(a);
+                const int lb = latencyOf(b);
+                return la != lb ? la < lb
+                                : byId.value(a).name.localeAwareCompare(byId.value(b).name) < 0;
+            });
+        }
+        return ids;
+    };
+
     for (const Subscription &sub : subs) {
+        if (!m_filterSubscriptionId.isEmpty() && m_filterSubscriptionId != sub.id)
+            continue;
         const QStringList allIds = idsByGroup.value(sub.id);
         const bool groupNameHit = !needleText.isEmpty()
             && (sub.name.contains(needleText, Qt::CaseInsensitive)
@@ -510,27 +1319,44 @@ void ProfilesPage::buildTree()
             const auto it = byId.constFind(id);
             if (it == byId.constEnd())
                 continue;
-            if (groupNameHit || profileMatches(it->name, it->server, needleText))
+            if (groupNameHit || profileMatches(*it, needleText))
                 visibleIds.append(id);
         }
+        visibleIds = sortedVisible(visibleIds);
 
-        // 空分组：
-        //   · 没有过滤时**保留**（哪怕 0 个节点）—— 用户全删完节点后，
-        //     还需要能在这个组上右键"删除订阅"把订阅记录一起清掉；
-        //   · 过滤时隐藏（搜索的语义是"把命中的东西找出来"，空组没有意义）。
         if (!needleText.isEmpty() && visibleIds.isEmpty())
             continue;
 
         auto *group = new QTreeWidgetItem(m_tree);
         group->setData(0, kRoleKind, QString::fromLatin1(kKindGroup));
         group->setData(0, kRoleId, sub.id);
-        group->setText(0, sub.name.isEmpty() ? sub.displayUrl() : sub.name);
-        // 一级项必须能看出**来源**：只显示"订阅1/订阅2" 等于没说。
-        // 订阅名默认就是 host，但用户可能改过名，所以这里把 host 单独带上。
+        QStringList groupParts;
+        groupParts << (sub.name.isEmpty() ? sub.displayUrl() : sub.name);
+        const QString groupHost = QUrl(sub.url).host();
+        if (!groupHost.isEmpty() && groupHost != sub.name)
+            groupParts << groupHost;
+        groupParts << (needleText.isEmpty()
+                           ? QStringLiteral("%1 个节点").arg(allIds.size())
+                           : QStringLiteral("%1/%2 个节点")
+                                 .arg(visibleIds.size()).arg(allIds.size()));
+        if (sub.userInfo.hasUserInfo) {
+            const qint64 remaining =
+                sub.userInfo.total > 0
+                    ? qMax<qint64>(0, sub.userInfo.total - sub.userInfo.usedBytes())
+                    : 0;
+            if (sub.userInfo.total > 0)
+                groupParts << QStringLiteral("剩余 %1").arg(quotaBytes(remaining));
+            if (sub.userInfo.expire.isValid()) {
+                const qint64 days = QDate::currentDate().daysTo(sub.userInfo.expire.toLocalTime().date());
+                groupParts << (days >= 0 ? QStringLiteral("%1 天后过期").arg(days)
+                                         : QStringLiteral("已过期"));
+            }
+        }
+        group->setText(0, groupParts.join(QStringLiteral("  ·  ")));
         group->setText(1, groupMetaText(sub, allIds.size(), visibleIds.size(), !needleText.isEmpty()));
         group->setToolTip(0, QStringLiteral("%1\n%2\n共 %3 个节点%4")
                                  .arg(group->text(0),
-                                      sub.displayUrl())   // displayUrl 是**唯一**允许展示的形态（token 全隐）
+                                      sub.displayUrl())
                                  .arg(allIds.size())
                                  .arg(sub.lastRefreshError.isEmpty()
                                           ? QString()
@@ -541,6 +1367,47 @@ void ProfilesPage::buildTree()
         group->setFont(0, bold);
         group->setForeground(0, groupText());
         group->setForeground(1, metaText());
+
+        {
+            auto *metaHost = new QWidget(m_tree);
+            metaHost->setObjectName(QStringLiteral("groupMetaHost"));
+            auto *metaOuter = new QVBoxLayout(metaHost);
+            metaOuter->setContentsMargins(4, 1, 4, 1);
+            metaOuter->setSpacing(2);
+            auto *metaLayout = new QHBoxLayout;
+            metaLayout->setContentsMargins(0, 0, 0, 0);
+            metaLayout->setSpacing(6);
+            auto *timeLabel = new QLabel(groupMetaText(sub, allIds.size(),
+                                                       visibleIds.size(),
+                                                       !needleText.isEmpty()),
+                                         metaHost);
+            timeLabel->setObjectName(QStringLiteral("groupUpdateTime"));
+            timeLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            timeLabel->setMinimumWidth(112);
+            metaLayout->addWidget(timeLabel, 1);
+            auto *refresh = new M3::PillButton(QString(), metaHost);
+            refresh->setObjectName(QStringLiteral("groupRefreshButton"));
+            refresh->setButtonSize(M3::ButtonSize::Small);
+            refresh->setVariant(M3::ButtonVariant::Text);
+            refresh->setIconOnly(true);
+            refresh->setLeadingIcon(QStringLiteral(":/icons/refresh.svg"), 14);
+            refresh->setToolTip(QStringLiteral("立即更新「%1」").arg(sub.name));
+            connect(refresh, &QPushButton::clicked, this,
+                    [this, id = sub.id] { refreshSubscription(id); });
+            metaLayout->addWidget(refresh, 0);
+            metaOuter->addLayout(metaLayout);
+
+            if (sub.userInfo.hasUserInfo && sub.userInfo.total > 0) {
+                auto *quota = new M3::LinearProgress(metaHost);
+                quota->setObjectName(QStringLiteral("groupQuotaProgress"));
+                quota->setFixedHeight(4);
+                quota->setValue(static_cast<qreal>(sub.userInfo.usedBytes())
+                                / static_cast<qreal>(sub.userInfo.total));
+                quota->setToolTip(sub.userInfo.summaryText());
+                metaOuter->addWidget(quota);
+            }
+            m_tree->setItemWidget(group, 1, metaHost);
+        }
 
         for (const QString &id : visibleIds) {
             const auto it = byId.constFind(id);
@@ -553,26 +1420,21 @@ void ProfilesPage::buildTree()
         if (needleText.isEmpty())
             group->setExpanded(!collapsed.contains(sub.id));
         else
-            group->setExpanded(true);   // 搜索时**自动展开所有有命中的组**
+            group->setExpanded(true);
     }
 
-    // ---- ② 「手动添加」分组（粘贴导入的节点）----
-    //
-    // "manual" 是一条**伪订阅**：ProfileStore 里没有对应的 Subscription 记录，
-    // 但 purgeOrphans() 会明确放行它（见 ProfileStore.h）。所以这里必须单独
-    // 造一个组，否则手工导入的节点会凭空消失 —— 那正是"节点导入成功但列表里没有"
-    // 这类投诉的来源。
-    const QString manualId = ProfileStore::manualSubscriptionId();
     const QStringList manualIds = idsByGroup.value(manualId);
-    if (!manualIds.isEmpty()) {
+    if (!manualIds.isEmpty()
+        && (m_filterSubscriptionId.isEmpty() || m_filterSubscriptionId == manualId)) {
         QStringList visibleIds;
         for (const QString &id : manualIds) {
             const auto it = byId.constFind(id);
             if (it == byId.constEnd())
                 continue;
-            if (profileMatches(it->name, it->server, needleText))
+            if (profileMatches(*it, needleText))
                 visibleIds.append(id);
         }
+        visibleIds = sortedVisible(visibleIds);
         if (needleText.isEmpty() || !visibleIds.isEmpty()) {
             auto *group = new QTreeWidgetItem(m_tree);
             group->setData(0, kRoleKind, QString::fromLatin1(kKindGroup));
@@ -601,26 +1463,24 @@ void ProfilesPage::buildTree()
         }
     }
 
-    // ---- ③ 孤儿分组（节点还在、订阅记录已不存在）----
-    //
-    // 正常路径下 purgeOrphans() 会在 load() 后清掉它们，但**内存里**仍可能出现
-    // 一瞬间的不一致（比如删订阅的实现被改坏）。这里把它们显示出来而不是静默吞掉：
-    // 宁可让用户看到一行"未归属"，也不能让节点凭空消失 —— 用户只会以为数据丢了。
     for (const QString &groupId : groupOrder) {
         if (groupId == manualId || knownSubIds.contains(groupId))
             continue;
         unknownGroups.append(groupId);
     }
     for (const QString &groupId : unknownGroups) {
+        if (!m_filterSubscriptionId.isEmpty())
+            continue;
         const QStringList ids = idsByGroup.value(groupId);
         QStringList visibleIds;
         for (const QString &id : ids) {
             const auto it = byId.constFind(id);
             if (it == byId.constEnd())
                 continue;
-            if (profileMatches(it->name, it->server, needleText))
+            if (profileMatches(*it, needleText))
                 visibleIds.append(id);
         }
+        visibleIds = sortedVisible(visibleIds);
         if (needleText.isEmpty() || !visibleIds.isEmpty()) {
             auto *group = new QTreeWidgetItem(m_tree);
             group->setData(0, kRoleKind, QString::fromLatin1(kKindGroup));
@@ -645,47 +1505,57 @@ void ProfilesPage::buildTree()
         }
     }
 
+    for (auto it = m_latencyById.begin(); it != m_latencyById.end();) {
+        if (!byId.contains(it.key()))
+            it = m_latencyById.erase(it);
+        else
+            ++it;
+    }
+
     m_rebuilding = false;
 
     restoreSelection(previousId);
     updateCountLabel(visibleCount, m_store->count());
+    rebuildFilterChips();
+    updateSelectionActions();
     updateEmptyState();
     updateSubscriptionInfoLabel();
 }
 
 QString ProfilesPage::groupMetaText(const Subscription &sub, int total, int matched, bool filtering)
 {
-    // 一级项的右列：域名 · 节点数 · 更新时间。
-    //   · 域名是"不同的订阅地址不会自动分组"这个诉求的直接答案 ——
-    //     用户看到 rbrx.dpdns.org 与 another.example.com 两组，立刻明白
-    //     "这些节点来自两个不同的订阅地址"；只显示"订阅1/订阅2"等于没说。
-    //   · 节点数在过滤时显示 "3/120"，让用户知道"这一组里还有多少没显示"。
-    QStringList parts;
-    const QString host = QUrl(sub.url).host();
-    if (!host.isEmpty())
-        parts << host;
-    if (filtering)
-        parts << QStringLiteral("%1/%2 个节点").arg(matched).arg(total);
-    else
-        parts << QStringLiteral("%1 个节点").arg(total);
+    Q_UNUSED(total)
+    Q_UNUSED(matched)
+    Q_UNUSED(filtering)
     const QString when = shortTime(sub.lastRefreshAt);
-    if (!when.isEmpty())
-        parts << QStringLiteral("%1 更新").arg(when);
-    return parts.join(QStringLiteral(" · "));
+    return when.isEmpty() ? QStringLiteral("尚未更新")
+                          : QStringLiteral("更新于 %1").arg(when);
 }
 
 QTreeWidgetItem *ProfilesPage::makeProfileItem(QTreeWidgetItem *group, const Profile &p)
 {
     auto *item = new QTreeWidgetItem(group);
-    item->setData(0, kRoleKind, QString::fromLatin1(kKindProfile));
-    item->setData(0, kRoleId, p.id);
+    LatencyView latency = m_latencyById.value(p.id);
+    if (latency.text.isEmpty() && p.latencyMs.isValid()) {
+        bool ok = false;
+        const int ms = p.latencyMs.toInt(&ok);
+        if (ok && ms > 0) {
+            latency.text = QStringLiteral("%1 ms").arg(ms);
+            latency.level = ms < 120 ? 1 : (ms < 300 ? 2 : 3);
+            m_latencyById.insert(p.id, latency);
+        }
+    }
+    const bool connected = m_connectedProfileIdProvider && m_connectedProfileIdProvider() == p.id;
+    for (int column = 0; column < 2; ++column) {
+        item->setData(column, kRoleKind, QString::fromLatin1(kKindProfile));
+        item->setData(column, kRoleId, p.id);
+        item->setData(column, kRoleLatencyText, latency.text);
+        item->setData(column, kRoleLatencyLevel, latency.level);
+        item->setData(column, kRoleConnected, connected);
+    }
+    m_itemById.insert(p.id, item);
 
     const bool supported = isKernelSupported(p.protocol);
-    // 二级项：名字在左，协议 + 端口 + 传输在右。
-    //   为什么把协议/端口放到第二列而不是拼进名字：
-    //   节点名经常带 emoji 与机场前缀（"🇭🇰_香港_HKT官网"），拼上协议后
-    //   一行里有效信息密度更低、且不同长度会参差。分列后左列只看"是哪台"，
-    //   右列只看"怎么连"，扫视成本低得多。
     item->setText(0, supported ? p.name
                                : QStringLiteral("%1  （内核不支持）").arg(p.name));
     item->setText(1, QStringLiteral("%1 · %2/%3")
@@ -693,15 +1563,12 @@ QTreeWidgetItem *ProfilesPage::makeProfileItem(QTreeWidgetItem *group, const Pro
                          .arg(p.port)
                          .arg(transportName(p.transport)));
 
-    QString tip = QStringLiteral("%1\n%2:%3\n传输：%4   安全：%5")
+    QString tip = QStringLiteral("%1\n%2:%3\n传输：%4   安全：%5\n\n"
+                                 "行末快捷操作：连接 / 测速 / 复制 / 编辑 / 删除")
                       .arg(p.name, p.server)
                       .arg(p.port)
                       .arg(transportName(p.transport), securityName(p.security));
     if (!supported) {
-        // 灰显但**必须显示**（SPEC A3-b）：静默丢弃会让用户以为导入失败。
-        // 去掉 ItemIsEnabled 后该项不可选中、不可连接，但**仍然可以被右键**
-        // （QTreeWidget::itemAt() 对禁用项照样返回它）—— 右键菜单里有"删除这个节点"，
-        // 所以"不能用的节点删不掉"这个死角被堵上了。
         item->setFlags(item->flags() & ~Qt::ItemIsEnabled);
         item->setForeground(0, disabledText());
         item->setForeground(1, disabledText());
@@ -722,7 +1589,6 @@ void ProfilesPage::restoreSelection(const QString &previousId)
     if (!m_tree)
         return;
 
-    // 按 id 找回同一条节点（不按行号：重建会让行号整体平移）。
     QTreeWidgetItem *target = nullptr;
     for (int g = 0; g < m_tree->topLevelItemCount() && !target; ++g) {
         QTreeWidgetItem *group = m_tree->topLevelItem(g);
@@ -737,9 +1603,12 @@ void ProfilesPage::restoreSelection(const QString &previousId)
 
     const QString needleText = needle();
     if (target) {
-        m_rebuilding = true;              // 程序性选中，不当作"用户改选"
+        m_rebuilding = true;
         m_tree->setCurrentItem(target);
-        m_tree->scrollToItem(target);
+        if (previousId.isEmpty())
+            m_tree->scrollToTop();
+        else
+            m_tree->scrollToItem(target);
         m_rebuilding = false;
         if (m_selectedProfileId != previousId) {
             m_selectedProfileId = previousId;
@@ -748,12 +1617,6 @@ void ProfilesPage::restoreSelection(const QString &previousId)
         return;
     }
 
-    // 原选中项不在树里了（被删掉 / 被过滤掉）：
-    //   · 有过滤串时**不退回第一行** —— 用户在搜索框里打字，自动跳到别的节点
-    //     会让顶部卡片和地图标记乱变，看起来像"搜索把我连的节点换了"。
-    //     这时保留 m_selectedProfileId（用户的意图）并把屏幕上高亮清掉即可。
-    //   · 无过滤串时退回第一条可选节点：首次启动/刚导入完，用户需要
-    //     "一个已经就绪的当前节点"，否则点「连接」会得到"请先选择节点"。
     if (!needleText.isEmpty())
         return;
 
@@ -762,9 +1625,10 @@ void ProfilesPage::restoreSelection(const QString &previousId)
         for (int c = 0; c < group->childCount(); ++c) {
             QTreeWidgetItem *child = group->child(c);
             if (!(child->flags() & Qt::ItemIsEnabled))
-                continue;   // 内核不支持的节点不能当"当前节点"
+                continue;
             m_rebuilding = true;
             m_tree->setCurrentItem(child);
+            m_tree->scrollToTop();
             m_rebuilding = false;
             const QString id = child->data(0, kRoleId).toString();
             if (m_selectedProfileId != id) {
@@ -781,8 +1645,8 @@ void ProfilesPage::onSelectionChanged()
     if (m_rebuilding || !m_tree)
         return;
 
-    // 选中一级项（订阅）时**不改当前节点**：用户只是在整理分组，
-    // 这时候把顶卡/地图标记切走会很唐突（而且订阅本身没有可连接的属性）。
+    updateSelectionActions();
+
     QString id;
     const QList<QTreeWidgetItem *> selected = m_tree->selectedItems();
     for (QTreeWidgetItem *item : selected) {
@@ -792,7 +1656,7 @@ void ProfilesPage::onSelectionChanged()
         }
     }
     if (id.isEmpty())
-        return;   // 只选中了订阅 / 空选择 → 保留原来的当前节点
+        return;
 
     if (m_selectedProfileId != id) {
         m_selectedProfileId = id;
@@ -856,13 +1720,17 @@ void ProfilesPage::selectProfile(const QString &profileId)
 
 void ProfilesPage::updateCountLabel(int visible, int total)
 {
+    m_visibleCount = visible;
+    m_totalCount = total;
     if (!m_countLabel)
         return;
-    // 形如 "3/48"。总和为 0 时显示空串：新建用户看到 "0/0" 只会困惑。
-    // 命中 0 而总数非 0 时会自然显示 "0/48" —— 这是"搜索词没匹配上"最直接的
-    // 信号，不需要额外加一个"没有匹配"的占位行（那会把树撑高、还要管清空）。
-    m_countLabel->setText(total > 0 ? QStringLiteral("%1/%2").arg(visible).arg(total)
-                                    : QString());
+    const int selected = selectedProfileIds().size();
+    const QString base = total > 0
+                             ? QStringLiteral("%1/%2").arg(visible).arg(total)
+                             : QString();
+    m_countLabel->setText(selected >= 2
+                              ? QStringLiteral("已选 %1 · %2").arg(selected).arg(base)
+                              : base);
 }
 
 void ProfilesPage::updateEmptyState()
@@ -870,10 +1738,6 @@ void ProfilesPage::updateEmptyState()
     if (!m_stage)
         return;
 
-    // 判据是"树里有没有顶层项"，不是"节点数为 0"。
-    //   订阅可以存在但节点数为 0：buildTree() 在**没有过滤**时刻意保留空分组，
-    //   让用户还能右键「删除订阅」。如果按节点数判定，这棵树会被整块换成空状态，
-    //   空订阅从此没有入口可删 —— 这是 QA 抓到的真实回归。
     const bool hasRows = m_tree != nullptr && m_tree->topLevelItemCount() > 0;
     if (hasRows) {
         if (m_stage->currentIndex() != 0)
@@ -884,9 +1748,6 @@ void ProfilesPage::updateEmptyState()
     if (!m_emptyTitle || !m_emptyHint || !m_emptyAction)
         return;
 
-    // 先判"是否在搜索"再判"有没有数据"：
-    // 用户已经输入了关键词，此时最相关的解释是"没匹配上"，
-    // 即使库里本来就是空的 —— 清空搜索后自然会看到带导入按钮的空状态。
     const bool filtering = !needle().isEmpty();
     const int total = m_store ? m_store->count() : 0;
     if (filtering) {
@@ -894,13 +1755,10 @@ void ProfilesPage::updateEmptyState()
         m_emptyHint->setText(QStringLiteral("换个更短的关键词试试，或清空搜索查看全部。"));
         m_emptyAction->setVisible(false);
     } else if (total <= 0) {
-        // 一个节点都没有（也没有可保留的分组）：给出唯一有价值的下一步动作。
         m_emptyTitle->setText(QStringLiteral("还没有节点"));
         m_emptyHint->setText(QStringLiteral("导入订阅链接，或手动粘贴分享链接添加节点。"));
         m_emptyAction->setVisible(true);
     } else {
-        // 有节点但树里一行都没有（理论上只会在内部不一致时出现，兜底）：
-        // 不再给导入按钮，避免用户的搜索状态被一个新动作打断。
         m_emptyTitle->setText(QStringLiteral("没有可显示的节点"));
         m_emptyHint->setText(QStringLiteral("清空搜索或切换分组后再试。"));
         m_emptyAction->setVisible(false);
@@ -910,75 +1768,359 @@ void ProfilesPage::updateEmptyState()
         m_stage->setCurrentIndex(1);
 }
 
-void ProfilesPage::updateSubscriptionInfoLabel()
+void ProfilesPage::updateQuotaCard()
 {
-    if (!m_subscriptionInfoLabel)
+    if (!m_quotaCard)
         return;
+    if (!m_store) {
+        m_quotaCard->setVisible(false);
+        return;
+    }
 
-    // 数据来源只有一条：ProfileStore 里的 Subscription.userInfo。
-    // 这里**不做任何推算/估算**：拿不到就整行隐藏，不编一个"已用 — / —"的空壳
-    // —— 假数字比没有更糟，用户会据此判断"还剩多少流量可用"。
-    QStringList lines;
-    if (m_store) {
+    const Subscription *chosen = nullptr;
+    if (!m_filterSubscriptionId.isEmpty())
+        chosen = m_store->findSubscription(m_filterSubscriptionId);
+    if (!chosen) {
         for (const Subscription &sub : m_store->subscriptions()) {
-            if (!sub.userInfo.hasUserInfo)
-                continue;
-            // summaryText() 是"已用 x / y · 到期 z"的统一口径（CONTRACT §4.9），
-            // 不在 UI 里重写一遍格式化逻辑 —— 两处格式化必然漂移。
-            lines.append(QStringLiteral("%1：%2").arg(sub.name, sub.userInfo.summaryText()));
+            if (sub.userInfo.hasUserInfo) {
+                chosen = m_store->findSubscription(sub.id);
+                break;
+            }
         }
     }
-
-    if (lines.isEmpty()) {
-        m_subscriptionInfoLabel->setVisible(false);
-        m_subscriptionInfoLabel->clear();
+    if (!chosen || !chosen->userInfo.hasUserInfo) {
+        m_quotaCard->setVisible(false);
         return;
     }
 
-    m_subscriptionInfoLabel->setText(lines.join(QStringLiteral("　|　")));
-    m_subscriptionInfoLabel->setToolTip(lines.join(QLatin1Char('\n')));
-    m_subscriptionInfoLabel->setVisible(true);
+    const SubscriptionMeta &meta = chosen->userInfo;
+    m_quotaCard->setVisible(true);
+    if (meta.total > 0) {
+        const qint64 used = qBound<qint64>(0, meta.usedBytes(), meta.total);
+        m_quotaText->setText(QStringLiteral("%1 / %2").arg(quotaBytes(used),
+                                                           quotaBytes(meta.total)));
+        m_quotaProgress->setVisible(true);
+        m_quotaProgress->setValue(static_cast<qreal>(used) / static_cast<qreal>(meta.total));
+    } else {
+        m_quotaText->setText(QStringLiteral("已用 %1 · 不限量").arg(quotaBytes(meta.usedBytes())));
+        m_quotaProgress->setVisible(false);
+    }
+    if (meta.expire.isValid()) {
+        m_quotaExpire->setText(
+            QStringLiteral("%1 · 到期 %2").arg(chosen->name, meta.expire.toString(QStringLiteral("yyyy-MM-dd"))));
+    } else {
+        m_quotaExpire->setText(QStringLiteral("%1 · 不过期").arg(chosen->name));
+    }
+    m_quotaExpire->setToolTip(chosen->displayUrl());
+}
+
+void ProfilesPage::updateSubscriptionInfoLabel()
+{
+    updateQuotaCard();
+}
+
+void ProfilesPage::rebuildFilterChips()
+{
+    if (!m_filterLayout || !m_filterChips || !m_filterScroll)
+        return;
+
+    QString signature = m_filterSubscriptionId;
+    QStringList subscriptionIds;
+    if (m_store) {
+        const QVector<Subscription> subs = m_store->subscriptions();
+        for (const Subscription &sub : subs) {
+            subscriptionIds << sub.id;
+            signature += QLatin1Char('|') + sub.id + QLatin1Char(':') + sub.name;
+        }
+        if (!m_store->profilesOf(ProfileStore::manualSubscriptionId()).isEmpty())
+            signature += QStringLiteral("|manual");
+    }
+    if (m_filterChips->property("chipSignature").toString() == signature)
+        return;
+    m_filterChips->setProperty("chipSignature", signature);
+
+    while (QLayoutItem *item = m_filterLayout->takeAt(0)) {
+        if (QWidget *widget = item->widget()) {
+            widget->hide();
+            widget->deleteLater();
+        }
+        delete item;
+    }
+
+    auto addChip = [this](const QString &subscriptionId, const QString &label) {
+        const bool selected = (m_filterSubscriptionId == subscriptionId);
+        auto *chip = new M3::Chip(label, m_filterChips);
+        chip->setObjectName(QStringLiteral("profileFilterChip"));
+        chip->setActive(selected);
+        chip->setToolTip(subscriptionId.isEmpty()
+                             ? QStringLiteral("显示全部订阅源")
+                             : QStringLiteral("只看「%1」里的节点").arg(label));
+        connect(chip, &QAbstractButton::clicked, this, [this, subscriptionId] {
+            if (m_filterSubscriptionId == subscriptionId)
+                return;
+            m_filterSubscriptionId = subscriptionId;
+            rebuild();
+        });
+        m_filterLayout->addWidget(chip);
+    };
+
+    addChip(QString(), QStringLiteral("全部"));
+    if (m_store) {
+        const QVector<Subscription> subs = m_store->subscriptions();
+        for (const Subscription &sub : subs) {
+            const QString name = sub.name.trimmed().isEmpty()
+                                     ? QUrl(sub.url).host()
+                                     : sub.name;
+            addChip(sub.id, name.isEmpty() ? QStringLiteral("未命名订阅") : name);
+        }
+        if (!m_store->profilesOf(ProfileStore::manualSubscriptionId()).isEmpty())
+            addChip(ProfileStore::manualSubscriptionId(), QStringLiteral("手动添加"));
+    }
+    m_filterLayout->addStretch(1);
+    m_filterScroll->setVisible(!subscriptionIds.isEmpty() || m_filterLayout->count() > 2);
+}
+
+QStringList ProfilesPage::visibleProfileIds() const
+{
+    QStringList ids;
+    if (!m_tree)
+        return ids;
+    for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
+        QTreeWidgetItem *group = m_tree->topLevelItem(g);
+        for (int c = 0; c < group->childCount(); ++c) {
+            QTreeWidgetItem *child = group->child(c);
+            if (isProfileItem(child))
+                ids.append(child->data(0, kRoleId).toString());
+        }
+    }
+    return ids;
+}
+
+void ProfilesPage::setSortMode(int mode)
+{
+    const int next = qBound(0, mode, 3);
+    if (next == m_sortMode)
+        return;
+    m_sortMode = next;
+    rebuild();
+}
+
+void ProfilesPage::setRealLatencyProgress(int done, int total)
+{
+    m_realLatencyRunning = total > 0;
+    if (m_realLatencyButton) {
+        if (m_realLatencyRunning) {
+            m_realLatencyButton->setText(
+                QStringLiteral("停止真测速 (%1/%2)").arg(done).arg(total));
+            m_realLatencyButton->setVariant(M3::ButtonVariant::Tonal);
+            m_realLatencyButton->setLeadingIcon(QStringLiteral(":/icons/close.svg"), 16);
+            m_realLatencyButton->setToolTip(
+                QStringLiteral("点击停止本轮真代理测速（在途结果会被丢弃）"));
+        } else {
+            m_realLatencyButton->setText(QStringLiteral("真测速"));
+            m_realLatencyButton->setVariant(M3::ButtonVariant::Outlined);
+            m_realLatencyButton->setLeadingIcon(QStringLiteral(":/icons/globe.svg"), 18);
+            m_realLatencyButton->setToolTip(
+                QStringLiteral("通过临时内核发起真实代理请求（默认 generate_204）"));
+        }
+        m_realLatencyButton->refreshTheme();
+        m_realLatencyButton->updateGeometry();
+    }
+    if (!m_realLatencyProgressRow || !m_realLatencyProgress)
+        return;
+    if (total <= 0) {
+        m_realLatencyProgressRow->setVisible(false);
+        return;
+    }
+    m_realLatencyProgressRow->setVisible(true);
+    m_realLatencyProgress->setIndeterminate(false);
+    m_realLatencyProgress->setValue(qBound(0.0, static_cast<qreal>(done) / total, 1.0));
+    if (m_realLatencyProgressLabel) {
+        m_realLatencyProgressLabel->setText(
+            QStringLiteral("真测速 %1/%2").arg(done).arg(total));
+    }
+}
+
+void ProfilesPage::setLatencyResult(const QString &profileId, const QString &text, int level)
+{
+    LatencyView view;
+    view.text = text;
+    view.level = qBound(0, level, 3);
+    m_latencyById.insert(profileId, view);
+
+    QTreeWidgetItem *item = m_itemById.value(profileId, nullptr);
+    if (!item)
+        return;
+    for (int column = 0; column < 2; ++column) {
+        item->setData(column, kRoleLatencyText, view.text);
+        item->setData(column, kRoleLatencyLevel, view.level);
+    }
+    if (m_tree)
+        m_tree->viewport()->update();
+}
+
+void ProfilesPage::refreshConnectionState()
+{
+    const QString connectedId =
+        m_connectedProfileIdProvider ? m_connectedProfileIdProvider() : QString();
+    for (auto it = m_itemById.constBegin(); it != m_itemById.constEnd(); ++it) {
+        QTreeWidgetItem *item = it.value();
+        if (!item)
+            continue;
+        const bool connected = !connectedId.isEmpty() && it.key() == connectedId;
+        for (int column = 0; column < 2; ++column)
+            item->setData(column, kRoleConnected, connected);
+    }
+    if (m_tree)
+        m_tree->viewport()->update();
+}
+
+void ProfilesPage::setLatencyProgress(int done, int total)
+{
+    m_latencyRunning = total > 0;
+    m_latencyDone = qMax(0, done);
+    m_latencyTotal = qMax(0, total);
+    if (!m_latencyButton)
+        return;
+    if (m_latencyRunning) {
+        m_latencyButton->setText(QStringLiteral("停止测速 (%1/%2)")
+                                     .arg(m_latencyDone).arg(m_latencyTotal));
+        m_latencyButton->setVariant(M3::ButtonVariant::Tonal);
+        m_latencyButton->setLeadingIcon(QStringLiteral(":/icons/close.svg"), 16);
+        m_latencyButton->setToolTip(QStringLiteral("点击停止本轮测速（在途结果会被丢弃）"));
+    } else {
+        m_latencyButton->setText(QStringLiteral("测速"));
+        m_latencyButton->setVariant(M3::ButtonVariant::Outlined);
+        m_latencyButton->setLeadingIcon(QStringLiteral(":/icons/signal.svg"), 18);
+        m_latencyButton->setToolTip(
+            QStringLiteral("测试当前可见节点的延迟（绿 <120ms，琥珀 <300ms，红 = 超时/高延迟）"));
+    }
+    m_latencyButton->refreshTheme();
+    m_latencyButton->updateGeometry();
+}
+
+void ProfilesPage::updateSelectionActions()
+{
+    if (!m_batchBar || !m_selectedCountLabel)
+        return;
+    const int count = selectedProfileIds().size();
+    m_batchBar->setVisible(count >= 2);
+    m_selectedCountLabel->setText(QStringLiteral("已选中 %1 个节点").arg(count));
+    if (m_countLabel) {
+        const QString base = m_totalCount > 0
+                                 ? QStringLiteral("%1/%2").arg(m_visibleCount).arg(m_totalCount)
+                                 : QString();
+        m_countLabel->setText(count >= 2
+                                  ? QStringLiteral("已选 %1 · %2").arg(count).arg(base)
+                                  : base);
+    }
+}
+
+void ProfilesPage::copySelectedAddresses()
+{
+    if (!m_store)
+        return;
+    const QStringList ids = selectedProfileIds();
+    if (ids.isEmpty())
+        return;
+    QStringList lines;
+    lines.reserve(ids.size());
+    for (const QString &id : ids) {
+        if (const Profile *p = m_store->find(id)) {
+            lines.append(QStringLiteral("%1:%2").arg(p->server).arg(p->port));
+        }
+    }
+    if (lines.isEmpty())
+        return;
+    QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    emit statusMessage(QStringLiteral("已复制 %1 个节点地址").arg(lines.size()), 3000);
+}
+
+void ProfilesPage::exportSelectedLinks()
+{
+    if (!m_store)
+        return;
+    const QStringList ids = selectedProfileIds();
+    if (ids.isEmpty()) {
+        emit statusMessage(QStringLiteral("请先选择要导出的节点"), 3000);
+        return;
+    }
+    QStringList links;
+    for (const QString &id : ids) {
+        if (const Profile *profile = m_store->find(id)) {
+            const QString link = ShareUri::build(*profile);
+            if (!link.isEmpty())
+                links << link;
+        }
+    }
+    if (links.isEmpty()) {
+        emit statusMessage(QStringLiteral("选中的节点都无法生成分享链接"), 4000);
+        return;
+    }
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出节点链接"), QStringLiteral("xraya-links.txt"),
+        QStringLiteral("文本文件 (*.txt)"));
+    if (path.isEmpty())
+        return;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)
+        || file.write(links.join(QLatin1Char('\n')).toUtf8()) < 0 || !file.commit()) {
+        emit statusMessage(QStringLiteral("导出失败：%1").arg(file.errorString()), 5000);
+        return;
+    }
+    emit statusMessage(QStringLiteral("已导出 %1 条链接").arg(links.size()), 4000);
+}
+
+void ProfilesPage::selectAllVisible()
+{
+    if (!m_tree)
+        return;
+    m_tree->clearSelection();
+    for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
+        QTreeWidgetItem *group = m_tree->topLevelItem(g);
+        group->setSelected(true);
+        for (int c = 0; c < group->childCount(); ++c)
+            group->child(c)->setSelected(true);
+    }
+    updateSelectionActions();
+}
+
+void ProfilesPage::clearAllProfiles()
+{
+    if (!m_store || m_store->count() == 0) {
+        emit statusMessage(QStringLiteral("当前没有节点"), 3000);
+        return;
+    }
+    if (!M3::Dialog::confirm(
+            this, QStringLiteral("清空节点"),
+            QStringLiteral("将删除全部 %1 个节点（订阅记录会保留）。此操作不可撤销。")
+                .arg(m_store->count()),
+            QStringLiteral("全部删除"), QStringLiteral("取消"), /*destructive=*/true)) {
+        return;
+    }
+    QStringList ids;
+    for (const Profile &profile : m_store->profiles())
+        ids << profile.id;
+    m_store->removeProfiles(ids);
+    persist();
+    emit statusMessage(QStringLiteral("已清空 %1 个节点").arg(ids.size()), 4000);
 }
 
 bool ProfilesPage::confirmDisconnectAndDelete(const QString &connectedName, int count)
 {
-    // SPEC B10 逐字要求的确认框：
-    //   文案 `该节点正在连接，删除将断开连接。是否继续？`
-    //   按钮 `[断开并删除]` / `[取消]`
-    //
-    // 为什么不用 QMessageBox::question(Yes|No)：SPEC 点名了按钮文字。
-    // Yes/No 在中文界面下面板会显示"是/否"，用户读不出"这会断开我的连接"
-    // 这个关键信息 —— 而这正是本缺陷最容易让用户误触的地方。
-    // 所以自定义按钮，并把 YesButton 的文本改掉（保留 Yes 角色，
-    // 这样默认按钮/回车语义仍然正常）。
-    QMessageBox box(this);
-    box.setIcon(QMessageBox::Warning);
-    box.setWindowTitle(QStringLiteral("删除正在连接的节点"));
-    box.setText(QStringLiteral("该节点正在连接，删除将断开连接。是否继续？"));
-    // 多选时补充规模信息：SPEC 的单数文案针对一个节点，
-    // 一次删多个时用户更需要知道"要删几个"。
-    if (count > 1) {
-        box.setInformativeText(QStringLiteral("本次将删除 %1 个节点，其中「%2」正在连接。"
-                                              "\n此操作不可撤销。")
-                                   .arg(count)
-                                   .arg(connectedName));
-    } else {
-        box.setInformativeText(QStringLiteral("节点「%1」\n此操作不可撤销。").arg(connectedName));
-    }
-    QPushButton *disconnectBtn = box.addButton(QStringLiteral("断开并删除"),
-                                               QMessageBox::YesRole);
-    QPushButton *cancelBtn = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    box.setDefaultButton(cancelBtn);   // 默认落在"取消"：这是破坏性操作
-    box.exec();
-    return box.clickedButton() == disconnectBtn;
+    const QString detail = count > 1
+        ? QStringLiteral("本次将删除 %1 个节点，其中「%2」正在连接。\n此操作不可撤销。")
+              .arg(count)
+              .arg(connectedName)
+        : QStringLiteral("节点「%1」\n此操作不可撤销。").arg(connectedName);
+    return M3::Dialog::confirm(
+        this, QStringLiteral("删除正在连接的节点"),
+        QStringLiteral("该节点正在连接，删除将断开连接。是否继续？\n\n%1").arg(detail),
+        QStringLiteral("断开并删除"), QStringLiteral("取消"), /*destructive=*/true);
 }
 
 void ProfilesPage::persist()
 {
-    // ⚠️ 这一步是"删除"这个功能里最容易漏、也最难被发现的一环。
-    //   ProfileStore 采用"修改只动内存 + 显式 save()"（见其文件头取舍①）。
-    //   只在内存里删、不 save()，本进程内看起来一切正常，**重启后节点全部回来** ——
-    //   用户会认为"删除功能还是坏的"，而且比"点了没反应"更难归因。
     if (!m_store)
         return;
     if (!m_store->save())
@@ -992,36 +2134,24 @@ void ProfilesPage::onRemoveClicked()
 
     const QStringList ids = selectedProfileIds();
     if (ids.isEmpty()) {
-        // 明确告诉用户"要选中才能删"，而不是让他猜按钮是不是坏的
-        // （用户报的"无法删除"里，相当一部分就是这样：没有选中项，点了没反应）。
-        QMessageBox::information(this, QStringLiteral("删除节点"),
-                                 QStringLiteral("请先选择要删除的节点。\n\n"
-                                                "小提示：按住 Ctrl 或 Shift 可以多选。"));
+        M3::Dialog::information(this, QStringLiteral("删除节点"),
+                                QStringLiteral("请先选择要删除的节点。\n\n"
+                                               "小提示：按住 Ctrl 或 Shift 可以多选。"));
         return;
     }
 
-    // 二次确认：删除是不可撤销的（本项目没有回收站），且会连带写盘。
-    //
-    // ⚠️ SPEC B10：如果删除范围内有**正在连接**的节点，必须先断开再删。
-    //    不这么做的话：内核还在跑，而它的 Profile 已经从 store 里消失 ——
-    //    ConnectionController 的 activeProfileId 指向一个查不到的 id，
-    //    状态再也不会收敛回 Disconnected，界面永远显示"已连接"却没有节点可查。
-    //    QA 用真内核端到端实测复现过这个状态（删完 pid 仍在跑）。
     const QString connectedName = connectedNameAmong(ids);
     if (!connectedName.isEmpty()) {
         const bool ok = confirmDisconnectAndDelete(connectedName, ids.size());
         if (!ok)
             return;
-        // 先断开，再删。顺序不能反：先删的话上面那个"指向不存在的 id"
-        // 的中间态就已经发生了，断开逻辑会拿不到节点信息。
         requestDisconnectForDelete(
             QStringLiteral("正在连接的节点「%1」被删除，已自动断开").arg(connectedName));
     } else {
-        const auto answer = QMessageBox::question(
-            this, QStringLiteral("删除节点"),
-            QStringLiteral("确定删除选中的 %1 个节点？\n\n此操作不可撤销。").arg(ids.size()),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        if (!M3::Dialog::confirm(
+                this, QStringLiteral("删除节点"),
+                QStringLiteral("确定删除选中的 %1 个节点？\n\n此操作不可撤销。").arg(ids.size()),
+                QStringLiteral("删除"), QStringLiteral("取消"), /*destructive=*/true))
             return;
     }
 
@@ -1031,9 +2161,6 @@ void ProfilesPage::onRemoveClicked()
         return;
     }
     persist();
-    // removeProfiles 会 emit changed() → rebuild() 已经跑过一次；
-    // 这里再显式 rebuild() 是为了"即便将来 store 不发信号，界面也必须刷新"
-    // 这条保险（重建是幂等的，代价是一次遍历）。
     rebuild();
     emit logMessage(QStringLiteral("已删除 %1 个节点").arg(ids.size()));
     emit statusMessage(QStringLiteral("已删除 %1 个节点").arg(ids.size()), 5000);
@@ -1044,17 +2171,41 @@ void ProfilesPage::onAddClicked()
     if (!m_store)
         return;
 
-    bool accepted = false;
-    // 用多行输入框而不是单行：用户常常一次拿到好几条分享链接。
-    // （任务要求"粘贴单条"，但多行是单行的超集，不接受多行的实现会逼用户
-    //   一条条粘贴 —— 纯属自找麻烦。）
-    const QString text = QInputDialog::getMultiLineText(
-        this, QStringLiteral("新增节点"),
-        QStringLiteral("粘贴分享链接（每行一条，支持 vmess:// vless:// trojan:// ss:// hy2://）："),
-        QString(), &accepted);
-    if (!accepted || text.trimmed().isEmpty())
-        return;
+    const QString clipboard = QApplication::clipboard()->text().trimmed();
+    const bool clipboardLooksLikeLink =
+        clipboard.contains(QStringLiteral("://")) && !clipboard.contains(QLatin1Char('\n'))
+        && clipboard.size() < 8192;
 
+    M3::Dialog dialog(this);
+    dialog.setTitle(QStringLiteral("新增节点"));
+    dialog.setMessage(QStringLiteral(
+        "粘贴分享链接（每行一条，支持 vmess:// vless:// trojan:// ss:// hy2://），"
+        "或选择「手动填写」逐项创建。"));
+    dialog.setInputEnabled(true, clipboardLooksLikeLink ? clipboard : QString());
+
+    int mode = 0;
+    dialog.addValidatedAction(QStringLiteral("导入链接"), true, false, [&dialog, &mode] {
+        if (dialog.inputText().trimmed().isEmpty())
+            return false;
+        mode = 1;
+        return true;
+    });
+    dialog.addValidatedAction(QStringLiteral("手动填写…"), false, false, [&mode] {
+        mode = 2;
+        return true;
+    });
+    dialog.addCancelAction();
+    if (dialog.exec() != QDialog::Accepted || mode == 0)
+        return;
+    if (mode == 2) {
+        openNodeEditor(QString());
+        return;
+    }
+    importShareText(dialog.inputText());
+}
+
+void ProfilesPage::importShareText(const QString &text)
+{
     const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     QStringList addedIds;
     QStringList failed;
@@ -1062,9 +2213,6 @@ void ProfilesPage::onAddClicked()
         const QString line = rawLine.trimmed();
         if (line.isEmpty())
             continue;
-        // 逐行调 UriParser::parse()（无 IO / 无网络 / 永不抛异常）。
-        // 手工新增只接受"一条分享链接"，不接受整份订阅正文 ——
-        // 后者是「导入订阅」的职责，走那里才能把订阅地址/流量记下来。
         const UriParser::ParseOutcome outcome = UriParser::parse(line);
         if (!outcome.ok) {
             failed.append(QStringLiteral("[%1] %2")
@@ -1072,13 +2220,7 @@ void ProfilesPage::onAddClicked()
             continue;
         }
         Profile p = outcome.profile;
-        // 归属 = "manual"：手工节点的伪订阅，purgeOrphans() 会放行它。
-        // 显式写出来而不是留空，理由见 ProfileStore.h（留空也会被 materialize
-        // 兜成 manual，但"看得见的意图"比"依赖兜底"更容易读）。
         p.subscriptionId = ProfileStore::manualSubscriptionId();
-        // ⚠️ 入参 p 的 id 是**空的**（解析层不生成 id），id 由 addProfile 内部
-        // 的 materialize() 补齐。所以不能拿 p.id 当"新增成功"的凭据 ——
-        // 那会得到一个空串。这里按 store 的去重键反查真正落库的那条。
         m_store->addProfile(p);
         const QString key = ProfileStore::dedupKey(p);
         for (const Profile &stored : m_store->profilesOf(p.subscriptionId)) {
@@ -1090,16 +2232,15 @@ void ProfilesPage::onAddClicked()
     }
 
     if (addedIds.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("新增节点"),
-                             QStringLiteral("没有解析出可用的节点。\n\n%1")
-                                 .arg(failed.isEmpty() ? QStringLiteral("输入为空")
-                                                       : failed.join(QLatin1Char('\n'))));
+        M3::Dialog::warning(this, QStringLiteral("新增节点"),
+                            QStringLiteral("没有解析出可用的节点。\n\n%1")
+                                .arg(failed.isEmpty() ? QStringLiteral("输入为空")
+                                                      : failed.join(QLatin1Char('\n'))));
         return;
     }
 
     persist();
     rebuild();
-    // 把最后一条设成当前节点：用户刚加完通常就想连它。
     selectProfile(addedIds.last());
 
     QString message = QStringLiteral("已新增 %1 个节点").arg(addedIds.size());
@@ -1127,16 +2268,14 @@ void ProfilesPage::showItemContextMenu(const QPoint &pos)
 
         QAction *refreshAction = nullptr;
         if (sub != nullptr) {
-            // 刷新 = 重新拉取该订阅地址，并用结果**整批替换**这一组的节点
-            // （其他组的节点一个字节都不动，语义见 ProfileStore::replaceSubscription）。
             refreshAction = menu.addAction(QStringLiteral("刷新这个订阅"));
             refreshAction->setEnabled(!sub->url.isEmpty());
             if (sub->url.isEmpty())
                 refreshAction->setToolTip(QStringLiteral("该订阅没有保存地址，无法刷新"));
         }
-        if (!isManual && sub != nullptr) {
-            menu.addAction(QStringLiteral("重命名订阅…"));
-        }
+        QAction *editSubAction = nullptr;
+        if (!isManual && sub != nullptr)
+            editSubAction = menu.addAction(QStringLiteral("编辑订阅…"));
         menu.addSeparator();
         QAction *removeAction = menu.addAction(
             isManual ? QStringLiteral("删除这一组的全部节点…")
@@ -1151,7 +2290,7 @@ void ProfilesPage::showItemContextMenu(const QPoint &pos)
             refreshSubscription(groupId);
         else if (chosen == removeAction)
             removeSubscriptionWithConfirm(groupId);
-        else if (chosen->text().startsWith(QStringLiteral("重命名")))
+        else if (chosen == editSubAction)
             renameSubscription(groupId);
         return;
     }
@@ -1162,6 +2301,8 @@ void ProfilesPage::showItemContextMenu(const QPoint &pos)
     const QString profileId = item->data(0, kRoleId).toString();
     QAction *copyAction = menu.addAction(QStringLiteral("复制分享链接"));
     QAction *copyAddrAction = menu.addAction(QStringLiteral("复制节点地址（server:port）"));
+    QAction *shareQrAction = menu.addAction(QStringLiteral("分享二维码…"));
+    QAction *editAction = menu.addAction(QStringLiteral("编辑节点…"));
     menu.addSeparator();
     QAction *removeAction = menu.addAction(QStringLiteral("删除这个节点"));
 
@@ -1175,6 +2316,10 @@ void ProfilesPage::showItemContextMenu(const QPoint &pos)
             QApplication::clipboard()->setText(QStringLiteral("%1:%2").arg(p->server).arg(p->port));
             emit statusMessage(QStringLiteral("已复制节点地址"), 3000);
         }
+    } else if (chosen == shareQrAction) {
+        showShareQr(profileId);
+    } else if (chosen == editAction) {
+        openNodeEditor(profileId);
     } else if (chosen == removeAction) {
         removeSingleProfile(profileId);
     }
@@ -1188,21 +2333,11 @@ void ProfilesPage::copyShareUri(const QString &profileId)
     if (!p)
         return;
 
-    // ⚠️ 关于 rawUri 的脱敏问题（这是本条功能能不能做的前提，必须先说清）：
-    //   · Profile::rawUri 的契约是"**已脱敏**的原始分享链接"（见 Profile.h 该字段
-    //     与本项目 Redact 的硬规则：凡进入磁盘/日志的 URI 必须先脱敏）。
-    //   · 也就是说，即便它非空，里面的 uuid / 密码 / token 也已经是 "***"。
-    //     **把脱敏后的链接复制给用户是欺骗**：他粘到别处根本连不上，
-    //     而界面上又写着"已复制分享链接"。
-    //   · 实测（grep 全仓）：解析层**没有**填 rawUri 的代码路径，所以现网数据里
-    //     这个字段基本为空。既然拿不到可用的原文，就不该假装能复制。
-    // 所以这里的策略是：能复制才复制，不能就**明确说明原因**并给出可用的替代项
-    // （复制节点地址），绝不静默失败 —— 静默失败正是本次用户投诉的根源。
     const QString raw = p->rawUri.trimmed();
     const bool redacted = raw.contains(QStringLiteral("***"))
                           || raw.contains(QStringLiteral("****"));
     if (raw.isEmpty() || redacted) {
-        QMessageBox::information(
+        M3::Dialog::information(
             this, QStringLiteral("复制分享链接"),
             QStringLiteral("这个节点的分享链接无法复制。\n\n"
                            "原因：%1\n\n"
@@ -1218,6 +2353,123 @@ void ProfilesPage::copyShareUri(const QString &profileId)
     emit logMessage(QStringLiteral("已复制节点「%1」的分享链接").arg(p->name));
 }
 
+void ProfilesPage::renameProfile(const QString &profileId)
+{
+    openNodeEditor(profileId);
+}
+
+void ProfilesPage::openNodeEditor(const QString &profileId)
+{
+    if (!m_store)
+        return;
+
+    Profile base;
+    if (!profileId.isEmpty()) {
+        const Profile *found = m_store->find(profileId);
+        if (!found)
+            return;
+        base = *found;
+    } else {
+        base.subscriptionId = ProfileStore::manualSubscriptionId();
+        base.protocol = Protocol::Vless;
+        base.transport = Transport::Tcp;
+        base.security = Security::Tls;
+        base.port = 443;
+    }
+
+    NodeEditorDialog dialog(this);
+    dialog.setProfile(base);
+    dialog.setSaveHandler([this](const Profile &profile) -> QString {
+        if (auto valid = profile.validate(); !valid)
+            return valid.error();
+
+        BuildOptions options;
+        options.socksPort = 10808;
+        options.httpPort = 10809;
+        options.statsEnabled = false;
+        options.routingMode = 2;
+        const BuildResult built = ConfigBuilder::build(profile, options);
+        if (!built.ok)
+            return QStringLiteral("%1：%2").arg(built.errorCode, built.errorDetail);
+
+        Profile saved = profile;
+        if (saved.id.isEmpty())
+            saved.subscriptionId = ProfileStore::manualSubscriptionId();
+        m_store->addProfile(saved);
+        persist();
+        rebuild();
+
+        QString storedId = saved.id;
+        if (storedId.isEmpty()) {
+            const QString key = ProfileStore::dedupKey(saved);
+            for (const Profile &stored : m_store->profilesOf(saved.subscriptionId)) {
+                if (ProfileStore::dedupKey(stored) == key) {
+                    storedId = stored.id;
+                    break;
+                }
+            }
+        }
+        if (!storedId.isEmpty())
+            selectProfile(storedId);
+        emit logMessage(QStringLiteral("节点已保存：「%1」").arg(saved.name));
+        emit statusMessage(QStringLiteral("节点已保存"), 3000);
+        return {};
+    });
+    dialog.exec();
+}
+
+void ProfilesPage::showShareQr(const QString &profileId)
+{
+    if (!m_store)
+        return;
+    const Profile *profile = m_store->find(profileId);
+    if (!profile)
+        return;
+
+    const QString uri = ShareUri::build(*profile);
+    if (uri.isEmpty()) {
+        M3::Dialog::warning(this, QStringLiteral("分享节点"),
+                            QStringLiteral("该协议暂不支持重新生成分享链接。"));
+        return;
+    }
+
+    QImage qr = QrCode::encode(uri, 5);
+    if (qr.isNull()) {
+        M3::Dialog::warning(this, QStringLiteral("分享节点"),
+                            QStringLiteral("分享链接过长，无法生成二维码。请改用「复制链接」。"));
+    } else if (qr.width() > 440) {
+        qr = qr.scaledToWidth(440, Qt::SmoothTransformation);
+    }
+
+    M3::Dialog dialog(this);
+    dialog.setMaximumWidth(640);
+    dialog.setTitle(QStringLiteral("分享节点「%1」").arg(profile->name));
+    dialog.setMessage(QStringLiteral(
+        "二维码由当前节点字段实时生成；扫描后可导入同一份配置。"));
+    if (!qr.isNull()) {
+        auto *image = new QLabel(&dialog);
+        image->setObjectName(QStringLiteral("shareQrImage"));
+        image->setPixmap(QPixmap::fromImage(qr));
+        image->setAlignment(Qt::AlignCenter);
+        dialog.addContent(image);
+    }
+
+    auto *link = new QLineEdit(&dialog);
+    link->setObjectName(QStringLiteral("shareQrLink"));
+    link->setReadOnly(true);
+    link->setText(uri);
+    link->setCursorPosition(0);
+    dialog.addContent(link);
+
+    dialog.addValidatedAction(QStringLiteral("复制链接"), false, false, [this, uri] {
+        QApplication::clipboard()->setText(uri);
+        emit statusMessage(QStringLiteral("分享链接已复制"), 3000);
+        return false;
+    });
+    dialog.addCancelAction(QStringLiteral("关闭"));
+    dialog.exec();
+}
+
 void ProfilesPage::removeSingleProfile(const QString &profileId)
 {
     if (!m_store)
@@ -1227,7 +2479,6 @@ void ProfilesPage::removeSingleProfile(const QString &profileId)
         return;
     const QString name = p->name;
 
-    // 与批量删除同一条 B10 规则：正在连接的那个要先断开。
     const QString connectedName = connectedNameAmong({profileId});
     if (!connectedName.isEmpty()) {
         const bool ok = confirmDisconnectAndDelete(connectedName, 1);
@@ -1236,11 +2487,10 @@ void ProfilesPage::removeSingleProfile(const QString &profileId)
         requestDisconnectForDelete(
             QStringLiteral("正在连接的节点「%1」被删除，已自动断开").arg(name));
     } else {
-        const auto answer = QMessageBox::question(
-            this, QStringLiteral("删除节点"),
-            QStringLiteral("确定删除节点「%1」？\n\n此操作不可撤销。").arg(name),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer != QMessageBox::Yes)
+        if (!M3::Dialog::confirm(
+                this, QStringLiteral("删除节点"),
+                QStringLiteral("确定删除节点「%1」？\n\n此操作不可撤销。").arg(name),
+                QStringLiteral("删除"), QStringLiteral("取消"), /*destructive=*/true))
             return;
     }
 
@@ -1257,20 +2507,16 @@ void ProfilesPage::refreshSubscription(const QString &subscriptionId)
     if (!m_store)
         return;
     if (subscriptionId == ProfileStore::manualSubscriptionId()) {
-        // 手工节点没有可再拉取的地址：说清楚，不要发一个空 URL 出去。
-        QMessageBox::information(this, QStringLiteral("刷新订阅"),
-                                 QStringLiteral("「手动添加」里的节点没有订阅地址，无法刷新。"));
+        M3::Dialog::information(this, QStringLiteral("刷新订阅"),
+                                QStringLiteral("「手动添加」里的节点没有订阅地址，无法刷新。"));
         return;
     }
     const Subscription *sub = m_store->findSubscription(subscriptionId);
     if (!sub || sub->url.trimmed().isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("刷新订阅"),
-                                 QStringLiteral("这个订阅没有保存地址，无法刷新。"));
+        M3::Dialog::information(this, QStringLiteral("刷新订阅"),
+                                QStringLiteral("这个订阅没有保存地址，无法刷新。"));
         return;
     }
-    // 真正的 HTTP 拉取在 MainWindow（它持有 QNetworkAccessManager 与导入链路）。
-    // 页面只表达意图，不自己发网络请求 —— 否则"导入"会出现两条实现，
-    // 一条走流量条/日志/去重，另一条不走。
     emit refreshSubscriptionRequested(subscriptionId);
 }
 
@@ -1285,8 +2531,6 @@ void ProfilesPage::removeSubscriptionWithConfirm(const QString &subscriptionId)
                                   : (sub ? sub->name : QStringLiteral("未归属节点"));
     const int nodeCount = m_store->profilesOf(subscriptionId).size();
 
-    // 二次确认必须把**连带影响**写清楚：用户点"删除订阅"时以为只删一条记录，
-    // 结果 N 个节点一起消失 —— 这类"范围超出预期"的删除是最容易引发投诉的操作。
     QString detail;
     if (isManual)
         detail = QStringLiteral("将删除「%1」里的全部 %2 个节点（这些节点没有订阅地址，"
@@ -1299,16 +2543,14 @@ void ProfilesPage::removeSubscriptionWithConfirm(const QString &subscriptionId)
                           sub ? QStringLiteral("（%1）").arg(sub->displayUrl()) : QString(),
                           QString::number(nodeCount));
 
-    // B10：整组删除同样要处理"组里有节点正在连接"。
     const QString connectedName = connectedNameInSubscription(subscriptionId);
     if (!connectedName.isEmpty())
         detail += QStringLiteral("\n\n⚠️「%1」正在连接，删除将断开连接。").arg(connectedName);
 
-    const auto answer = QMessageBox::question(
-        this, QStringLiteral("删除订阅"),
-        QStringLiteral("确定删除吗？\n\n%1").arg(detail),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes)
+    if (!M3::Dialog::confirm(this, QStringLiteral("删除订阅"),
+                             QStringLiteral("确定删除吗？\n\n%1").arg(detail),
+                             QStringLiteral("删除"), QStringLiteral("取消"),
+                             /*destructive=*/true))
         return;
 
     if (!connectedName.isEmpty())
@@ -1316,9 +2558,6 @@ void ProfilesPage::removeSubscriptionWithConfirm(const QString &subscriptionId)
             QStringLiteral("订阅「%1」被删除，其中正在连接的节点「%2」已自动断开")
                 .arg(name, connectedName));
 
-    // removeSubscription 是**级联**删除（订阅记录 + 名下全部节点），
-    // 不要在这里再补一次 removeProfiles —— 双重删除会多发一次 changed()，
-    // 也会在 store 内部计数上留下不一致的可能。
     const bool removed = m_store->removeSubscription(subscriptionId);
     if (!removed) {
         emit statusMessage(QStringLiteral("没有删除任何内容"), 3000);
@@ -1339,37 +2578,92 @@ void ProfilesPage::renameSubscription(const QString &subscriptionId)
     const Subscription *found = m_store->findSubscription(subscriptionId);
     if (!found)
         return;
-    // 先拷一份：findSubscription 返回的是 store 内部 QVector 元素的指针，
-    // 后面 upsertSubscription() 会改这个 vector（指针立刻失效）。
     Subscription sub = *found;
 
-    bool accepted = false;
-    const QString name = QInputDialog::getText(
-        this, QStringLiteral("重命名订阅"), QStringLiteral("订阅名称（最多 %1 个字符）：")
-                                                .arg(kMaxSubscriptionNameLength),
-        QLineEdit::Normal, sub.name, &accepted);
-    if (!accepted)
-        return;
-    const QString trimmed = name.trimmed();
-    if (trimmed.isEmpty()) {
-        QMessageBox::warning(this, QStringLiteral("重命名订阅"),
-                             QStringLiteral("名称不能为空。"));
-        return;
-    }
-    if (trimmed == sub.name)
-        return;
+    M3::Dialog dialog(this);
+    dialog.setTitle(QStringLiteral("编辑订阅"));
+    dialog.setMessage(QStringLiteral(
+        "可修改名称、订阅地址与自动更新间隔。地址变更后建议手动刷新一次。"));
+    dialog.setMaximumWidth(640);
 
-    sub.name = trimmed;
-    if (sub.name.size() > kMaxSubscriptionNameLength)
-        sub.name.truncate(kMaxSubscriptionNameLength);   // 与 Schema maxLength: 40 对齐
+    auto *content = new QWidget(&dialog);
+    auto *contentLayout = new QVBoxLayout(content);
+    contentLayout->setContentsMargins(0, 0, 0, 0);
+    contentLayout->setSpacing(10);
+    auto addRow = [&contentLayout, &content](const QString &label, QWidget *field) {
+        auto *row = new QWidget(content);
+        auto *layout = new QHBoxLayout(row);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(10);
+        auto *text = new QLabel(label, row);
+        text->setFixedWidth(96);
+        text->setStyleSheet(QStringLiteral("color:%1;background:transparent;")
+                                .arg(Theme::palette().onSurfaceVariant.name()));
+        layout->addWidget(text);
+        layout->addWidget(field, 1);
+        contentLayout->addWidget(row);
+    };
 
-    // sub.id 非空 → upsertSubscription 走"按 id 更新"分支，只改这条记录；
-    // 不会因为有同名/同 URL 的另一条订阅而串台。
-    if (!m_store->upsertSubscription(sub)) {
-        emit statusMessage(QStringLiteral("重命名失败（订阅数上限？）"), 5000);
-        return;
-    }
-    persist();
-    rebuild();
-    emit logMessage(QStringLiteral("订阅已重命名：%1").arg(sub.name));
+    auto *nameEdit = new QLineEdit(content);
+    nameEdit->setText(sub.name);
+    nameEdit->setObjectName(QStringLiteral("subscriptionNameField"));
+    addRow(QStringLiteral("名称"), nameEdit);
+
+    auto *urlEdit = new QLineEdit(content);
+    urlEdit->setText(sub.url);
+    urlEdit->setObjectName(QStringLiteral("subscriptionUrlField"));
+    urlEdit->setPlaceholderText(QStringLiteral("https://…"));
+    addRow(QStringLiteral("订阅地址"), urlEdit);
+
+    auto *interval = new M3::Dropdown(content);
+    interval->setObjectName(QStringLiteral("subscriptionIntervalDropdown"));
+    interval->addItem(QStringLiteral("关闭自动更新"));
+    interval->addItem(QStringLiteral("每 12 小时"));
+    interval->addItem(QStringLiteral("每 24 小时"));
+    interval->addItem(QStringLiteral("启动时更新"));
+    const int hours = sub.userInfo.updateIntervalHours;
+    interval->setCurrentIndex(hours == -1 ? 3 : (hours == 12 ? 1 : (hours == 24 ? 2 : 0)));
+    addRow(QStringLiteral("自动更新"), interval);
+
+    dialog.addContent(content);
+    dialog.addValidatedAction(QStringLiteral("保存"), true, false,
+                              [this, &dialog, &sub, nameEdit, urlEdit, interval] {
+        const QString name = nameEdit->text().trimmed();
+        if (name.isEmpty()) {
+            dialog.setMessage(QStringLiteral("订阅名称不能为空。"));
+            return false;
+        }
+        if (name.size() > kMaxSubscriptionNameLength) {
+            dialog.setMessage(QStringLiteral("订阅名称不能超过 %1 个字符。")
+                                  .arg(kMaxSubscriptionNameLength));
+            return false;
+        }
+        const QString urlText = urlEdit->text().trimmed();
+        const QUrl url(urlText);
+        if (!url.isValid()
+            || (url.scheme() != QLatin1String("http")
+                && url.scheme() != QLatin1String("https"))) {
+            dialog.setMessage(QStringLiteral("订阅地址必须是 http/https URL。"));
+            return false;
+        }
+        sub.name = name;
+        sub.url = urlText;
+        switch (interval->currentIndex()) {
+        case 1: sub.userInfo.updateIntervalHours = 12; break;
+        case 2: sub.userInfo.updateIntervalHours = 24; break;
+        case 3: sub.userInfo.updateIntervalHours = -1; break;
+        default: sub.userInfo.updateIntervalHours = 0; break;
+        }
+        if (!m_store->upsertSubscription(sub)) {
+            emit statusMessage(QStringLiteral("订阅保存失败（可能达到数量上限）"), 5000);
+            return false;
+        }
+        persist();
+        rebuild();
+        emit logMessage(QStringLiteral("订阅已更新：%1").arg(sub.name));
+        emit statusMessage(QStringLiteral("订阅设置已保存"), 3000);
+        return true;
+    });
+    dialog.addCancelAction();
+    dialog.exec();
 }

@@ -1,17 +1,3 @@
-//
-// test_connection_controller.cpp —— ConnectionController（T12）的契约测试
-//
-// 断言的都是 SPEC 明确点名的"用户能感知到"的行为：
-//   ① 幂等：连接中重复点连接 → XE-CONN-BUSY-031，且**不起第二个进程、不重写配置**
-//   ② 无内核路径 → XE-CORE-NOPATH-020，且**没有拉起任何进程**
-//   ③ 不支持协议的节点 → XE-CONN-NODE-DISABLED-033，且**不写配置**
-//   ④ 配置备份：第二次连接后 config.json.bak 存在且内容 == 第一次的 config
-//   ⑤ 断开两次 → 最终 Disconnected，**不产生第二条 Failed**
-//   ⑥ 全流程：Connecting → Connected → Disconnecting → Disconnected（用假内核）
-//
-// 用 tests/fixtures/fake_core_*.sh 当内核：单测要快（真内核每条要 ~50ms 起停），
-// 且本类要验的是"编排顺序对不对""错误码分得对不对"，不是内核本身的能力。
-//
 
 #include "ConnectionController.h"
 
@@ -35,7 +21,6 @@
 
 namespace {
 
-// 每个用例独立的数据根：绝不碰真实的 ~/.local/share/Xraya
 class ScopedDataRoot
 {
 public:
@@ -63,7 +48,6 @@ QString fixtureScript(const QString &name)
     return XrayaTestSupport::sourceDir() + QStringLiteral("/tests/fixtures/") + name;
 }
 
-// 一个合法的 trojan 节点（tls + tcp），生成的配置必然能过真内核 -test。
 Profile trojanProfile(const QString &id = QStringLiteral("11111111-2222-3333-4444-555555555555"))
 {
     Profile p;
@@ -81,7 +65,6 @@ Profile trojanProfile(const QString &id = QStringLiteral("11111111-2222-3333-444
     return p;
 }
 
-// 内核不支持的协议（tuic）：必须落库、可见，但禁止连接
 Profile tuicProfile()
 {
     Profile p;
@@ -111,7 +94,6 @@ private slots:
         QFile::remove(Paths::lockFile());
     }
 
-    // ① 无内核路径 → XE-CORE-NOPATH-020，且不拉起进程
     void missingCorePathIsRejected()
     {
         ScopedDataRoot root;
@@ -119,7 +101,7 @@ private slots:
 
         Settings &s = Settings::instance();
         s.resetToDefaults();
-        s.setCorePath(QString());  // 明确置空
+        s.setCorePath(QString());
 
         ConnectionController controller;
         QSignalSpy errorSpy(&controller, &ConnectionController::errorOccurred);
@@ -132,7 +114,6 @@ private slots:
         QVERIFY2(!QFile::exists(Paths::configFile()), "被拒绝时不得写 config.json");
     }
 
-    // ② 内核不支持的协议 → XE-CONN-NODE-DISABLED-033，且不写配置
     void unsupportedProtocolIsRejected()
     {
         ScopedDataRoot root;
@@ -152,7 +133,6 @@ private slots:
                  "tuic 节点不得写 config（灰显禁用的兜底）");
     }
 
-    // ③ 空 Profile（节点已被删除）→ XE-CONN-NODE-GONE-032
     void deletedProfileIsRejected()
     {
         ScopedDataRoot root;
@@ -170,7 +150,6 @@ private slots:
         QCOMPARE(errorSpy.at(0).at(1).toString(), QStringLiteral("XE-CONN-NODE-GONE-032"));
     }
 
-    // ④ 完整流程：Connecting → Connected，配置落盘，断开回到 Disconnected
     void successfulConnectWritesConfigAndReachesConnected()
     {
         ScopedDataRoot root;
@@ -188,32 +167,33 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(controller.state(), ConnectionController::State::Connected, 20000);
         QCOMPARE(errorSpy.count(), 0);
 
-        // 配置必须落盘
         QVERIFY2(QFile::exists(Paths::configFile()), "连接成功后 config.json 必须存在");
 
-        // 配置内容是合法的 JSON，且 outbounds[0] 是 trojan
         const QByteArray raw = XrayaTestSupport::readAll(Paths::configFile());
         QJsonParseError err{};
         const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
         QCOMPARE(err.error, QJsonParseError::NoError);
         const QJsonArray outbounds = doc.object().value(QStringLiteral("outbounds")).toArray();
-        QCOMPARE(outbounds.size(), 1);
+        QCOMPARE(outbounds.size(), 3);   // proxy + direct + block
         QCOMPARE(outbounds.first().toObject().value(QStringLiteral("protocol")).toString(),
                  QStringLiteral("trojan"));
+        QCOMPARE(outbounds.first().toObject().value(QStringLiteral("tag")).toString(),
+                 QStringLiteral("proxy"));
+        QCOMPARE(outbounds.at(1).toObject().value(QStringLiteral("protocol")).toString(),
+                 QStringLiteral("freedom"));
+        QCOMPARE(outbounds.at(2).toObject().value(QStringLiteral("protocol")).toString(),
+                 QStringLiteral("blackhole"));
 
-        // 权限必须是 0600（配置里有节点密码）
         const QFile::Permissions perms = QFileInfo(Paths::configFile()).permissions();
         QVERIFY2((perms & (QFileDevice::ReadGroup | QFileDevice::ReadOther)) == 0,
                  "config.json 不应对同组/其它用户可读（含凭据）");
 
-        // 断开 → Disconnected
         controller.disconnect();
         QTRY_COMPARE_WITH_TIMEOUT(controller.state(), ConnectionController::State::Disconnected,
                                   10000);
         QVERIFY2(!QFile::exists(Paths::corePidFile()), "断开后不得残留 pid 文件");
     }
 
-    // ⑤ 连接中重复 connect → XE-CONN-BUSY-031，且配置只被写一次
     void repeatedConnectIsBusyAndDoesNotRewriteConfig()
     {
         ScopedDataRoot root;
@@ -230,12 +210,11 @@ private slots:
 
         const QDateTime firstMtime = QFileInfo(Paths::configFile()).lastModified();
 
-        // 已连接状态下再点一次连接
         controller.connect(trojanProfile(), s);
 
         QCOMPARE(errorSpy.count(), 1);
         QCOMPARE(errorSpy.at(0).at(1).toString(), QStringLiteral("XE-CONN-BUSY-031"));
-        QCOMPARE(controller.state(), ConnectionController::State::Connected);  // 状态不受影响
+        QCOMPARE(controller.state(), ConnectionController::State::Connected);
         QCOMPARE(QFileInfo(Paths::configFile()).lastModified(), firstMtime);
 
         controller.disconnect();
@@ -243,7 +222,6 @@ private slots:
                                   10000);
     }
 
-    // ⑥ 断开两次：最终 Disconnected，且**不产生第二条 Failed**
     void doubleDisconnectIsIdempotent()
     {
         ScopedDataRoot root;
@@ -264,14 +242,13 @@ private slots:
                                   10000);
 
         const int stateCountAfterFirst = stateSpy.count();
-        controller.disconnect();  // 第二次
+        controller.disconnect();
 
         QCOMPARE(controller.state(), ConnectionController::State::Disconnected);
         QCOMPARE(errorSpy.count(), 0);
-        QCOMPARE(stateSpy.count(), stateCountAfterFirst);  // 状态不再变化
+        QCOMPARE(stateSpy.count(), stateCountAfterFirst);
     }
 
-    // ⑦ 配置备份：第二次连接后 .bak 存在，且内容 == 第一次的配置（SPEC B8）
     void secondConnectBacksUpPreviousConfig()
     {
         ScopedDataRoot root;
@@ -284,7 +261,6 @@ private slots:
 
         ConnectionController controller;
 
-        // 第一次：trojan 节点
         controller.connect(trojanProfile(), s);
         QTRY_COMPARE_WITH_TIMEOUT(controller.state(), ConnectionController::State::Connected, 20000);
         const QByteArray firstConfig = XrayaTestSupport::readAll(Paths::configFile());
@@ -294,16 +270,14 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(controller.state(), ConnectionController::State::Disconnected,
                                   10000);
 
-        // 第二次：另一个节点（vless），走同一配置路径
         Profile second = trojanProfile(QStringLiteral("99999999-8888-7777-6666-555555555555"));
         second.protocol = Protocol::Vless;
         second.credentialId = QStringLiteral("39801d26-0556-455e-bd13-e0e03e96fb4e");
         controller.connect(second, s);
         QTRY_COMPARE_WITH_TIMEOUT(controller.state(), ConnectionController::State::Connected, 20000);
 
-        // .bak 存在且内容 == 第一次的配置
         QVERIFY2(QFile::exists(Paths::configBackupFile()),
-                 "第二次连接前必须把旧 config.json 备份成 .bak（SPEC B8）");
+                 "第二次连接前必须把旧 config.json 备份成 .bak");
         const QByteArray backup = XrayaTestSupport::readAll(Paths::configBackupFile());
         QCOMPARE(QJsonDocument::fromJson(backup),
                  QJsonDocument::fromJson(firstConfig));
@@ -313,7 +287,6 @@ private slots:
                                   10000);
     }
 
-    // ⑧ 内核 -test 失败 → Failed + 码来自 XrayProcess（不是被吞掉）
     void coreTestFailurePropagatesToFailed()
     {
         ScopedDataRoot root;
@@ -330,11 +303,9 @@ private slots:
 
         QCOMPARE(errorSpy.count(), 1);
         QCOMPARE(errorSpy.at(0).at(1).toString(), QStringLiteral("XE-CORE-START-023"));
-        // 配置已经写好了（写盘在 -test 之前），失败后保留供用户排查（§5.7 第 4 条）
         QVERIFY2(QFile::exists(Paths::configFile()), "校验失败时保留 config 供排查");
     }
 
-    // ⑨ shutdownForExit：无论处于什么状态，返回后都不得残留 pid 文件
     void shutdownForExitLeavesNoResidue()
     {
         ScopedDataRoot root;
@@ -353,7 +324,6 @@ private slots:
         QVERIFY2(!QFile::exists(Paths::lockFile()), "退出后必须释放单实例锁");
     }
 
-    // ⑩ 本地端口被占用 → 自动换端口，并通知 UI 实际端口（SPEC §配置生成规则 1）
     void occupiedPortIsReplacedAndReported()
     {
         ScopedDataRoot root;
@@ -365,7 +335,6 @@ private slots:
         s.setSocksPort(baseSocks);
         s.setHttpPort(22809);
 
-        // 占住 baseSocks，逼它换成 baseSocks+1
         QTcpServer blocker;
         QVERIFY2(blocker.listen(QHostAddress::LocalHost, static_cast<quint16>(baseSocks)),
                  "测试前提：能占住起始端口");

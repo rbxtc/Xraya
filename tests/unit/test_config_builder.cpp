@@ -1,33 +1,6 @@
-//
-// test_config_builder.cpp —— 配置生成（ConfigBuilder）的契约测试（TDD 先写红）
-//
-// ============================================================================
-// 本文件在实现者交付以下头文件之前**无法编译**，这是预期的 TDD 红状态：
-//
-//     src/core/Profile.h          —— Profile / Protocol / Transport / Security
-//     src/xray/ConfigBuilder.h    —— BuildOptions / BuildResult
-//                                    ConfigBuilder::build / pickLocalPort / pickPortPair
-//
-// 接口权威定义见 team/<run>/CONTRACT.md §5.1；各协议骨架见 §5.3。
-// ============================================================================
-//
-// 覆盖映射（对应任务书 ①–④）：
-//   ① 生成的 JSON 能被真实 `xray run -c <file> -test` 通过校验（5 种协议各一份）
-//   ② inbound 固定 socks + http，只监听 127.0.0.1
-//   ③ 配置里绝对不出现 allowInsecure 字段（不是"设为 false"，而是"不存在"）
-//   ④ 日志配置 loglevel 存在且为 warning 或 info
-//   另加：可机判的负向断言（不可支持协议必须拒绝、端口探测失败返回 -1、
-//         config 里不得出现 nodes 的非法值）
-//
-// 关于 `xray -test` 的真实行为（2026-11-28 在本机 Xray 26.11.9 实测）：
-//   · 校验结果全部写到 **stdout**（不是 stderr），stderr 为空；
-//   · 成功：退出码 0，stdout 含 "Configuration OK."；
-//   · 失败：退出码 23，stdout 含 "Failed to start: ..."；
-//   因此断言一律以**退出码**为准，文本仅作诊断输出，避免把日志格式当成契约。
-//
 
-#include "Profile.h"          // 期望：src/core/Profile.h
-#include "ConfigBuilder.h"    // 期望：src/xray/ConfigBuilder.h
+#include "Profile.h"
+#include "ConfigBuilder.h"
 
 #include "test_registry.h"
 #include "test_support.h"
@@ -51,8 +24,6 @@ using XrayaTestSupport::collectJsonValues;
 using XrayaTestSupport::jsonContainsKey;
 using XrayaTestSupport::xrayBinary;
 
-// 构造一个已解析完成的节点（模拟 UriParser 的产物）。
-// 直接手工建，避免测试之间通过解析器互相耦合：配置生成器的契约只依赖 Profile 字段。
 Profile makeProfile(Protocol protocol)
 {
     Profile p;
@@ -78,8 +49,6 @@ Profile makeProfile(Protocol protocol)
         p.security = Security::Reality;
         p.sni = QStringLiteral("www.microsoft.com");
         p.fingerprint = QStringLiteral("chrome");
-        // 32 字节 base64url 的公钥：由 `xray x25519` 生成，
-        // 长度/格式不对时 xray -test 会报 invalid "password"，故必须是真公钥形态
         p.publicKey = QStringLiteral("62WDNne41QIy9NtGzCsy9we4CXTeiHWvzwgZYSF59hk");
         p.shortId = QStringLiteral("ab12");
         p.spiderX = QStringLiteral("/");
@@ -117,8 +86,6 @@ BuildOptions makeOptions()
     return opt;
 }
 
-// 把 config 写到临时目录，跑真实 `xray run -c <file> -test`。
-// 返回 true 表示通过校验；detail 里带 stdout 便于诊断。
 bool runXrayTest(const QJsonObject &config, QString *detail)
 {
     QTemporaryDir dir;
@@ -132,7 +99,6 @@ bool runXrayTest(const QJsonObject &config, QString *detail)
         *detail = QStringLiteral("无法写入临时 config.json");
         return false;
     }
-    // 2 空格缩进：与 SPEC §配置生成规则 的落盘口径一致
     f.write(QJsonDocument(config).toJson(QJsonDocument::Indented));
     f.close();
 
@@ -153,12 +119,9 @@ bool runXrayTest(const QJsonObject &config, QString *detail)
 
     const QString out = QString::fromUtf8(proc.readAll());
     *detail = out;
-    // 只认退出码：成功 0；失败 23。
-    // 文本里的 "Configuration OK." / "Failed to start" 仅用于人读诊断。
     return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
 }
 
-// 断言"整份配置里不存在某个键"（递归），并在失败时打印命中路径便于定位
 #define ASSERT_KEY_ABSENT(config, keyName)                                             \
     do {                                                                               \
         QVERIFY2(!jsonContainsKey(QJsonValue(config), QStringLiteral(keyName)),         \
@@ -169,9 +132,6 @@ bool runXrayTest(const QJsonObject &config, QString *detail)
 
 } // namespace
 
-// ============================================================================
-// ① 生成的 JSON 能被 `xray run -c <file> -test` 通过校验
-// ============================================================================
 class XrayConfigValidationTest : public QObject
 {
     Q_OBJECT
@@ -179,7 +139,6 @@ class XrayConfigValidationTest : public QObject
 private slots:
     void initTestCase()
     {
-        // 硬编码路径不存在时，整组跳过 —— 明确标"未验证"，绝不假通过
         if (!QFileInfo::exists(xrayBinary())) {
             QSKIP("环境里没有 /usr/bin/xray，跳过真实内核校验（这是未验证，不是通过）");
         }
@@ -195,7 +154,6 @@ private slots:
         QTest::newRow("hysteria2") << static_cast<int>(Protocol::Hysteria2);
     }
 
-    // ①-1 五种协议各生成一份，逐份跑真实 xray -test
     void parsesVmessConfig()
     {
         QFETCH(int, protocol);
@@ -211,8 +169,6 @@ private slots:
                                         .arg(detail)));
     }
 
-    // ①-2 hysteria2 必须映射成 {"protocol":"hysteria"} + settings.version=2
-    //      少任何一个（protocol/network/version/auth 四处）内核都会报 unknown config id
     void hysteria2MapsToHysteriaProtocol()
     {
         const auto p = makeProfile(Protocol::Hysteria2);
@@ -237,11 +193,10 @@ private slots:
         QCOMPARE(hy.value(QStringLiteral("auth")).toString(), QStringLiteral("pass"));
     }
 
-    // ①-3 vmess 的 alterId 必须恒为 0（新版 Xray 已废弃 AEAD 之外的加密）
     void vmessAlterIdIsAlwaysZero()
     {
         Profile p = makeProfile(Protocol::Vmess);
-        p.alterId = 64; // 老节点常见的值
+        p.alterId = 64;
 
         const auto result = ConfigBuilder::build(p, makeOptions());
         QVERIFY2(result.ok, qPrintable(result.errorCode));
@@ -257,7 +212,6 @@ private slots:
         QCOMPARE(users.first().toObject().value(QStringLiteral("alterId")).toInt(), 0);
     }
 
-    // ①-4 vless 的 encryption 恒为 "none"（Xray 必填项，缺了直接 -test 失败）
     void vlessEncryptionIsAlwaysNone()
     {
         const auto p = makeProfile(Protocol::Vless);
@@ -274,7 +228,6 @@ private slots:
                  QStringLiteral("none"));
     }
 
-    // ①-5 shadowsocks 不得带 streamSettings（§5.3：ss 没有传输层配置）
     void shadowsocksHasNoStreamSettings()
     {
         const auto p = makeProfile(Protocol::Shadowsocks);
@@ -291,7 +244,6 @@ private slots:
                  QStringLiteral("aes-256-gcm"));
     }
 
-    // ①-6 负向：内核不支持的协议必须被拒绝生成，且给 PROTO-010
     void unsupportedProtocolIsRejected()
     {
         const auto p = makeProfile(Protocol::Tuic);
@@ -301,7 +253,6 @@ private slots:
         QVERIFY2(result.config.isEmpty(), "失败时不得返回半成品配置");
     }
 
-    // ①-7 负向：server 为空时不得生成配置（防止生成必然起不来的文件）
     void emptyServerIsRejected()
     {
         Profile p = makeProfile(Protocol::Trojan);
@@ -310,7 +261,6 @@ private slots:
         QVERIFY2(!result.ok, "server 为空必须拒绝生成");
     }
 
-    // ①-8 负向：端口越界的节点不得生成配置
     void outOfRangePortIsRejected()
     {
         Profile p = makeProfile(Protocol::Trojan);
@@ -320,9 +270,6 @@ private slots:
     }
 };
 
-// ============================================================================
-// ② inbound 固定为 socks + http，只监听 127.0.0.1
-// ============================================================================
 class InboundContractTest : public QObject
 {
     Q_OBJECT
@@ -338,7 +285,6 @@ private slots:
         QTest::newRow("hysteria2") << static_cast<int>(Protocol::Hysteria2);
     }
 
-    // ②-1 每条 inbound 都必须 listen 127.0.0.1（严禁 0.0.0.0，否则等于给局域网开代理）
     void inboundIsSocksAndHttpOnLocalhost()
     {
         QFETCH(int, protocol);
@@ -354,7 +300,6 @@ private slots:
             const QJsonObject in = v.toObject();
             protocols << in.value(QStringLiteral("protocol")).toString();
             QCOMPARE(in.value(QStringLiteral("listen")).toString(), QStringLiteral("127.0.0.1"));
-            // 负向：绝不能出现 0.0.0.0 或空 listen（空 = 监听全部网卡）
             QVERIFY2(in.value(QStringLiteral("listen")).toString()
                          != QStringLiteral("0.0.0.0"),
                      "inbound 不得绑 0.0.0.0");
@@ -363,7 +308,6 @@ private slots:
         QVERIFY2(protocols.contains(QStringLiteral("http")), "必须有一条 http inbound");
     }
 
-    // ②-2 端口必须来自 BuildOptions（注入固定端口，方便单测）
     void inboundPortsComeFromOptions()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -389,7 +333,6 @@ private slots:
         QCOMPARE(httpPort, 20809);
     }
 
-    // ②-3 负向：BuildOptions 里出现越界端口时不得静默生成
     void outOfRangeInboundPortIsRejected()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -399,7 +342,6 @@ private slots:
         QVERIFY2(!result.ok, "socksPort=0 必须拒绝生成");
     }
 
-    // ②-4 pickLocalPort 成功时返回一个真实可用的端口
     void pickLocalPortReturnsUsablePort()
     {
         const int port = ConfigBuilder::pickLocalPort(10808);
@@ -408,7 +350,6 @@ private slots:
                  qPrintable(QStringLiteral("探测范围必须是 base..base+19，实际 %1").arg(port)));
     }
 
-    // ②-5 pickPortPair 必须给出两个不同端口
     void pickPortPairReturnsTwoDistinctPorts()
     {
         int socksPort = 0;
@@ -422,9 +363,6 @@ private slots:
     }
 };
 
-// ============================================================================
-// ③ 配置里不得出现 allowInsecure 字段
-// ============================================================================
 class AllowInsecureAbsenceTest : public QObject
 {
     Q_OBJECT
@@ -440,8 +378,6 @@ private slots:
         QTest::newRow("hysteria2") << static_cast<int>(Protocol::Hysteria2);
     }
 
-    // ③-1 递归断言：整份配置里不存在 allowInsecure 键。
-    //      注意是"不存在"，不是"等于 false" —— Xray 26.x 连 false 都拒绝，见文件头说明。
     void allowInsecureAbsent()
     {
         QFETCH(int, protocol);
@@ -455,14 +391,10 @@ private slots:
         ASSERT_KEY_ABSENT(result.config, "skip-cert-verify");
         ASSERT_KEY_ABSENT(result.config, "skip_cert_verify");
         ASSERT_KEY_ABSENT(result.config, "verify_cert");
-        // 迁移后的替代字段本轮也不实现（第一版不做跳过证书校验）
         ASSERT_KEY_ABSENT(result.config, "pinnedPeerCertSha256");
         ASSERT_KEY_ABSENT(result.config, "verifyPeerCertByName");
     }
 
-    // ③-2 负向：即便节点对象上"残留"了 allowInsecure 意图，生成器也不得输出。
-    //      Profile 结构体里已无该字段（§3.1），此项靠 isKernelSupported 之外的方式验证：
-    //      直接断言生成结果里 tlsSettings / realitySettings 的键集合是白名单内的。
     void tlsSettingsKeysAreWhitelisted()
     {
         const auto p = makeProfile(Protocol::Vless);
@@ -474,7 +406,6 @@ private slots:
         const QJsonObject stream = out.value(QStringLiteral("streamSettings")).toObject();
         const QJsonObject reality = stream.value(QStringLiteral("realitySettings")).toObject();
 
-        // realitySettings 只允许这些键（§5.3 骨架）
         const QStringList allowed = {
             QStringLiteral("serverName"), QStringLiteral("fingerprint"),
             QStringLiteral("publicKey"), QStringLiteral("shortId"),
@@ -488,15 +419,11 @@ private slots:
     }
 };
 
-// ============================================================================
-// ④ 日志配置 loglevel 存在且为 warning 或 info
-// ============================================================================
 class LogConfigTest : public QObject
 {
     Q_OBJECT
 
 private slots:
-    // ④-1 log.loglevel 必须存在，取值只允许 warning / info
     void logLevelIsWarningOrInfo()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -512,7 +439,6 @@ private slots:
                  qPrintable(QStringLiteral("loglevel 只允许 warning/info，实际：%1").arg(level)));
     }
 
-    // ④-2 access 必须是 "none"（写 access log 会泄露访问域名，SPEC §配置生成规则 4）
     void accessLogIsDisabled()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -523,17 +449,31 @@ private slots:
         QCOMPARE(log.value(QStringLiteral("access")).toString(), QStringLiteral("none"));
     }
 
-    // ④-3 负向：默认（statsEnabled=false）不得生成 routing（第一版不做分流）
-    void routingIsNotGeneratedByDefault()
+    void routingIsGeneratedForRulesMode()
     {
         const auto p = makeProfile(Protocol::Trojan);
         const auto result = ConfigBuilder::build(p, makeOptions());
         QVERIFY2(result.ok, qPrintable(result.errorCode));
-        QVERIFY2(!result.config.contains(QStringLiteral("routing")),
-                 "默认配置不得包含 routing（第一版不做分流）");
+        const QJsonObject routing =
+            result.config.value(QStringLiteral("routing")).toObject();
+        QVERIFY2(!routing.isEmpty(), "规则分流模式必须生成 routing");
+        const QJsonArray rules = routing.value(QStringLiteral("rules")).toArray();
+        QVERIFY(!rules.isEmpty());
+        bool hasPrivate = false;
+        for (const QJsonValue &value : rules) {
+            const QJsonArray ips = value.toObject().value(QStringLiteral("ip")).toArray();
+            for (const QJsonValue &ip : ips) {
+                if (ip.toString() == QStringLiteral("geoip:private"))
+                    hasPrivate = true;
+            }
+        }
+        QVERIFY2(hasPrivate, "规则分流必须包含 geoip:private → direct");
+        const QJsonArray outbounds =
+            result.config.value(QStringLiteral("outbounds")).toArray();
+        QCOMPARE(outbounds.first().toObject().value(QStringLiteral("tag")).toString(),
+                 QStringLiteral("proxy"));
     }
 
-    // ④-4 负向：统计开关关闭时不得生成 stats / api / policy
     void statsAreNotGeneratedWhenDisabled()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -546,15 +486,11 @@ private slots:
     }
 };
 
-// ============================================================================
-// 凭据可见性（§边界族 可见性）：配置里必然有明文凭据，但只允许出现在 outbounds 内
-// ============================================================================
 class CredentialPlacementTest : public QObject
 {
     Q_OBJECT
 
 private slots:
-    // 凭据只能出现在 outbounds 里；inbounds / log / 其它段不得带上节点凭据
     void credentialsOnlyAppearInOutbounds()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -575,10 +511,285 @@ private slots:
     }
 };
 
+class ProxyRoutingContractTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void socksAndHttpOutbounds()
+    {
+        for (Protocol protocol : {Protocol::Socks, Protocol::Http}) {
+            Profile p = makeProfile(Protocol::Trojan);
+            p.protocol = protocol;
+            p.credentialId = QStringLiteral("user");
+            p.credentialPw = QStringLiteral("pass");
+            const auto result = ConfigBuilder::build(p, makeOptions());
+            QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+            const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                        .toArray()
+                                        .first()
+                                        .toObject();
+            QCOMPARE(out.value(QStringLiteral("tag")).toString(), QStringLiteral("proxy"));
+            QCOMPARE(out.value(QStringLiteral("protocol")).toString(),
+                     protocol == Protocol::Socks ? QStringLiteral("socks")
+                                                 : QStringLiteral("http"));
+            const QJsonObject server = out.value(QStringLiteral("settings"))
+                                           .toObject()
+                                           .value(QStringLiteral("servers"))
+                                           .toArray()
+                                           .first()
+                                           .toObject();
+            QCOMPARE(server.value(QStringLiteral("address")).toString(), p.server);
+            QCOMPARE(server.value(QStringLiteral("port")).toInt(), p.port);
+            QString detail;
+            QVERIFY2(runXrayTest(result.config, &detail),
+                     qPrintable(QStringLiteral("xray -test 未通过：%1").arg(detail)));
+        }
+    }
+
+    void sniffingAndAllowLan()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions lan = makeOptions();
+        lan.allowLan = true;
+        const auto result = ConfigBuilder::build(p, lan);
+        QVERIFY2(result.ok, qPrintable(result.errorCode));
+        const QJsonArray inbounds =
+            result.config.value(QStringLiteral("inbounds")).toArray();
+        QVERIFY(inbounds.size() >= 2);
+        for (const QJsonValue &value : inbounds) {
+            const QJsonObject in = value.toObject();
+            QCOMPARE(in.value(QStringLiteral("listen")).toString(), QStringLiteral("0.0.0.0"));
+            const QJsonObject sniff = in.value(QStringLiteral("sniffing")).toObject();
+            QVERIFY2(sniff.value(QStringLiteral("enabled")).toBool(),
+                     "socks/http inbound 必须开启 sniffing");
+            QCOMPARE(sniff.value(QStringLiteral("routeOnly")).toBool(), true);
+        }
+    }
+
+    void routingModesAndGeo()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions geo = makeOptions();
+        geo.geoAssetsAvailable = true;
+        const auto rulesGeo = ConfigBuilder::build(p, geo);
+        QVERIFY2(rulesGeo.ok, qPrintable(rulesGeo.errorCode));
+        const QJsonArray rules = rulesGeo.config.value(QStringLiteral("routing"))
+                                     .toObject()
+                                     .value(QStringLiteral("rules"))
+                                     .toArray();
+        bool hasGeoSite = false;
+        for (const QJsonValue &value : rules) {
+            const QJsonArray domains =
+                value.toObject().value(QStringLiteral("domain")).toArray();
+            for (const QJsonValue &domain : domains) {
+                if (domain.toString() == QStringLiteral("geosite:cn"))
+                    hasGeoSite = true;
+            }
+        }
+        QVERIFY2(hasGeoSite, "Geo 资源就绪时规则分流应包含 geosite:cn");
+
+        BuildOptions direct = makeOptions();
+        direct.routingMode = 2;
+        const auto directResult = ConfigBuilder::build(p, direct);
+        QVERIFY2(directResult.ok, qPrintable(directResult.errorCode));
+        QCOMPARE(directResult.config.value(QStringLiteral("outbounds"))
+                     .toArray()
+                     .first()
+                     .toObject()
+                     .value(QStringLiteral("tag"))
+                     .toString(),
+                 QStringLiteral("direct"));
+    }
+
+    void customRoutingRules()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        RoutingRule domain;
+        domain.kind = RoutingRuleKind::DomainSuffix;
+        domain.value = QStringLiteral("example.com");
+        domain.target = RoutingRuleTarget::Block;
+        RoutingRule cidr;
+        cidr.kind = RoutingRuleKind::IpCidr;
+        cidr.value = QStringLiteral("10.0.0.0/8");
+        cidr.target = RoutingRuleTarget::Direct;
+        RoutingRule disabled;
+        disabled.kind = RoutingRuleKind::Port;
+        disabled.value = QStringLiteral("443");
+        disabled.enabled = false;
+        opt.customRules = {domain, cidr, disabled};
+
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonArray rules = result.config.value(QStringLiteral("routing"))
+                                     .toObject()
+                                     .value(QStringLiteral("rules"))
+                                     .toArray();
+        QVERIFY(rules.size() >= 3);
+        const QJsonObject first = rules.at(0).toObject();
+        QCOMPARE(first.value(QStringLiteral("outboundTag")).toString(),
+                 QStringLiteral("block"));
+        QCOMPARE(first.value(QStringLiteral("domain")).toArray().first().toString(),
+                 QStringLiteral("domain:example.com"));
+        const QJsonObject second = rules.at(1).toObject();
+        QCOMPARE(second.value(QStringLiteral("outboundTag")).toString(),
+                 QStringLiteral("direct"));
+        QCOMPARE(second.value(QStringLiteral("ip")).toArray().first().toString(),
+                 QStringLiteral("10.0.0.0/8"));
+        for (const QJsonValue &value : rules) {
+            const QJsonObject rule = value.toObject();
+            QVERIFY(rule.value(QStringLiteral("port")).toString() != QStringLiteral("443"));
+        }
+        QCOMPARE(rules.at(2).toObject().value(QStringLiteral("ip")).toArray().first().toString(),
+                 QStringLiteral("geoip:private"));
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail),
+                 qPrintable(QStringLiteral("自定义路由规则未通过 -test：%1").arg(detail)));
+
+        BuildOptions proxyMode = opt;
+        proxyMode.routingMode = 1;
+        const auto proxyResult = ConfigBuilder::build(p, proxyMode);
+        QVERIFY(proxyResult.ok);
+        const QJsonArray proxyRules = proxyResult.config.value(QStringLiteral("routing"))
+                                          .toObject()
+                                          .value(QStringLiteral("rules"))
+                                          .toArray();
+        for (const QJsonValue &value : proxyRules) {
+            QVERIFY(value.toObject().value(QStringLiteral("domain")).toArray().isEmpty());
+        }
+    }
+
+    void allowInsecureOptIn()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        opt.allowInsecure = true;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray()
+                                    .first()
+                                    .toObject();
+        const QJsonObject tls = out.value(QStringLiteral("streamSettings"))
+                                    .toObject()
+                                    .value(QStringLiteral("tlsSettings"))
+                                    .toObject();
+        QVERIFY(!tls.contains(QStringLiteral("allowInsecure")));
+        bool warned = false;
+        for (const QString &warning : result.warnings) {
+            if (warning.contains(QStringLiteral("allowInsecure"))
+                && warning.contains(QStringLiteral("已移除"))) {
+                warned = true;
+            }
+        }
+        QVERIFY2(warned, "allowInsecure 不生效时必须给出明确 warning");
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail),
+                 qPrintable(QStringLiteral("配置未通过 -test：%1").arg(detail)));
+    }
+
+    void dnsAndMux()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        opt.dnsEnabled = true;
+        opt.muxEnabled = true;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode));
+        const QJsonObject dns = result.config.value(QStringLiteral("dns")).toObject();
+        QVERIFY2(!dns.value(QStringLiteral("servers")).toArray().isEmpty(),
+                 "启用安全 DNS 时必须生成 dns.servers");
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray()
+                                    .first()
+                                    .toObject();
+        QVERIFY2(out.value(QStringLiteral("mux")).toObject()
+                     .value(QStringLiteral("enabled"))
+                     .toBool(),
+                 "启用 Mux 时出站必须带 mux.enabled=true");
+    }
+};
+
+class RoutingPageRuleContractTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void adBlockRuleIsInjectedFirst()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        RoutingRule custom;
+        custom.kind = RoutingRuleKind::DomainSuffix;
+        custom.value = QStringLiteral("openai.com");
+        custom.target = RoutingRuleTarget::Proxy;
+        opt.customRules = {custom};
+        opt.adBlockEnabled = true;
+
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonArray rules = result.config.value(QStringLiteral("routing"))
+                                     .toObject()
+                                     .value(QStringLiteral("rules"))
+                                     .toArray();
+        QVERIFY(rules.size() >= 3);
+        const QJsonObject first = rules.at(0).toObject();
+        QCOMPARE(first.value(QStringLiteral("outboundTag")).toString(), QStringLiteral("block"));
+        QCOMPARE(first.value(QStringLiteral("domain")).toArray().first().toString(),
+                 QStringLiteral("geosite:category-ads-all"));
+        QCOMPARE(rules.at(1).toObject().value(QStringLiteral("domain")).toArray().first().toString(),
+                 QStringLiteral("domain:openai.com"));
+    }
+
+    void customOnlyModeSkipsBuiltInBypass()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        opt.routingMode = 3;
+        RoutingRule custom;
+        custom.kind = RoutingRuleKind::DomainKeyword;
+        custom.value = QStringLiteral("example");
+        custom.target = RoutingRuleTarget::Direct;
+        opt.customRules = {custom};
+
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonArray rules = result.config.value(QStringLiteral("routing"))
+                                     .toObject()
+                                     .value(QStringLiteral("rules"))
+                                     .toArray();
+        QCOMPARE(rules.size(), 1);
+        QCOMPARE(rules.at(0).toObject().value(QStringLiteral("domain")).toArray().first().toString(),
+                 QStringLiteral("keyword:example"));
+    }
+
+    void dnsStrategyMapsToDomainStrategy()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        const struct { int value; const char *expected; } cases[] = {
+            {0, "AsIs"}, {1, "IPIfNonMatch"}, {2, "IPOnDemand"},
+        };
+        for (const auto &entry : cases) {
+            BuildOptions opt = makeOptions();
+            opt.dnsStrategy = entry.value;
+            const auto result = ConfigBuilder::build(p, opt);
+            QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+            QCOMPARE(result.config.value(QStringLiteral("routing"))
+                         .toObject()
+                         .value(QStringLiteral("domainStrategy"))
+                         .toString(),
+                     QString::fromLatin1(entry.expected));
+        }
+    }
+};
+
+XRAYA_REGISTER_TEST(RoutingPageRuleContractTest)
 XRAYA_REGISTER_TEST(XrayConfigValidationTest)
 XRAYA_REGISTER_TEST(InboundContractTest)
 XRAYA_REGISTER_TEST(AllowInsecureAbsenceTest)
 XRAYA_REGISTER_TEST(LogConfigTest)
 XRAYA_REGISTER_TEST(CredentialPlacementTest)
+XRAYA_REGISTER_TEST(ProxyRoutingContractTest)
 
 #include "test_config_builder.moc"

@@ -13,4 +13,10 @@ The files were downloaded from the Material Symbols Rounded "24px" set and, for
 icons referenced directly by app.qss (check.svg, dot.svg, chevron-up.svg,
 chevron-down.svg), the natural width/height and fill color were set explicitly.
 
+The M3 Expressive component set additionally uses stroke icons authored for this
+project in the same 24px grid (search, palette, layers, opacity, colorize,
+terminal, lan, globe, database, info, sun, moon, copy, edit) plus the
+check-dark/check-light and dot-dark/dot-light contrast variants. They are
+provided under the same Apache License, Version 2.0.
+
 "Material Symbols" is a trademark of Google LLC.
