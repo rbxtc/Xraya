@@ -1,12 +1,14 @@
 pkgbase = xraya
 	pkgdesc = Xray proxy client GUI with TUN/TPROXY/REDIRECT capture helper
 	pkgver = 0.1.0
-	pkgrel = 6
-	url = https://example.invalid/xraya
+	pkgrel = 7
+	url = https://github.com/rbxtc/Xraya
 	install = xraya.install
 	arch = x86_64
 	arch = aarch64
-	license = custom
+	license = GPL-3.0-only
+	license = Apache-2.0
+	license = OFL-1.1
 	makedepends = cmake
 	makedepends = ninja
 	makedepends = gcc

@@ -94,3 +94,12 @@ Runtime data is stored in the standard XDG locations:
 - `~/.config/Xraya/settings.json`
 
 Set `XRAYA_DATA_DIR` to relocate both data and configuration directories.
+
+## License
+
+Xraya's source code is licensed under the [GNU General Public License,
+version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Bundled third-party assets retain their own terms. See the [icon license](resources/icons/LICENSE.txt)
+and the SIL Open Font License notices for [JetBrains Mono](resources/fonts/OFL-JetBrainsMono.txt)
+and [Noto Sans SC](resources/fonts/OFL-NotoSansSC.txt).

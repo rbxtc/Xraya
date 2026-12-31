@@ -1,11 +1,11 @@
 # Maintainer: Xraya packaging
 pkgname=xraya
 pkgver=0.1.0
-pkgrel=6
+pkgrel=7
 pkgdesc="Xray proxy client GUI with TUN/TPROXY/REDIRECT capture helper"
 arch=('x86_64' 'aarch64')
-url="https://example.invalid/xraya"
-license=('custom')
+url="https://github.com/rbxtc/Xraya"
+license=('GPL-3.0-only' 'Apache-2.0' 'OFL-1.1')
 depends=('qt6-base' 'qt6-svg' 'xray' 'systemd' 'polkit')
 makedepends=('cmake' 'ninja' 'gcc')
 optdepends=(
@@ -26,7 +26,7 @@ prepare() {
 
     mkdir -p "$srcdir/xraya"
     find "$srcdir/xraya" -mindepth 1 -delete
-    cp -a -- "$root/CMakeLists.txt" "$root/src" "$root/helper" "$root/resources" "$srcdir/xraya/"
+    cp -a -- "$root/CMakeLists.txt" "$root/LICENSE" "$root/src" "$root/helper" "$root/resources" "$srcdir/xraya/"
 }
 
 build() {

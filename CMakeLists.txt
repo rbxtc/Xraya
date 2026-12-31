@@ -280,6 +280,15 @@ else()
 endif()
 
 install(TARGETS xraya RUNTIME DESTINATION bin)
+install(FILES LICENSE DESTINATION share/licenses/xraya)
+if(_xraya_icon_files)
+    install(FILES resources/icons/LICENSE.txt DESTINATION share/licenses/xraya
+            RENAME LICENSE-icons.txt)
+endif()
+if(_xraya_font_files)
+    install(FILES resources/fonts/OFL-JetBrainsMono.txt resources/fonts/OFL-NotoSansSC.txt
+            DESTINATION share/licenses/xraya)
+endif()
 
 # ----------------------------------------------------------------------------
 # 4b. Privileged capture helper (xraya-capture-helper).

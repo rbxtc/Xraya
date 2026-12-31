@@ -3,7 +3,7 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
   <vendor>Xraya</vendor>
-  <vendor_url>https://example.invalid/xraya</vendor_url>
+  <vendor_url>https://github.com/rbxtc/Xraya</vendor_url>
 
   <action id="org.xraya.capture.install">
     <description>Install or upgrade the Xraya capture helper</description>
