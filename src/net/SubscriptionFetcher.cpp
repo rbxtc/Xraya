@@ -19,7 +19,10 @@ SubscriptionFetcher::SubscriptionFetcher(QObject *parent)
 {
 }
 
-SubscriptionFetcher::~SubscriptionFetcher() = default;
+SubscriptionFetcher::~SubscriptionFetcher()
+{
+    abort();
+}
 
 bool SubscriptionFetcher::isRunning() const
 {
@@ -29,7 +32,11 @@ bool SubscriptionFetcher::isRunning() const
 void SubscriptionFetcher::fetch(const QUrl &url)
 {
     if (m_reply != nullptr) {
-        abort();
+        QNetworkReply *old = m_reply;
+        m_reply = nullptr;
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
     }
 
     m_buffer.clear();
@@ -79,20 +86,24 @@ void SubscriptionFetcher::abort()
 
 void SubscriptionFetcher::onReadyRead()
 {
-    if (m_reply == nullptr || m_finishing) {
+    auto *reply = qobject_cast<QNetworkReply *>(sender());
+    if (reply == nullptr || reply != m_reply || m_finishing) {
         return;
     }
-    m_buffer.append(m_reply->readAll());
+    m_buffer.append(reply->readAll());
 
     if (m_buffer.size() > kMaxBodyBytes) {
         Result result;
         result.ok = false;
         result.errorCode = kSubSize;
         result.errorDetail = QStringLiteral("订阅内容超过 2 MiB 上限，已中止");
-        result.httpStatus = m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        result.httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         result.finalUrl = m_finalUrl;
         m_finishing = true;
-        m_reply->abort();
+        m_reply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
         finishWith(result);
     }
 }
@@ -103,7 +114,12 @@ void SubscriptionFetcher::onReplyFinished()
     if (reply == nullptr) {
         return;
     }
+    if (reply != m_reply) {
+        reply->deleteLater();
+        return;
+    }
     if (m_finishing) {
+        m_reply = nullptr;
         reply->deleteLater();
         return;
     }
@@ -121,13 +137,14 @@ void SubscriptionFetcher::onReplyFinished()
                 result.errorDetail = QStringLiteral("订阅拉取失败：重定向超过 %1 跳")
                                          .arg(kMaxRedirects);
                 result.httpStatus = status;
-                reply->deleteLater();
                 m_reply = nullptr;
+                reply->deleteLater();
                 finishWith(result);
                 return;
             }
 
             const QUrl next = m_finalUrl.resolved(QUrl(QString::fromUtf8(location)));
+            m_reply = nullptr;
             reply->deleteLater();
 
             QNetworkRequest request(next);

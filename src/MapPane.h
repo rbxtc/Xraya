@@ -22,15 +22,14 @@ public:
     void setOverlayLeftInset(int pixels);
     int overlayLeftInset() const { return m_overlayLeftInset; }
 
+    void setMapOpacity(qreal opacity);
     void setMapVisible(bool visible, bool animate = true);
     bool isMapVisible() const { return m_mapVisible; }
 
     void setExitSummary(const QString &text);
-    void setProxySummary(const QString &text);
 
 signals:
     void exitChipClicked();
-    void proxyChipClicked();
     void zoomInRequested();
     void zoomOutRequested();
     void resetViewRequested();
@@ -40,16 +39,17 @@ protected:
 
 private:
     void layoutChildren();
-    void positionSheet();
+    void updateViewportInsets();
 
     MapView *m_map = nullptr;
     BottomSheet *m_sheet = nullptr;
     QWidget *m_hudLeft = nullptr;
     QWidget *m_hudRight = nullptr;
     M3::PillButton *m_exitChip = nullptr;
-    M3::PillButton *m_proxyChip = nullptr;
     bool m_mapVisible = true;
+    qreal m_mapOpacity = 1.0;
     qreal m_animOpacity = 1.0;
     QVariantAnimation *m_opacityAnim = nullptr;
     int m_overlayLeftInset = 0;
+    bool m_inLayout = false;
 };

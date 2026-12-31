@@ -34,9 +34,9 @@ if(XRAYA_USE_MOLD AND NOT MSVC)
     find_program(MOLD_EXECUTABLE mold)
     if(MOLD_EXECUTABLE)
         add_link_options("-fuse-ld=mold")
-        message(STATUS "Xraya: 使用 mold 链接器 (${MOLD_EXECUTABLE})")
+        message(STATUS "Xraya: using mold linker (${MOLD_EXECUTABLE})")
     else()
-        message(STATUS "Xraya: 未找到 mold，使用默认链接器")
+        message(STATUS "Xraya: mold not found; using the default linker")
     endif()
 endif()
 
@@ -44,9 +44,9 @@ endif()
 find_program(CCACHE_EXECUTABLE ccache)
 if(CCACHE_EXECUTABLE)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_EXECUTABLE}")
-    message(STATUS "Xraya: 使用 ccache (${CCACHE_EXECUTABLE})")
+    message(STATUS "Xraya: using ccache (${CCACHE_EXECUTABLE})")
 else()
-    message(STATUS "Xraya: 未找到 ccache（安装后重新 configure 即自动启用）")
+    message(STATUS "Xraya: ccache not found (reconfigure after installing to enable it)")
 endif()
 
 # Qt6::Test is only linked by the test targets. Qt6::Svg is optional: icons
@@ -54,9 +54,9 @@ endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network Test)
 find_package(Qt6 6.5 QUIET COMPONENTS Svg)
 if(TARGET Qt6::Svg)
-    message(STATUS "Xraya: 使用 Qt6::Svg 渲染 SVG 图标")
+    message(STATUS "Xraya: using Qt6::Svg for SVG icons")
 else()
-    message(STATUS "Xraya: 未找到 Qt6::Svg，SVG 图标将不显示（安装 qt6-svg 后重新 configure）")
+    message(STATUS "Xraya: Qt6::Svg not found; SVG icons will not render (reconfigure after installing qt6-svg)")
 endif()
 
 qt_standard_project_setup()
@@ -82,7 +82,7 @@ list(FILTER XRAYA_SOURCES_NOMAIN EXCLUDE REGEX "/main\\.cpp$")
 
 list(LENGTH XRAYA_SOURCES_NOMAIN _xraya_core_count)
 if(_xraya_core_count EQUAL 0)
-    message(FATAL_ERROR "src/ 下没有收集到任何业务源文件，构建无法继续。")
+    message(FATAL_ERROR "No application source files were found under src/; cannot continue.")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -211,9 +211,9 @@ function(xraya_attach_ui_resources target)
             FILES ${_xraya_icon_files}
         )
         list(LENGTH _xraya_icon_files _xraya_icon_count)
-        message(STATUS "Xraya: 为 ${target} 挂载 ${_xraya_icon_count} 个图标资源")
+        message(STATUS "Xraya: mounted ${_xraya_icon_count} icon resources for ${target}")
     else()
-        message(STATUS "Xraya: resources/icons 尚不存在，${target} 跳过图标资源（UI 产出后自动生效）")
+        message(STATUS "Xraya: resources/icons does not exist; skipping icon resources for ${target}")
     endif()
 
     # Bundled fonts (Noto Sans SC / JetBrains Mono) are compiled into the
@@ -224,9 +224,9 @@ function(xraya_attach_ui_resources target)
             FILES ${_xraya_font_files}
         )
         list(LENGTH _xraya_font_files _xraya_font_count)
-        message(STATUS "Xraya: 为 ${target} 挂载 ${_xraya_font_count} 个字体资源")
+        message(STATUS "Xraya: mounted ${_xraya_font_count} font resources for ${target}")
     else()
-        message(STATUS "Xraya: resources/fonts 尚不存在，${target} 跳过字体资源")
+        message(STATUS "Xraya: resources/fonts does not exist; skipping font resources for ${target}")
     endif()
 endfunction()
 
@@ -271,15 +271,56 @@ if(EXISTS ${XRAYA_GEO_DIR})
             PREFIX "/geo"
             FILES ${_xraya_geo_relative_files}
         )
-        message(STATUS "Xraya: 已挂载地理数据资源 ${XRAYA_GEO_DIR}（共 ${_xraya_geo_relative_files}）")
+        message(STATUS "Xraya: mounted geodata resources from ${XRAYA_GEO_DIR} (${_xraya_geo_relative_files} files)")
     else()
-        message(STATUS "Xraya: resources/geo 存在但没有 json 文件，跳过地理数据资源")
+        message(STATUS "Xraya: resources/geo exists but contains no json files; skipping geodata resources")
     endif()
 else()
-    message(STATUS "Xraya: resources/geo 尚不存在，跳过地理数据资源（创建后自动生效）")
+    message(STATUS "Xraya: resources/geo does not exist; skipping geodata resources")
 endif()
 
 install(TARGETS xraya RUNTIME DESTINATION bin)
+
+# ----------------------------------------------------------------------------
+# 4b. Privileged capture helper (xraya-capture-helper).
+#
+# The helper lives in helper/ on purpose: src/*.cpp is collected with
+# GLOB_RECURSE, so putting its main() below src/ would clash with src/main.cpp
+# and break xraya_core. It links xraya_core for the pure rule generators
+# (CaptureRules / CaptureIpc) so that the GUI and the root daemon can never
+# drift apart. Installation of the binary itself is done by
+# scripts/install-capture-helper.sh; `cmake --install` only stages it.
+# ----------------------------------------------------------------------------
+set(XRAYA_HELPER_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/Helper.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/Helper.h
+)
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/helper/main.cpp)
+    qt_add_executable(xraya_capture_helper ${XRAYA_HELPER_SOURCES})
+
+    target_include_directories(xraya_capture_helper PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/helper
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+
+    target_link_libraries(xraya_capture_helper PRIVATE
+        ${XRAYA_CORE_LINK}
+        Qt6::Network
+        xraya_warnings
+    )
+
+    set_target_properties(xraya_capture_helper PROPERTIES
+        OUTPUT_NAME "xraya-capture-helper"
+    )
+
+    install(TARGETS xraya_capture_helper RUNTIME DESTINATION libexec)
+
+    message(STATUS "Xraya: registered privileged helper target xraya_capture_helper (helper/)")
+else()
+    message(STATUS "Xraya: helper/main.cpp not found; skipping xraya_capture_helper target")
+endif()
 
 # ----------------------------------------------------------------------------
 # 5. Unit-test target xraya_tests.
@@ -315,10 +356,13 @@ file(GLOB_RECURSE _xraya_src_headers CONFIGURE_DEPENDS
 file(GLOB_RECURSE _xraya_test_headers CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.h
 )
+file(GLOB_RECURSE _xraya_helper_headers CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/helper/*.h
+)
 
 # Collect known header names; test includes use bare file names.
 set(_xraya_known_headers "")
-foreach(_hdr IN LISTS _xraya_src_headers _xraya_test_headers)
+foreach(_hdr IN LISTS _xraya_src_headers _xraya_test_headers _xraya_helper_headers)
     get_filename_component(_hdr_name "${_hdr}" NAME)
     list(APPEND _xraya_known_headers "${_hdr_name}")
 endforeach()
@@ -342,10 +386,10 @@ if(XRAYA_TEST_SOURCES)
         list(SORT _xraya_missing_headers)
         list(LENGTH _xraya_missing_headers _missing_count)
         message(STATUS
-            "Xraya: 测试依赖 ${_missing_count} 个尚不存在的业务头文件，"
-            "xraya_tests 暂不进入默认构建（先保证 xraya 可构建）：\n"
+            "Xraya: tests depend on ${_missing_count} missing application headers; "
+            "xraya_tests is excluded from the default build:\n"
             "         ${_xraya_missing_headers}\n"
-            "         这些头的模块落盘后，重新构建会自动重新配置并恢复测试目标。")
+            "         Rebuilding will reconfigure and restore the test target once those headers exist.")
     endif()
 endif()
 
@@ -372,6 +416,19 @@ if(XRAYA_TEST_SOURCES)
         xraya_warnings
     )
 
+    # Helper lifecycle tests are linked into the unit executable. Capture
+    # smoke cases create private network namespaces before running real rules.
+    # Run the suite inside the documented mount and network isolation wrapper.
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/helper/Helper.cpp)
+        target_sources(xraya_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/helper/Helper.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/helper/Helper.h
+        )
+        target_include_directories(xraya_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/helper
+        )
+    endif()
+
     # Locate tests/data fixtures without relying on the process working directory.
     target_compile_definitions(xraya_tests PRIVATE
         XRAYA_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -386,13 +443,13 @@ if(XRAYA_TEST_SOURCES)
         )
     else()
         # Do not register a test whose executable cannot be built yet.
-        message(STATUS "Xraya: 依赖缺口未消除，暂不注册 ctest 用例 xraya_tests。")
+        message(STATUS "Xraya: unresolved dependencies; xraya_tests is not registered with ctest")
     endif()
 else()
     # Missing test sources must never break the application build.
     message(WARNING
-        "tests/ 下未发现任何 .cpp，已跳过 xraya_tests 目标；"
-        "主程序 xraya 不受影响。tests/unit/*.cpp 落盘后 ninja 会自动重新配置。")
+        "No .cpp files were found under tests/; skipping xraya_tests. "
+        "The xraya application target is unaffected; adding tests/unit/*.cpp triggers a reconfigure.")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -456,11 +513,16 @@ if(XRAYA_GUI_TEST_SOURCES)
     # HiDPI smoke coverage: layout-only cases are repeated at 1.25x, 1.5x and
     # 2x. Pixel-coordinate cases stay at 1x by design.
     set(XRAYA_HIDPI_LAYOUT_TESTS
+        subscriptionDialogKeepsControlsVisible
+        settingsIconsFollowTheme
         settingsRowsHaveNoDeadGapOrTruncation
         settingsGroupsStayInSingleColumn
         compactWindowKeepsSkeleton
-        summaryRowHasFourBlocksInFixedOrder
-        drawerHeaderShowsNodeProtocolAndSpeed)
+        sheetDockRowHasBlocksInFixedOrder
+        drawerHeaderShowsNodeProtocolAndSpeed
+        hudExitChipNeverElides
+        inspectorOverviewHasSingleColumnLinkAndCompactMetrics
+        ipDetailPageCompactGridAndActions)
     add_test(NAME xraya_gui_tests_hidpi_125
              COMMAND xraya_gui_tests ${XRAYA_HIDPI_LAYOUT_TESTS})
     add_test(NAME xraya_gui_tests_hidpi_150
@@ -483,8 +545,8 @@ if(XRAYA_GUI_TEST_SOURCES)
         TIMEOUT 120
     )
 
-    message(STATUS "Xraya: 已注册 GUI 测试目标 xraya_gui_tests（offscreen 平台）")
+    message(STATUS "Xraya: registered GUI test target xraya_gui_tests (offscreen platform)")
 else()
     # Missing GUI tests must never break the application build.
-    message(STATUS "Xraya: tests/gui/ 下未发现 .cpp，已跳过 xraya_gui_tests 目标。")
+    message(STATUS "Xraya: tests/gui/*.cpp not found; skipping xraya_gui_tests target")
 endif()

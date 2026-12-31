@@ -8,7 +8,10 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonObject>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -33,6 +36,10 @@ private slots:
     void kdeEnableAndDisableUseProxyType();
     void unknownDesktopFailsWithFallbackHint();
     void cleanupResidualDisablesLeftoverState();
+    void gnomePartialFailureRestoresPreviousValues();
+    void gnomeStateWriteFailureRollsBackDesktop();
+    void gnomeCommandsAcceptedByRealGSettings();
+    void kdePartialFailureRestoresPreviousValues();
 
     void autostartEntryQuotesExecPath();
     void autostartFileRoundTrip();
@@ -123,7 +130,8 @@ void SystemProxyTest::gnomeEnableWritesAllEndpoints()
     QStringList flat;
     for (const QStringList &command : commands)
         flat << command;
-    QVERIFY(flat.contains(QStringLiteral("manual")));
+    QVERIFY(flat.contains(QStringLiteral("'manual'")));
+    QVERIFY(flat.contains(QStringLiteral("'127.0.0.1'")));
     QVERIFY(flat.contains(QStringLiteral("org.gnome.system.proxy.http")));
     QVERIFY(flat.contains(QStringLiteral("org.gnome.system.proxy.https")));
     QVERIFY(flat.contains(QStringLiteral("org.gnome.system.proxy.socks")));
@@ -169,7 +177,7 @@ void SystemProxyTest::gnomeEnableAndDisableRestoresNone()
     QCOMPARE(spy.count(), 1);
     QVERIFY(QFile::exists(SystemProxy::stateFilePath()));
     QVERIFY(calls.contains(QStringLiteral(
-        "gsettings set org.gnome.system.proxy mode manual")));
+        "gsettings set org.gnome.system.proxy mode 'manual'")));
 
     calls.clear();
     QVERIFY2(proxy.disable(&error), qPrintable(error));
@@ -285,6 +293,236 @@ void SystemProxyTest::cleanupResidualDisablesLeftoverState()
     QCOMPARE(SystemProxy::cleanupResidual(&fresh, &error), true);
     QVERIFY(!fresh.active());
     QVERIFY(!QFile::exists(SystemProxy::stateFilePath()));
+}
+
+void SystemProxyTest::gnomePartialFailureRestoresPreviousValues()
+{
+    QStringList calls;
+    bool failedOnce = false;
+    auto runner = [&calls, &failedOnce](const QStringList &argv, QString *out, QString *) {
+        calls << argv.join(QLatin1Char(' '));
+        if (argv.size() >= 2 && argv.at(1) == QStringLiteral("get")) {
+            if (out) {
+                if (argv.last() == QStringLiteral("mode"))
+                    *out = QStringLiteral("'manual'");
+                else if (argv.last() == QStringLiteral("host"))
+                    *out = QStringLiteral("'corp.proxy'");
+                else if (argv.last() == QStringLiteral("port"))
+                    *out = QStringLiteral("3128");
+                else if (argv.last() == QStringLiteral("ignore-hosts"))
+                    *out = QStringLiteral("['corp.local']");
+                else
+                    *out = QStringLiteral("''");
+            }
+            return true;
+        }
+        if (!failedOnce && argv.size() >= 2 && argv.at(1) == QStringLiteral("set")
+            && argv.last().contains(QStringLiteral("localhost"))) {
+            failedOnce = true;
+            return false;
+        }
+        return true;
+    };
+
+    SystemProxy proxy;
+    proxy.setDesktopForTesting(SystemProxy::Desktop::Gnome);
+    proxy.setRunnerForTesting(runner);
+    QString error;
+    QVERIFY(!proxy.enable(10809, 10808, QStringLiteral("localhost"), &error));
+    QVERIFY(error.contains(QStringLiteral("写入系统代理失败")));
+    QVERIFY(!proxy.active());
+
+    int failIndex = -1;
+    for (int i = 0; i < calls.size(); ++i) {
+        if (calls.at(i).startsWith(QStringLiteral("gsettings set org.gnome.system.proxy ignore-hosts"))
+            && calls.at(i).contains(QStringLiteral("localhost"))) {
+            failIndex = i;
+            break;
+        }
+    }
+    QVERIFY(failIndex >= 0);
+    const QStringList rollbackCalls = calls.mid(failIndex + 1);
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy.http host 'corp.proxy'")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy.http port 3128")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy ignore-hosts ['corp.local']")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy mode 'manual'")));
+}
+
+void SystemProxyTest::gnomeStateWriteFailureRollsBackDesktop()
+{
+    QStringList calls;
+    auto runner = [&calls](const QStringList &argv, QString *out, QString *) {
+        calls << argv.join(QLatin1Char(' '));
+        if (argv.size() >= 2 && argv.at(1) == QStringLiteral("get") && out) {
+            if (argv.last() == QStringLiteral("mode"))
+                *out = QStringLiteral("'manual'");
+            else if (argv.last() == QStringLiteral("host"))
+                *out = QStringLiteral("'corp.proxy'");
+            else if (argv.last() == QStringLiteral("port"))
+                *out = QStringLiteral("3128");
+            else if (argv.last() == QStringLiteral("ignore-hosts"))
+                *out = QStringLiteral("['corp.local']");
+            else
+                *out = QStringLiteral("''");
+        }
+        return true;
+    };
+
+    const QString statePath = SystemProxy::stateFilePath();
+    QVERIFY(QDir().mkpath(statePath));
+
+    SystemProxy proxy;
+    proxy.setDesktopForTesting(SystemProxy::Desktop::Gnome);
+    proxy.setRunnerForTesting(runner);
+    QString error;
+    QVERIFY(!proxy.enable(10809, 10808, QStringLiteral("localhost"), &error));
+    QVERIFY(error.contains(QStringLiteral("状态文件")));
+    QVERIFY(!proxy.active());
+    QVERIFY(calls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy.http host 'corp.proxy'")));
+    QVERIFY(calls.contains(
+        QStringLiteral("gsettings set org.gnome.system.proxy mode 'manual'")));
+    QVERIFY(QDir().rmdir(statePath));
+}
+
+void SystemProxyTest::gnomeCommandsAcceptedByRealGSettings()
+{
+    const QString gsettings = QStandardPaths::findExecutable(QStringLiteral("gsettings"));
+    if (gsettings.isEmpty())
+        QSKIP("gsettings is not installed");
+
+    QTemporaryDir configRoot;
+    QVERIFY(configRoot.isValid());
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("GSETTINGS_BACKEND"), QStringLiteral("keyfile"));
+    environment.insert(QStringLiteral("XDG_CONFIG_HOME"), configRoot.path());
+
+    auto runGs = [&](const QStringList &args, QString *out) {
+        QProcess process;
+        process.setProcessEnvironment(environment);
+        process.start(gsettings, args);
+        if (!process.waitForStarted(3000)) {
+            process.kill();
+            return false;
+        }
+        if (!process.waitForFinished(5000)) {
+            process.kill();
+            process.waitForFinished(500);
+            return false;
+        }
+        if (out)
+            *out = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+        return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+    };
+
+    QString value;
+    if (!runGs({QStringLiteral("range"), QStringLiteral("org.gnome.system.proxy"),
+                QStringLiteral("mode")},
+               &value)) {
+        QSKIP("org.gnome.system.proxy GSettings schema is not installed");
+    }
+
+    const QList<QStringList> commands =
+        SystemProxy::gnomeEnableCommands(10809, 10808, QStringLiteral("localhost,::1"));
+    for (const QStringList &command : commands) {
+        const QStringList args = command.mid(1);
+        QVERIFY2(runGs(args, nullptr), qPrintable(command.join(QLatin1Char(' '))));
+    }
+
+    QVERIFY(runGs({QStringLiteral("get"), QStringLiteral("org.gnome.system.proxy"),
+                   QStringLiteral("mode")},
+                  &value));
+    QCOMPARE(value, QStringLiteral("'manual'"));
+    QVERIFY(runGs({QStringLiteral("get"), QStringLiteral("org.gnome.system.proxy.http"),
+                   QStringLiteral("host")},
+                  &value));
+    QCOMPARE(value, QStringLiteral("'127.0.0.1'"));
+    QVERIFY(runGs({QStringLiteral("get"), QStringLiteral("org.gnome.system.proxy.http"),
+                   QStringLiteral("port")},
+                  &value));
+    QCOMPARE(value, QStringLiteral("10809"));
+    QVERIFY(runGs({QStringLiteral("get"), QStringLiteral("org.gnome.system.proxy.socks"),
+                   QStringLiteral("port")},
+                  &value));
+    QCOMPARE(value, QStringLiteral("10808"));
+    QVERIFY(runGs({QStringLiteral("get"), QStringLiteral("org.gnome.system.proxy"),
+                   QStringLiteral("ignore-hosts")},
+                  &value));
+    QVERIFY(value.contains(QStringLiteral("'localhost'")));
+    QVERIFY(value.contains(QStringLiteral("'::1'")));
+}
+
+void SystemProxyTest::kdePartialFailureRestoresPreviousValues()
+{
+    QStringList calls;
+    bool failedOnce = false;
+    auto runner = [&calls, &failedOnce](const QStringList &argv, QString *out, QString *) {
+        calls << argv.join(QLatin1Char(' '));
+        const int keyIndex = argv.indexOf(QStringLiteral("--key"));
+        const QString key = keyIndex >= 0 && keyIndex + 1 < argv.size()
+                                ? argv.at(keyIndex + 1)
+                                : QString();
+        if (argv.first().contains(QStringLiteral("kreadconfig"))) {
+            if (out) {
+                if (key == QStringLiteral("ProxyType"))
+                    *out = QStringLiteral("1");
+                else if (key == QStringLiteral("httpProxy"))
+                    *out = QStringLiteral("http://old.proxy 8080");
+                else if (key == QStringLiteral("httpsProxy"))
+                    *out = QStringLiteral("http://old.proxy 8443");
+                else if (key == QStringLiteral("socksProxy"))
+                    *out = QStringLiteral("socks://old.proxy 1080");
+                else if (key == QStringLiteral("NoProxyFor"))
+                    *out = QStringLiteral("old.local,127.0.0.1");
+            }
+            return true;
+        }
+        if (!failedOnce && argv.first().contains(QStringLiteral("kwriteconfig"))
+            && key == QStringLiteral("socksProxy")
+            && argv.last().startsWith(QStringLiteral("socks://127.0.0.1"))) {
+            failedOnce = true;
+            return false;
+        }
+        return true;
+    };
+
+    SystemProxy proxy;
+    proxy.setDesktopForTesting(SystemProxy::Desktop::Kde, QStringLiteral("kwriteconfig6"),
+                               QStringLiteral("kreadconfig6"));
+    proxy.setRunnerForTesting(runner);
+    QString error;
+    QVERIFY(!proxy.enable(10809, 10808, QStringLiteral("localhost"), &error));
+    QVERIFY(error.contains(QStringLiteral("写入系统代理失败")));
+    QVERIFY(!proxy.active());
+
+    int failIndex = -1;
+    for (int i = 0; i < calls.size(); ++i) {
+        if (calls.at(i).contains(QStringLiteral("--key socksProxy"))
+            && calls.at(i).contains(QStringLiteral("socks://127.0.0.1"))) {
+            failIndex = i;
+            break;
+        }
+    }
+    QVERIFY(failIndex >= 0);
+    const QStringList rollbackCalls = calls.mid(failIndex + 1);
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("kwriteconfig6 --file kioslaverc --group Proxy Settings --key httpProxy "
+                       "http://old.proxy 8080")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("kwriteconfig6 --file kioslaverc --group Proxy Settings --key httpsProxy "
+                       "http://old.proxy 8443")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("kwriteconfig6 --file kioslaverc --group Proxy Settings --key socksProxy "
+                       "socks://old.proxy 1080")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("kwriteconfig6 --file kioslaverc --group Proxy Settings --key NoProxyFor "
+                       "old.local,127.0.0.1")));
+    QVERIFY(rollbackCalls.contains(
+        QStringLiteral("kwriteconfig6 --file kioslaverc --group Proxy Settings --key ProxyType 1")));
 }
 
 void SystemProxyTest::autostartEntryQuotesExecPath()

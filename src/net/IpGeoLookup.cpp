@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QTimer>
@@ -16,6 +17,8 @@
 #include <cmath>
 
 namespace {
+
+constexpr qint64 kMaxGeoResponseBytes = 256 * 1024;
 
 bool readNumber(const QJsonObject &o, const char *key, double *out)
 {
@@ -142,6 +145,59 @@ QUrl IpGeoLookup::serviceUrl(const QString &serviceIpv4, const QString &targetIp
     return QUrl(QStringLiteral("https://%1/%2").arg(serviceIpv4, targetIp));
 }
 
+void IpGeoLookup::setSocksProxy(const QString &host, quint16 port)
+{
+    m_proxyHost = host.trimmed();
+    m_proxyPort = port;
+    if (m_net == nullptr)
+        return;
+    if (m_proxyHost.isEmpty() || m_proxyPort == 0) {
+        m_net->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+        return;
+    }
+    QNetworkProxy proxy(QNetworkProxy::Socks5Proxy);
+    proxy.setHostName(m_proxyHost);
+    proxy.setPort(m_proxyPort);
+    m_net->setProxy(proxy);
+}
+
+void IpGeoLookup::lookupExit()
+{
+    cancel();
+
+    m_busy = true;
+    const int gen = ++m_generation;
+    m_pendingIp.clear();
+    // The first proxied lookup may need a cold XHTTP/TLS handshake.
+    m_timeout->start(kExitTimeoutMs);
+
+    if (m_hasTestResponse) {
+        const QByteArray body = m_testResponse;
+        m_hasTestResponse = false;
+        QTimer::singleShot(0, this, [this, gen, body] {
+            if (!m_busy || gen != m_generation)
+                return;
+            onBodyReceived(body, gen);
+        });
+        return;
+    }
+
+    if (m_proxyPort != 0) {
+        startGeoRequestUrl(QUrl(QStringLiteral("https://ipwho.is/")), gen);
+        return;
+    }
+
+    if (!m_serviceIpv4.isEmpty()) {
+        startGeoRequest(QString(), gen);
+        return;
+    }
+
+    QHostInfo::lookupHost(QStringLiteral("ipwho.is"), this,
+                          [this, gen](const QHostInfo &info) {
+                              onServiceResolved(gen, info);
+                          });
+}
+
 void IpGeoLookup::lookup(const QString &ipOrHost)
 {
     cancel();
@@ -256,6 +312,13 @@ void IpGeoLookup::requestGeo(const QString &ip, int gen)
         return;
     }
 
+    if (m_proxyPort != 0) {
+        QUrl url(QStringLiteral("https://ipwho.is/"));
+        url.setPath(QStringLiteral("/") + ip);
+        startGeoRequestUrl(url, gen);
+        return;
+    }
+
     if (!m_serviceIpv4.isEmpty()) {
         startGeoRequest(ip, gen);
         return;
@@ -272,13 +335,53 @@ void IpGeoLookup::startGeoRequest(const QString &ip, int gen)
     if (!m_busy || gen != m_generation)
         return;
 
-    QNetworkRequest req{serviceUrl(m_serviceIpv4, ip)};
+    QUrl url = serviceUrl(m_serviceIpv4, ip);
+    if (m_proxyPort != 0) {
+        url = QUrl(QStringLiteral("https://ipwho.is/"));
+        if (!ip.isEmpty())
+            url.setPath(QStringLiteral("/") + ip);
+        startGeoRequestUrl(url, gen);
+        return;
+    }
+
+    QNetworkRequest req{url};
     req.setPeerVerifyName(QStringLiteral("ipwho.is"));
     req.setRawHeader(QByteArrayLiteral("Host"), QByteArrayLiteral("ipwho.is"));
     req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     m_reply = m_net->get(req);
+    connect(m_reply, &QNetworkReply::downloadProgress, this,
+            [reply = m_reply](qint64 received, qint64) {
+                if (received > kMaxGeoResponseBytes
+                    && !reply->property("geoTooLarge").toBool()) {
+                    reply->setProperty("geoTooLarge", true);
+                    reply->abort();
+                }
+            });
+    connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
+        onReplyFinished(gen);
+    });
+}
+
+void IpGeoLookup::startGeoRequestUrl(const QUrl &url, int gen)
+{
+    if (!m_busy || gen != m_generation)
+        return;
+
+    QNetworkRequest req{url};
+    req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    m_reply = m_net->get(req);
+    connect(m_reply, &QNetworkReply::downloadProgress, this,
+            [reply = m_reply](qint64 received, qint64) {
+                if (received > kMaxGeoResponseBytes
+                    && !reply->property("geoTooLarge").toBool()) {
+                    reply->setProperty("geoTooLarge", true);
+                    reply->abort();
+                }
+            });
     connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
         onReplyFinished(gen);
     });
@@ -292,11 +395,17 @@ void IpGeoLookup::onReplyFinished(int gen)
     QNetworkReply *reply = m_reply;
     m_reply = nullptr;
     const QByteArray body = reply->readAll();
+    const bool tooLarge = reply->property("geoTooLarge").toBool()
+                          || body.size() > kMaxGeoResponseBytes;
     const QNetworkReply::NetworkError err = reply->error();
     const QString errText = reply->errorString();
     const QVariant httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
     reply->deleteLater();
 
+    if (tooLarge) {
+        failWith(QStringLiteral("地理查询响应超过大小上限"));
+        return;
+    }
     if (err != QNetworkReply::NoError) {
         failWith(QStringLiteral("地理查询失败：%1").arg(errText));
         return;
@@ -313,6 +422,10 @@ void IpGeoLookup::onBodyReceived(const QByteArray &body, int gen)
 {
     if (!m_busy || gen != m_generation)
         return;
+    if (body.size() > kMaxGeoResponseBytes) {
+        failWith(QStringLiteral("地理查询响应超过大小上限"));
+        return;
+    }
 
     const GeoInfo info = parseIpWho(body, m_pendingIp);
     if (!info.ok) {

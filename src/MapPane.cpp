@@ -2,10 +2,51 @@
 
 #include "BottomSheet.h"
 #include "MapView.h"
+#include "Theme.h"
+#include "support/Motion.h"
 #include "ui/M3.h"
 
+#include <QEvent>
 #include <QHBoxLayout>
+#include <QPainter>
 #include <QResizeEvent>
+
+namespace {
+
+class HudSeparator : public QWidget
+{
+public:
+    explicit HudSeparator(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setFixedSize(1, 18);
+        setAutoFillBackground(false);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+
+protected:
+    void changeEvent(QEvent *event) override
+    {
+        QWidget::changeEvent(event);
+        if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange)
+            update();
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        const Theme::Palette &palette = Theme::palette();
+        const QColor base = palette.mapOceanMid;
+        const QColor tone = palette.outlineVariant;
+        constexpr qreal alpha = 120.0 / 255.0;
+        const QColor blended(qRound(tone.red() * alpha + base.red() * (1.0 - alpha)),
+                             qRound(tone.green() * alpha + base.green() * (1.0 - alpha)),
+                             qRound(tone.blue() * alpha + base.blue() * (1.0 - alpha)));
+        QPainter painter(this);
+        painter.fillRect(rect(), blended);
+    }
+};
+
+} // namespace
 
 MapPane::MapPane(QWidget *parent)
     : QWidget(parent)
@@ -26,22 +67,13 @@ MapPane::MapPane(QWidget *parent)
     m_exitChip = new M3::PillButton(QStringLiteral("本地直连"), m_hudLeft);
     m_exitChip->setObjectName(QStringLiteral("mapExitChip"));
     m_exitChip->setButtonSize(M3::ButtonSize::Small);
-    m_exitChip->setFixedHeight(34);
+    m_exitChip->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    m_exitChip->setFixedHeight(32);
     m_exitChip->setVariant(M3::ButtonVariant::Tonal);
     m_exitChip->setLeadingIcon(QStringLiteral(":/icons/globe.svg"), 14);
     m_exitChip->setToolTip(QStringLiteral("点击重新探测出口 IP"));
     connect(m_exitChip, &QPushButton::clicked, this, &MapPane::exitChipClicked);
     leftLayout->addWidget(m_exitChip);
-
-    m_proxyChip = new M3::PillButton(QStringLiteral("仅本地端口"), m_hudLeft);
-    m_proxyChip->setObjectName(QStringLiteral("mapProxyChip"));
-    m_proxyChip->setButtonSize(M3::ButtonSize::Small);
-    m_proxyChip->setFixedHeight(34);
-    m_proxyChip->setVariant(M3::ButtonVariant::Outlined);
-    m_proxyChip->setLeadingIcon(QStringLiteral(":/icons/power.svg"), 14);
-    m_proxyChip->setToolTip(QStringLiteral("点击接管 / 恢复系统代理"));
-    connect(m_proxyChip, &QPushButton::clicked, this, &MapPane::proxyChipClicked);
-    leftLayout->addWidget(m_proxyChip);
 
     m_hudRight = new QWidget(this);
     m_hudRight->setObjectName(QStringLiteral("mapHudRight"));
@@ -58,7 +90,7 @@ MapPane::MapPane(QWidget *parent)
         button->setObjectName(QString::fromLatin1(kZoom[i].name));
         button->setButtonSize(M3::ButtonSize::Small);
         button->setVariant(M3::ButtonVariant::Tonal);
-        button->setFixedSize(34, 34);
+        button->setFixedSize(32, 32);
         button->setToolTip(QString::fromUtf8(kZoom[i].tip));
         if (i == 0)
             connect(button, &QPushButton::clicked, this, &MapPane::zoomInRequested);
@@ -68,15 +100,17 @@ MapPane::MapPane(QWidget *parent)
             connect(button, &QPushButton::clicked, this, &MapPane::resetViewRequested);
         rightLayout->addWidget(button);
         if (i < 2) {
-            auto *sep = new QWidget(m_hudRight);
-            sep->setFixedWidth(1);
-            sep->setFixedHeight(18);
-            sep->setStyleSheet(QStringLiteral("background: rgba(128,132,144,90);"));
+            auto *sep = new HudSeparator(m_hudRight);
             rightLayout->addWidget(sep, 0, Qt::AlignVCenter);
         }
     }
 
-    connect(m_sheet, &BottomSheet::heightChanged, this, [this](int) { positionSheet(); });
+    connect(m_sheet, &BottomSheet::snapChanged, this,
+            [this](BottomSheet::Snap) { layoutChildren(); });
+    connect(m_sheet, &BottomSheet::overlayGeometryChanged, this,
+            [this] { layoutChildren(); });
+    connect(m_sheet, &BottomSheet::heightChanged, this,
+            [this](int) { layoutChildren(); });
 
     setAutoFillBackground(false);
 
@@ -89,30 +123,35 @@ void MapPane::resizeEvent(QResizeEvent *event)
     layoutChildren();
 }
 
+void MapPane::setMapOpacity(qreal opacity)
+{
+    m_mapOpacity = qBound(0.0, opacity, 1.0);
+    m_map->setContentOpacity(m_mapOpacity * m_animOpacity);
+}
+
 void MapPane::setMapVisible(bool visible, bool animate)
 {
     m_mapVisible = visible;
-    if (m_map && m_sheet)
-        m_map->setViewportBottomInset(visible ? m_sheet->height() + 12 : 0);
+    updateViewportInsets();
 
     if (m_opacityAnim)
         m_opacityAnim->stop();
 
     const qreal from = m_animOpacity;
     const qreal to = visible ? 1.0 : 0.0;
-    if (qFuzzyCompare(from, to)) {
+    if (!animate || !isVisible() || !Motion::enabled() || qFuzzyCompare(from, to)) {
         m_animOpacity = to;
-        m_map->setContentOpacity(to);
+        m_map->setContentOpacity(m_mapOpacity * to);
         return;
     }
 
     if (!m_opacityAnim) {
         m_opacityAnim = new QVariantAnimation(this);
-        m_opacityAnim->setDuration(animate ? 180 : 0);
+        m_opacityAnim->setDuration(180);
         m_opacityAnim->setEasingCurve(QEasingCurve::OutCubic);
         connect(m_opacityAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
             m_animOpacity = v.toReal();
-            m_map->setContentOpacity(m_animOpacity);
+            m_map->setContentOpacity(m_mapOpacity * m_animOpacity);
         });
     }
     m_opacityAnim->stop();
@@ -133,47 +172,80 @@ void MapPane::setOverlayLeftInset(int pixels)
 
 void MapPane::layoutChildren()
 {
-    if (!m_map || !m_sheet)
+    if (!m_map || !m_sheet || m_inLayout)
         return;
+    m_inLayout = true;
 
     m_map->setGeometry(rect());
 
-    m_sheet->syncGeometry();
-    positionSheet();
+    m_sheet->setGeometry(rect());
+    m_sheet->setOverlayLeftInset(m_overlayLeftInset);
     m_sheet->raise();
 
+    if (m_hudRight)
+        m_hudRight->adjustSize();
+    const int rightHudWidth = m_hudRight ? m_hudRight->width() : 0;
+
     if (m_hudLeft) {
+        if (m_exitChip) {
+            m_exitChip->setFixedHeight(32);
+            const int desiredWidth = m_exitChip->sizeHint().width();
+            const int horizontalChrome = m_overlayLeftInset + 16 + 16 + rightHudWidth + 8;
+            const int availableWidth = qMax(72, width() - horizontalChrome);
+            m_exitChip->setFixedWidth(qMin(desiredWidth, availableWidth));
+        }
         m_hudLeft->adjustSize();
         m_hudLeft->move(m_overlayLeftInset + 16, 16);
         m_hudLeft->raise();
     }
+
     if (m_hudRight) {
-        m_hudRight->adjustSize();
-        m_hudRight->move(qMax(0, width() - m_hudRight->width() - 16), 16);
+        const QRect inspectorRect = m_sheet->visibleInspectorGeometry();
+        const int maxRight = qMax(0, width() - 16 - m_hudRight->width());
+        const int minLeft = m_hudLeft
+            ? m_hudLeft->x() + m_hudLeft->width() + 8
+            : m_overlayLeftInset + 16 + 8;
+        int x = inspectorRect.isNull()
+            ? maxRight
+            : inspectorRect.left() - 12 - m_hudRight->width();
+        x = qBound(0, x, maxRight);
+        if (minLeft <= maxRight)
+            x = qMax(x, minLeft);
+        m_hudRight->move(x, 16);
         m_hudRight->raise();
     }
+
+    updateViewportInsets();
+
+    if (m_hudLeft)
+        m_hudLeft->raise();
+    if (m_hudRight)
+        m_hudRight->raise();
+
+    m_inLayout = false;
 }
 
 void MapPane::setExitSummary(const QString &text)
 {
-    if (m_exitChip && !text.isEmpty())
-        m_exitChip->setText(text);
-}
-
-void MapPane::setProxySummary(const QString &text)
-{
-    if (m_proxyChip && !text.isEmpty())
-        m_proxyChip->setText(text);
-}
-
-void MapPane::positionSheet()
-{
-    if (!m_sheet)
+    if (!m_exitChip || text.isEmpty())
         return;
-    const int sheetHeight = m_sheet->height();
-    const int sheetWidth = qMax(0, width() - m_overlayLeftInset);
-    m_sheet->move(m_overlayLeftInset, qMax(0, height() - sheetHeight));
-    m_sheet->resize(sheetWidth, sheetHeight);
+    if (m_exitChip->text() != text)
+        m_exitChip->setText(text);
+    m_exitChip->setToolTip(text);
+    m_exitChip->updateGeometry();
+    if (m_hudLeft)
+        m_hudLeft->adjustSize();
+    layoutChildren();
+}
 
-    m_map->setViewportBottomInset(m_mapVisible ? sheetHeight + 12 : 0);
+void MapPane::updateViewportInsets()
+{
+    if (!m_map || !m_sheet)
+        return;
+
+    const QRect inspectorRect = m_sheet->visibleInspectorGeometry();
+    const int rightInset = inspectorRect.isNull()
+        ? 12 : qMax(12, width() - inspectorRect.left() + 12);
+    const int bottomInset = m_mapVisible ? m_sheet->bottomInset() + 8 : 0;
+    m_map->setViewportInsets(m_overlayLeftInset, 12, rightInset, bottomInset);
 }

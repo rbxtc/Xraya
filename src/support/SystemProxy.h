@@ -40,7 +40,8 @@ public:
     static QString stateFilePath();
 
     void setRunnerForTesting(CommandRunner runner);
-    void setDesktopForTesting(Desktop desktop, const QString &kdeTool = QString());
+    void setDesktopForTesting(Desktop desktop, const QString &kdeTool = QString(),
+                              const QString &kdeReadTool = QString());
 
     Desktop desktop() const;
     bool active() const;
@@ -58,11 +59,14 @@ signals:
 private:
     bool run(const QStringList &argv, QString *out, QString *err) const;
     bool runAll(const QList<QStringList> &commands, QString *err) const;
+    bool runAllBestEffort(const QList<QStringList> &commands, QString *err) const;
     QString kwriteTool() const;
+    QString kreadTool() const;
 
     CommandRunner m_runner;
     bool m_hasDesktopOverride = false;
     Desktop m_desktopOverride = Desktop::Unknown;
     QString m_kdeToolOverride;
+    QString m_kdeReadToolOverride;
     QString m_lastError;
 };

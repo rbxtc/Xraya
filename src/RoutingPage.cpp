@@ -4,6 +4,7 @@
 #include "RoutingRule.h"
 #include "Settings.h"
 #include "Theme.h"
+#include "XrayProcess.h"
 
 #include <QDateTime>
 #include <QFileInfo>
@@ -25,9 +26,11 @@ namespace {
 
 constexpr int kMaxContentWidth = 960;
 
-QString geoStatusText(const QString &fileName)
+QString geoStatusText(const QString &assetDir, const QString &fileName)
 {
-    const QString path = Paths::dataDir() + QLatin1Char('/') + fileName;
+    if (assetDir.isEmpty())
+        return QStringLiteral("未下载，使用内置回退规则");
+    const QString path = assetDir + QLatin1Char('/') + fileName;
     const QFileInfo info(path);
     if (!info.exists() || info.size() <= 0)
         return QStringLiteral("未下载，使用内置回退规则");
@@ -89,6 +92,11 @@ RoutingPage::RoutingPage(QWidget *parent)
                parent)
 {
     buildUi();
+    RoutingRuleStore &store = RoutingRuleStore::shared();
+    connect(&store, &RoutingRuleStore::changed, this, [this] {
+        showRuleError(QString());
+        rebuildRules();
+    });
     reload();
 }
 
@@ -344,18 +352,19 @@ QWidget *RoutingPage::buildRulesCard()
     resetButton->setLeadingIcon(QStringLiteral(":/icons/refresh.svg"), 14);
     connect(resetButton, &QPushButton::clicked, this, [this] {
         RoutingRuleStore &store = RoutingRuleStore::shared();
-        store.clear();
         RoutingRule direct;
         direct.kind = RoutingRuleKind::GeoIp;
         direct.value = QStringLiteral("private");
         direct.target = RoutingRuleTarget::Direct;
-        store.add(direct);
         RoutingRule cn;
         cn.kind = RoutingRuleKind::GeoSite;
         cn.value = QStringLiteral("cn");
         cn.target = RoutingRuleTarget::Direct;
-        store.add(cn);
-        rebuildRules();
+        QString error;
+        if (!store.replaceAll({direct, cn}, &error)) {
+            showRuleError(error);
+            return;
+        }
         emit logMessage(QStringLiteral("已恢复默认分流规则（私网 + 大陆直连）"));
     });
     filterRow->addWidget(resetButton);
@@ -421,21 +430,29 @@ int RoutingPage::routingMode() const
     return m_mode ? m_mode->currentIndex() : 0;
 }
 
+void RoutingPage::setRoutingMode(int mode)
+{
+    // Update only the mode and its description, keeping draft rules and filters intact.
+    m_mode->setCurrentIndex(qBound(0, mode, 3));
+}
+
 void RoutingPage::reload()
 {
     const Settings &settings = Settings::instance();
-    const QSignalBlocker blockMode(m_mode);
     const QSignalBlocker blockAd(m_adBlock);
     const QSignalBlocker blockDns(m_dnsStrategy);
 
-    m_mode->setCurrentIndex(qBound(0, settings.routingMode(), 3));
+    setRoutingMode(settings.routingMode());
     m_adBlock->setChecked(settings.adBlockEnabled());
     m_dnsStrategy->setCurrentIndex(qBound(0, settings.dnsStrategy(), 2));
 
     for (M3::Chip *chip : m_filterChips)
         chip->setActive(chip->property("ruleTarget").toInt() == m_filterTarget);
-    if (m_ruleError)
-        m_ruleError->setVisible(false);
+    const RoutingRuleStore &store = RoutingRuleStore::shared();
+    if (!store.loaded() && !store.lastError().isEmpty())
+        showRuleError(QStringLiteral("规则文件读取失败：%1").arg(store.lastError()));
+    else
+        showRuleError(QString());
 
     refreshGeoStatus();
     rebuildRules();
@@ -471,13 +488,15 @@ void RoutingPage::setGeoUpdateFinished(bool ok, const QString &message)
 
 void RoutingPage::refreshGeoStatus()
 {
+    const QString corePath = Settings::instance().corePath();
+    const QString assetDir = XrayProcess::geoAssetDirectory(corePath);
+    const QString displayDir = assetDir.isEmpty() ? Paths::dataDir() : assetDir;
     if (m_geoIpStatus)
-        m_geoIpStatus->setText(geoStatusText(QStringLiteral("geoip.dat")));
+        m_geoIpStatus->setText(geoStatusText(displayDir, QStringLiteral("geoip.dat")));
     if (m_geoSiteStatus)
-        m_geoSiteStatus->setText(geoStatusText(QStringLiteral("geosite.dat")));
+        m_geoSiteStatus->setText(geoStatusText(displayDir, QStringLiteral("geosite.dat")));
     if (m_geoUpdateButton) {
-        const bool ready = QFileInfo::exists(Paths::dataDir() + QStringLiteral("/geoip.dat"))
-                           && QFileInfo::exists(Paths::dataDir() + QStringLiteral("/geosite.dat"));
+        const bool ready = !assetDir.isEmpty();
         m_geoUpdateButton->setText(ready ? QStringLiteral("重新下载路由库")
                                          : QStringLiteral("更新路由库"));
     }
@@ -528,7 +547,6 @@ void RoutingPage::addRuleFromForm()
     m_editingRuleId.clear();
     m_addButton->setText(QStringLiteral("添加规则"));
     m_value->clear();
-    rebuildRules();
 }
 
 void RoutingPage::rebuildRules()
@@ -556,10 +574,14 @@ void RoutingPage::rebuildRules()
         auto *toggle = new M3::Switch(row);
         toggle->setObjectName(QStringLiteral("routingRuleEnabled"));
         toggle->setChecked(rule.enabled);
-        connect(toggle, &QAbstractButton::toggled, row, [rule](bool checked) {
+        connect(toggle, &QAbstractButton::toggled, row, [this, rule](bool checked) {
             RoutingRule updated = rule;
             updated.enabled = checked;
-            RoutingRuleStore::shared().update(updated);
+            QString error;
+            if (!RoutingRuleStore::shared().update(updated, &error)) {
+                showRuleError(error);
+                rebuildRules();
+            }
         });
         rowLayout->addWidget(toggle);
 
@@ -598,8 +620,11 @@ void RoutingPage::rebuildRules()
         up->setFixedWidth(32);
         up->setToolTip(QStringLiteral("上移（优先级更高）"));
         connect(up, &QPushButton::clicked, this, [this, id = rule.id] {
-            RoutingRuleStore::shared().move(id, -1);
-            rebuildRules();
+            QString error;
+            if (!RoutingRuleStore::shared().move(id, -1, &error)) {
+                showRuleError(error);
+                rebuildRules();
+            }
         });
         rowLayout->addWidget(up);
 
@@ -610,8 +635,11 @@ void RoutingPage::rebuildRules()
         down->setFixedWidth(32);
         down->setToolTip(QStringLiteral("下移（优先级更低）"));
         connect(down, &QPushButton::clicked, this, [this, id = rule.id] {
-            RoutingRuleStore::shared().move(id, 1);
-            rebuildRules();
+            QString error;
+            if (!RoutingRuleStore::shared().move(id, 1, &error)) {
+                showRuleError(error);
+                rebuildRules();
+            }
         });
         rowLayout->addWidget(down);
 
@@ -640,8 +668,11 @@ void RoutingPage::rebuildRules()
         remove->setLeadingIcon(QStringLiteral(":/icons/trash.svg"), 16);
         remove->setToolTip(QStringLiteral("删除这条规则"));
         connect(remove, &QPushButton::clicked, this, [this, id = rule.id] {
-            RoutingRuleStore::shared().remove(id);
-            rebuildRules();
+            QString error;
+            if (!RoutingRuleStore::shared().remove(id, &error)) {
+                showRuleError(error);
+                rebuildRules();
+            }
         });
         rowLayout->addWidget(remove);
 

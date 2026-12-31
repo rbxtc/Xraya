@@ -1,7 +1,6 @@
 #include "XrayProcess.h"
 
 #include "AppLog.h"
-#include "ConfigBuilder.h"
 #include "Paths.h"
 #include "Redact.h"
 
@@ -15,6 +14,7 @@
 #include <QLockFile>
 #include <QProcess>
 #include <QSaveFile>
+#include <QStringList>
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimer>
@@ -24,6 +24,9 @@
 #  include <sys/types.h>
 #  include <unistd.h>
 #endif
+#ifdef Q_OS_LINUX
+#  include <sys/prctl.h>
+#endif
 
 namespace {
 
@@ -32,21 +35,96 @@ constexpr char kCodeStart023[] = "XE-CORE-START-023";
 [[maybe_unused]] constexpr char kCodePort024[] = "XE-CORE-PORT-024";
 constexpr char kCodeBusy031[] = "XE-CONN-BUSY-031";
 
-constexpr char kStartedKeyword[] = "started";
+constexpr char kTestPrefix[] = "[test] ";
+constexpr int kMaxDiagnostic = 32 * 1024;
+constexpr int kMaxBufferedBytes = 64 * 1024;
 
-constexpr char kTestPrefix[] = "[校验] ";
-
-constexpr int kPortProbeIntervalMs = 150;
-
-void applyAssetEnvironment(QProcess *process)
+bool isAsciiLogSafe(const QString &text)
 {
-    const QString dir = Paths::dataDir();
-    if (QFile::exists(dir + QStringLiteral("/geoip.dat"))
-        && QFile::exists(dir + QStringLiteral("/geosite.dat"))) {
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(QStringLiteral("XRAY_LOCATION_ASSET"), dir);
-        process->setProcessEnvironment(env);
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
     }
+    for (const QChar ch : trimmed) {
+        const ushort code = ch.unicode();
+        if (code < 0x20 || code > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString defaultFailureLogDetail(const QString &code)
+{
+    if (code == QLatin1String(kCodeMissing021)) {
+        return QStringLiteral("Xray core executable is unavailable");
+    }
+    if (code == QLatin1String(kCodeStart023)) {
+        return QStringLiteral("Xray core failed to start or exited unexpectedly");
+    }
+    if (code == QLatin1String(kCodeBusy031)) {
+        return QStringLiteral("Another Xraya instance is already running");
+    }
+    if (code == QLatin1String(kCodePort024)) {
+        return QStringLiteral("Local inbound port is unavailable");
+    }
+    return QStringLiteral("Xray core operation failed");
+}
+
+QString resolveFailureLogDetail(const QString &code, const QString &detail,
+                                const QString &logDetail)
+{
+    if (isAsciiLogSafe(logDetail)) {
+        return logDetail.trimmed();
+    }
+    if (isAsciiLogSafe(detail)) {
+        return detail.trimmed();
+    }
+    return defaultFailureLogDetail(code);
+}
+
+QString stateKey(XrayProcess::State state)
+{
+    switch (state) {
+    case XrayProcess::State::Idle:     return QStringLiteral("Idle");
+    case XrayProcess::State::Starting: return QStringLiteral("Starting");
+    case XrayProcess::State::Running:  return QStringLiteral("Running");
+    case XrayProcess::State::Stopping: return QStringLiteral("Stopping");
+    case XrayProcess::State::Failed:   return QStringLiteral("Failed");
+    }
+    return QStringLiteral("Unknown");
+}
+
+void configureChildForParentDeath(QProcess *process)
+{
+#ifdef Q_OS_LINUX
+    if (process == nullptr) {
+        return;
+    }
+    const qint64 parentPid = QCoreApplication::applicationPid();
+    process->setChildProcessModifier([parentPid]() {
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (parentPid > 0 && ::getppid() != static_cast<pid_t>(parentPid)) {
+            ::_exit(127);
+        }
+    });
+#else
+    Q_UNUSED(process);
+#endif
+}
+
+void applyAssetEnvironment(QProcess *process, const QString &corePath)
+{
+    if (process == nullptr) {
+        return;
+    }
+    const QString dir = XrayProcess::geoAssetDirectory(corePath);
+    if (dir.isEmpty()) {
+        return;
+    }
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("XRAY_LOCATION_ASSET"), dir);
+    process->setProcessEnvironment(env);
 }
 
 } // namespace
@@ -59,19 +137,28 @@ XrayProcess::XrayProcess(QObject *parent)
 
     m_readyTimer = new QTimer(this);
     m_readyTimer->setSingleShot(true);
-    m_readyTimer->setInterval(kReadyTimeoutMs);
-    connect(m_readyTimer, &QTimer::timeout, this, [this]() {
-        if (m_state != State::Starting) {
-            return;
-        }
-        fail(QString::fromLatin1(kCodeStart023),
-             QStringLiteral("内核启动超时（%1 秒内既没有 started 日志，本地端口也无法连接）")
-                 .arg(kReadyTimeoutMs / 1000));
-    });
+    m_readyTimer->setInterval(m_readyTimeoutMs);
+    connect(m_readyTimer, &QTimer::timeout, this, &XrayProcess::onReadyTimeout);
 
     m_probeTimer = new QTimer(this);
-    m_probeTimer->setInterval(kPortProbeIntervalMs);
-    connect(m_probeTimer, &QTimer::timeout, this, &XrayProcess::probeSocksPort);
+    m_probeTimer->setInterval(m_probeIntervalMs);
+    connect(m_probeTimer, &QTimer::timeout, this, &XrayProcess::probePorts);
+
+    m_probeCycleTimer = new QTimer(this);
+    m_probeCycleTimer->setSingleShot(true);
+    m_probeCycleTimer->setInterval(m_probeCycleTimeoutMs);
+    connect(m_probeCycleTimer, &QTimer::timeout, this, [this]() {
+        if (m_state == State::Starting && m_probeCycleInFlight) {
+            finishProbeCycle(false);
+        }
+    });
+
+    m_testTimer = new QTimer(this);
+    m_testTimer->setSingleShot(true);
+    m_testTimer->setInterval(m_testTimeoutMs);
+    connect(m_testTimer, &QTimer::timeout, this, [this]() {
+        onTestTimeout(m_generation);
+    });
 }
 
 XrayProcess::~XrayProcess()
@@ -79,36 +166,90 @@ XrayProcess::~XrayProcess()
     teardownProcessesSilently();
     removePidFile();
     releaseSingleInstanceLock();
+    delete m_lock;
+    m_lock = nullptr;
+}
+
+void XrayProcess::setReadyTimeoutMsForTesting(int timeoutMs)
+{
+    m_readyTimeoutMs = qMax(100, timeoutMs);
+    if (m_readyTimer != nullptr) {
+        m_readyTimer->setInterval(m_readyTimeoutMs);
+    }
+}
+
+void XrayProcess::stopRuntimeTimers()
+{
+    if (m_readyTimer != nullptr) {
+        m_readyTimer->stop();
+    }
+    if (m_probeTimer != nullptr) {
+        m_probeTimer->stop();
+    }
+    if (m_probeCycleTimer != nullptr) {
+        m_probeCycleTimer->stop();
+    }
+}
+
+void XrayProcess::stopAllTimers()
+{
+    stopRuntimeTimers();
+    if (m_testTimer != nullptr) {
+        m_testTimer->stop();
+    }
+}
+
+void XrayProcess::destroyProcess(QProcess *&process, bool graceful)
+{
+    if (process == nullptr) {
+        return;
+    }
+    QProcess *target = process;
+    process = nullptr;
+    QObject::disconnect(target, nullptr, this, nullptr);
+    if (target->state() != QProcess::NotRunning) {
+        if (graceful) {
+            target->terminate();
+            if (!target->waitForFinished(kTerminateWaitMs)) {
+                target->kill();
+                target->waitForFinished(kKillWaitMs);
+            }
+        } else {
+            target->kill();
+            target->waitForFinished(kKillWaitMs);
+        }
+    }
+    target->deleteLater();
 }
 
 void XrayProcess::teardownProcessesSilently()
 {
+    stopAllTimers();
+    abortProbeCycle();
+    clearProbeSockets();
+
     if (m_testProc != nullptr) {
-        m_testProc->disconnect(this);
-        if (m_testProc->state() != QProcess::NotRunning) {
-            m_testProc->kill();
-            m_testProc->waitForFinished(kKillWaitMs);
-        }
-        delete m_testProc;
+        QProcess *proc = m_testProc;
         m_testProc = nullptr;
+        QObject::disconnect(proc, nullptr, this, nullptr);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(kKillWaitMs);
+        }
+        delete proc;
     }
     if (m_proc != nullptr) {
-        m_proc->disconnect(this);
-        if (m_proc->state() != QProcess::NotRunning) {
-            m_proc->terminate();
-            if (!m_proc->waitForFinished(kTerminateWaitMs)) {
-                m_proc->kill();
-                m_proc->waitForFinished(kKillWaitMs);
+        QProcess *proc = m_proc;
+        m_proc = nullptr;
+        QObject::disconnect(proc, nullptr, this, nullptr);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->terminate();
+            if (!proc->waitForFinished(kTerminateWaitMs)) {
+                proc->kill();
+                proc->waitForFinished(kKillWaitMs);
             }
         }
-        delete m_proc;
-        m_proc = nullptr;
-    }
-    if (m_probeSocket != nullptr) {
-        m_probeSocket->disconnect(this);
-        m_probeSocket->abort();
-        delete m_probeSocket;
-        m_probeSocket = nullptr;
+        delete proc;
     }
 }
 
@@ -136,7 +277,7 @@ QString XrayProcess::stateName(State s)
 bool XrayProcess::isRunning() const
 {
     return m_state == State::Running && m_proc != nullptr
-           && m_proc->state() != QProcess::NotRunning;
+           && m_proc->state() == QProcess::Running;
 }
 
 int XrayProcess::processId() const
@@ -152,31 +293,87 @@ void XrayProcess::setSocksPortHint(int port)
     m_socksPortHint = port;
 }
 
-void XrayProcess::fail(const QString &code, const QString &detail)
+QString XrayProcess::geoAssetDirectory(const QString &corePath)
 {
-    m_lastErrorCode = code;
-    m_lastErrorDetail = detail;
+    QStringList candidates;
+    const QString envDir = qEnvironmentVariable("XRAY_LOCATION_ASSET").trimmed();
+    if (!envDir.isEmpty()) {
+        candidates << envDir;
+    }
+    candidates << Paths::dataDir();
+    if (!corePath.trimmed().isEmpty()) {
+        candidates << QFileInfo(corePath).absolutePath();
+    }
+    candidates << QStringLiteral("/usr/share/xray")
+               << QStringLiteral("/usr/local/share/xray")
+               << QStringLiteral("/usr/share/v2ray")
+               << QStringLiteral("/usr/local/share/v2ray")
+               << QStringLiteral("/opt/share/xray")
+               << QStringLiteral("/opt/share/v2ray");
 
-    const QString line = QStringLiteral("[错误] %1 %2").arg(code, detail);
-    AppLog::instance().error(line);
-    emit logLine(line);
-
-    if (m_proc != nullptr && m_proc->state() != QProcess::NotRunning) {
-        m_stopRequested = true;
-        m_proc->terminate();
-        if (!m_proc->waitForFinished(kTerminateWaitMs)) {
-            m_proc->kill();
-            m_proc->waitForFinished(kKillWaitMs);
+    for (const QString &candidate : candidates) {
+        if (candidate.trimmed().isEmpty()) {
+            continue;
+        }
+        const QDir dir(candidate);
+        if (QFileInfo(dir.filePath(QStringLiteral("geoip.dat"))).isFile()
+            && QFileInfo(dir.filePath(QStringLiteral("geosite.dat"))).isFile()) {
+            return dir.absolutePath();
         }
     }
-    if (m_readyTimer->isActive()) {
-        m_readyTimer->stop();
+    return QString();
+}
+
+void XrayProcess::detectCoreContext(const QJsonObject &config, bool *reality,
+                                    bool *hysteria)
+{
+    if (reality != nullptr) {
+        *reality = false;
     }
-    if (m_probeTimer->isActive()) {
-        m_probeTimer->stop();
+    if (hysteria != nullptr) {
+        *hysteria = false;
     }
+    const QJsonArray outbounds = config.value(QStringLiteral("outbounds")).toArray();
+    for (const QJsonValue &value : outbounds) {
+        const QJsonObject outbound = value.toObject();
+        const QString protocol = outbound.value(QStringLiteral("protocol")).toString();
+        const QString security = outbound.value(QStringLiteral("streamSettings"))
+                                     .toObject()
+                                     .value(QStringLiteral("security"))
+                                     .toString();
+        if (hysteria != nullptr && protocol == QLatin1String("hysteria")) {
+            *hysteria = true;
+        }
+        if (reality != nullptr && security == QLatin1String("reality")) {
+            *reality = true;
+        }
+    }
+}
+
+void XrayProcess::fail(const QString &code, const QString &detail,
+                       const QString &logDetail)
+{
+    if (m_state == State::Failed && !m_lastErrorCode.isEmpty()) {
+        return;
+    }
+
+    m_lastErrorCode = code;
+    m_lastErrorDetail = detail;
+    m_stopRequested = true;
+    ++m_generation;
+
+    stopAllTimers();
+    abortProbeCycle();
+    clearProbeSockets();
+    destroyProcess(m_testProc, false);
+    destroyProcess(m_proc, true);
     removePidFile();
     releaseSingleInstanceLock();
+
+    const QString resolvedLogDetail = resolveFailureLogDetail(code, detail, logDetail);
+    const QString line = QStringLiteral("[error] %1 %2").arg(code, resolvedLogDetail);
+    AppLog::instance().error(line);
+    emit logLine(line);
 
     setState(State::Failed);
     emit errorOccurred(detail, code);
@@ -184,8 +381,10 @@ void XrayProcess::fail(const QString &code, const QString &detail)
 
 void XrayProcess::appendDiagnosticText(const QString &line, bool isTestPhase)
 {
+    if (line.isEmpty()) {
+        return;
+    }
     QString &sink = isTestPhase ? m_collectedTestOutput : m_lastCoreOutput;
-    constexpr int kMaxDiagnostic = 32 * 1024;
     if (sink.size() >= kMaxDiagnostic) {
         return;
     }
@@ -193,33 +392,73 @@ void XrayProcess::appendDiagnosticText(const QString &line, bool isTestPhase)
     sink += QLatin1Char('\n');
 }
 
-void XrayProcess::emitOutputLines(const QString &text, const QString &prefix, bool collect)
+void XrayProcess::emitOutputLine(const QString &line, const QString &prefix, bool collect)
 {
-    m_partial += text;
-    int newlineIndex = m_partial.indexOf(QLatin1Char('\n'));
+    appendDiagnosticText(line, collect);
+    if (line.trimmed().isEmpty()) {
+        return;
+    }
+
+    AppLog::Level level = AppLog::Level::Info;
+    if (line.contains(QStringLiteral("[Error]"), Qt::CaseInsensitive)) {
+        level = AppLog::Level::Error;
+    } else if (line.contains(QStringLiteral("[Warning]"), Qt::CaseInsensitive)) {
+        level = AppLog::Level::Warn;
+    }
+
+    const QString safe = Redact::logLine(line);
+    const QString out = prefix.isEmpty() ? safe : prefix + safe;
+    AppLog::instance().log(level, out);
+    emit logLine(out);
+}
+
+void XrayProcess::emitOutputBytes(const QByteArray &bytes, const QString &prefix, bool collect)
+{
+    m_partialBytes.append(bytes);
+    int newlineIndex = m_partialBytes.indexOf('\n');
     while (newlineIndex >= 0) {
-        QString line = m_partial.left(newlineIndex);
-        m_partial.remove(0, newlineIndex + 1);
-        line.remove(QLatin1Char('\r'));
-        appendDiagnosticText(line, collect);
-        if (!line.trimmed().isEmpty()) {
-            m_lastLogLine = line;
-            ++m_logLineCounter;
-            const QString safe = Redact::logLine(line);
-            const QString out = prefix.isEmpty() ? safe : prefix + safe;
-            AppLog::instance().info(out);
-            emit logLine(out);
+        QByteArray raw = m_partialBytes.left(newlineIndex);
+        m_partialBytes.remove(0, newlineIndex + 1);
+        if (raw.endsWith('\r')) {
+            raw.chop(1);
         }
-        newlineIndex = m_partial.indexOf(QLatin1Char('\n'));
+        emitOutputLine(QString::fromUtf8(raw), prefix, collect);
+        newlineIndex = m_partialBytes.indexOf('\n');
     }
-    constexpr int kMaxPartial = 64 * 1024;
-    if (m_partial.size() > kMaxPartial) {
-        appendDiagnosticText(m_partial, collect);
-        const QString safe = Redact::logLine(m_partial);
-        AppLog::instance().info(safe);
-        emit logLine(safe);
-        m_partial.clear();
+
+    if (m_partialBytes.size() > kMaxBufferedBytes) {
+        QByteArray raw = m_partialBytes;
+        m_partialBytes.clear();
+        if (raw.endsWith('\r')) {
+            raw.chop(1);
+        }
+        emitOutputLine(QString::fromUtf8(raw), prefix, collect);
     }
+}
+
+void XrayProcess::flushPartialBytes(const QString &prefix, bool collect)
+{
+    if (m_partialBytes.isEmpty()) {
+        return;
+    }
+    QByteArray raw = m_partialBytes;
+    m_partialBytes.clear();
+    if (raw.endsWith('\r')) {
+        raw.chop(1);
+    }
+    emitOutputLine(QString::fromUtf8(raw), prefix, collect);
+}
+
+void XrayProcess::drainOutput(QProcess *process, const QString &prefix, bool collect)
+{
+    if (process == nullptr) {
+        return;
+    }
+    const QByteArray remaining = process->readAllStandardOutput();
+    if (!remaining.isEmpty()) {
+        emitOutputBytes(remaining, prefix, collect);
+    }
+    flushPartialBytes(prefix, collect);
 }
 
 bool XrayProcess::acquireSingleInstanceLock()
@@ -236,10 +475,13 @@ bool XrayProcess::acquireSingleInstanceLock()
     QString appName;
     if (m_lock->getLockInfo(&pid, &host, &appName) && pid > 0) {
         fail(QString::fromLatin1(kCodeBusy031),
-             QStringLiteral("另一个 Xraya 实例正在运行（pid=%1，主机 %2）").arg(pid).arg(host));
+             QStringLiteral("另一个 Xraya 实例正在运行（pid=%1，主机 %2）").arg(pid).arg(host),
+             QStringLiteral("Another Xraya instance holds the single-instance lock (pid=%1)")
+                 .arg(pid));
     } else {
         fail(QString::fromLatin1(kCodeBusy031),
-             QStringLiteral("另一个 Xraya 实例正在运行（单实例锁被占用）"));
+             QStringLiteral("另一个 Xraya 实例正在运行（单实例锁被占用）"),
+             QStringLiteral("Another Xraya instance holds the single-instance lock"));
     }
     return false;
 }
@@ -272,7 +514,23 @@ void XrayProcess::reapOrphanCore()
     }
 
 #ifdef Q_OS_UNIX
-    auto isAlive = [pid]() { return ::kill(static_cast<pid_t>(pid), 0) == 0; };
+    auto isAlive = [pid]() {
+        if (::kill(static_cast<pid_t>(pid), 0) != 0) {
+            return false;
+        }
+        QFile statFile(QStringLiteral("/proc/%1/stat").arg(pid));
+        if (statFile.open(QIODevice::ReadOnly)) {
+            const QByteArray stat = statFile.readAll();
+            const qsizetype closeParen = stat.lastIndexOf(')');
+            if (closeParen >= 0 && closeParen + 2 < stat.size()) {
+                const char state = stat.at(closeParen + 2);
+                if (state == 'Z' || state == 'X') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
 
     if (!isAlive()) {
         QFile::remove(pidPath);
@@ -291,14 +549,17 @@ void XrayProcess::reapOrphanCore()
     }
 
     if (!looksLikeCore) {
-        AppLog::instance().warn(
-            QStringLiteral("残留 pid 文件指向的进程（pid=%1）不是内核，只清理 pid 文件").arg(pid));
+        const QString line = QStringLiteral(
+            "[warn] Stale pid file points to a non-core process (pid=%1); "
+            "removing pid file only").arg(pid);
+        AppLog::instance().warn(line);
+        emit logLine(line);
         QFile::remove(pidPath);
         return;
     }
-
     const QString note =
-        QStringLiteral("[清理] 发现上次残留的内核进程（pid=%1），先终止再启动").arg(pid);
+        QStringLiteral("[cleanup] Found stale core process (pid=%1); terminating before start")
+            .arg(pid);
     AppLog::instance().warn(note);
     emit logLine(note);
 
@@ -312,7 +573,8 @@ void XrayProcess::reapOrphanCore()
     }
     if (isAlive()) {
         const QString killNote =
-            QStringLiteral("[清理] 残留内核 %1 ms 内未退出，改用 SIGKILL").arg(kOrphanWaitMs);
+            QStringLiteral("[cleanup] Stale core process %1 did not exit within %2 ms; "
+                           "sending SIGKILL").arg(pid).arg(kOrphanWaitMs);
         AppLog::instance().warn(killNote);
         emit logLine(killNote);
         ::kill(static_cast<pid_t>(pid), SIGKILL);
@@ -332,13 +594,15 @@ bool XrayProcess::validateCorePath(const QString &corePath)
 {
     if (corePath.trimmed().isEmpty()) {
         fail(QString::fromLatin1(kCodeMissing021),
-             QStringLiteral("尚未设置 Xray 内核：请点『内核』选择可执行文件"));
+             QStringLiteral("尚未设置 Xray 内核：请点『内核』选择可执行文件"),
+             QStringLiteral("Xray core executable path is not configured"));
         return false;
     }
     const QFileInfo info(corePath);
     if (!info.exists() || !info.isFile() || !info.isExecutable()) {
         fail(QString::fromLatin1(kCodeMissing021),
-             QStringLiteral("内核文件不可用：%1（不存在或无执行权限）").arg(corePath));
+             QStringLiteral("内核文件不可用：%1（不存在或无执行权限）").arg(corePath),
+             QStringLiteral("Xray core executable is missing or not executable"));
         return false;
     }
     return true;
@@ -351,252 +615,275 @@ bool XrayProcess::persistConfig(const QJsonObject &config)
     QSaveFile file(m_configPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         fail(QStringLiteral("XE-CFG-WRITE-050"),
-             QStringLiteral("配置文件写入失败：%1").arg(file.errorString()));
+             QStringLiteral("配置文件写入失败：%1").arg(file.errorString()),
+             QStringLiteral("Failed to write Xray configuration file"));
         return false;
     }
     file.write(QJsonDocument(config).toJson(QJsonDocument::Indented));
     if (!file.commit()) {
         fail(QStringLiteral("XE-CFG-WRITE-050"),
-             QStringLiteral("配置文件写入失败：%1").arg(file.errorString()));
+             QStringLiteral("配置文件写入失败：%1").arg(file.errorString()),
+             QStringLiteral("Failed to write Xray configuration file"));
         return false;
     }
     if (!QFile::setPermissions(m_configPath,
                                QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
         const QString warn =
-            QStringLiteral("[提示] 无法把配置权限收紧到 0600：%1").arg(m_configPath);
+            QStringLiteral("[warn] Could not tighten Xray config permissions to 0600");
         AppLog::instance().warn(warn);
         emit logLine(warn);
     }
     return true;
 }
 
-int XrayProcess::socksPortFromConfig(const QJsonObject &config) const
+void XrayProcess::parseInboundPorts(const QJsonObject &config)
 {
-    if (m_socksPortHint > 0) {
-        return m_socksPortHint;
-    }
-    for (const QJsonValue &v : config.value(QStringLiteral("inbounds")).toArray()) {
-        const QJsonObject in = v.toObject();
-        if (in.value(QStringLiteral("protocol")).toString() == QLatin1String("socks")) {
-            return in.value(QStringLiteral("port")).toInt();
+    m_socksPort = 0;
+    m_httpPort = 0;
+    m_apiPort = 0;
+
+    for (const QJsonValue &value : config.value(QStringLiteral("inbounds")).toArray()) {
+        const QJsonObject inbound = value.toObject();
+        const int port = inbound.value(QStringLiteral("port")).toInt(0);
+        if (port < 1 || port > 65535) {
+            continue;
+        }
+        const QString protocol = inbound.value(QStringLiteral("protocol")).toString();
+        const QString tag = inbound.value(QStringLiteral("tag")).toString();
+        if (protocol == QLatin1String("socks") && m_socksPort <= 0) {
+            m_socksPort = port;
+        } else if (protocol == QLatin1String("http") && m_httpPort <= 0) {
+            m_httpPort = port;
+        } else if ((tag == QLatin1String("api-in")
+                    || (protocol == QLatin1String("dokodemo-door")
+                        && tag.contains(QLatin1String("api"))))
+                   && m_apiPort <= 0) {
+            m_apiPort = port;
         }
     }
-    return 0;
+
+    if (m_socksPort <= 0 && m_socksPortHint > 0) {
+        m_socksPort = m_socksPortHint;
+    }
 }
 
 void XrayProcess::runConfigTest()
 {
     m_collectedTestOutput.clear();
-    m_partial.clear();
+    m_partialBytes.clear();
 
-    m_testProc = new QProcess(this);
-    m_testProc->setProcessChannelMode(QProcess::MergedChannels);
-    applyAssetEnvironment(m_testProc);
+    QProcess *process = new QProcess(this);
+    m_testProc = process;
+    const quint64 generation = m_generation;
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    configureChildForParentDeath(process);
+    applyAssetEnvironment(process, m_corePath);
 
-    connect(m_testProc, &QProcess::readyReadStandardOutput, this, [this]() {
-        if (m_testProc == nullptr) {
+    connect(process, &QProcess::readyRead, this, [this, process, generation]() {
+        if (m_testProc != process || generation != m_generation) {
             return;
         }
-        const QString text = QString::fromUtf8(m_testProc->readAllStandardOutput());
-        emitOutputLines(text, QString::fromUtf8(kTestPrefix), true);
-    });
-
-    connect(m_testProc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
-        if (err != QProcess::FailedToStart || m_testProc == nullptr) {
-            return;
+        const QByteArray bytes = process->readAllStandardOutput();
+        if (!bytes.isEmpty()) {
+            emitOutputBytes(bytes, QString::fromLatin1(kTestPrefix), true);
         }
-        m_testProc->deleteLater();
-        m_testProc = nullptr;
-        fail(QString::fromLatin1(kCodeMissing021),
-             QStringLiteral("内核无法执行：%1（可能是架构不符或缺少运行库）").arg(m_corePath));
     });
 
-    connect(m_testProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this](int exitCode, QProcess::ExitStatus status) {
-                if (m_testProc == nullptr) {
+    connect(process, &QProcess::errorOccurred, this,
+            [this, process, generation](QProcess::ProcessError error) {
+                if (m_testProc != process || generation != m_generation) {
                     return;
                 }
-                const QString tail = QString::fromUtf8(m_testProc->readAllStandardOutput());
-                if (!tail.isEmpty()) {
-                    emitOutputLines(tail, QString::fromUtf8(kTestPrefix), true);
+                if (error != QProcess::FailedToStart) {
+                    return;
                 }
-                m_testProc->deleteLater();
                 m_testProc = nullptr;
-
-                if (status != QProcess::NormalExit) {
-                    fail(QString::fromLatin1(kCodeStart023),
-                         QStringLiteral("配置校验失败：校验进程异常终止（可能是内核崩溃）"));
-                    return;
-                }
-
-                if (exitCode == 0) {
-                    launchCore();
-                    return;
-                }
-                fail(QString::fromLatin1(kCodeStart023),
-                     translateCoreMessage(m_collectedTestOutput, m_realityContext,
-                                          m_hysteriaContext));
+                m_testTimer->stop();
+                process->disconnect(this);
+                process->deleteLater();
+                fail(QString::fromLatin1(kCodeMissing021),
+                     QStringLiteral("内核无法执行：%1（可能是架构不符或缺少运行库）")
+                         .arg(m_corePath),
+                     QStringLiteral("Xray core test process failed to start"));
             });
 
-    QStringList args;
-    args << QStringLiteral("run") << QStringLiteral("-c") << m_configPath
-         << QStringLiteral("-test");
-    m_testProc->start(m_corePath, args);
-    if (!m_testProc->waitForStarted(kTestTimeoutMs)) {
-        if (m_lastErrorCode.isEmpty()) {
-            fail(QString::fromLatin1(kCodeStart023),
-                 QStringLiteral("配置校验失败：内核无法启动（%1 内未起来）").arg(kTestTimeoutMs));
-        }
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, generation](int exitCode, QProcess::ExitStatus status) {
+                if (m_testProc != process || generation != m_generation) {
+                    return;
+                }
+                onTestFinished(process, generation, exitCode, status);
+            });
+
+    m_testTimer->start(m_testTimeoutMs);
+    process->start(m_corePath,
+                   {QStringLiteral("run"), QStringLiteral("-c"), m_configPath,
+                    QStringLiteral("-test")});
+}
+
+void XrayProcess::onTestFinished(QProcess *process, quint64 generation, int exitCode,
+                                 QProcess::ExitStatus status)
+{
+    if (m_testProc != process || generation != m_generation) {
+        return;
+    }
+    m_testProc = nullptr;
+    m_testTimer->stop();
+    process->disconnect(this);
+    drainOutput(process, QString::fromLatin1(kTestPrefix), true);
+    process->deleteLater();
+
+    if (m_stopRequested || generation != m_generation || m_state != State::Starting) {
         return;
     }
 
-    QTimer::singleShot(kTestTimeoutMs, this, [this]() {
-        if (m_testProc == nullptr) {
-            return;
-        }
-        if (m_testProc->state() == QProcess::NotRunning) {
-            return;
-        }
-        m_testProc->kill();
-        m_testProc->waitForFinished(kKillWaitMs);
-        m_testProc->deleteLater();
-        m_testProc = nullptr;
+    if (status != QProcess::NormalExit) {
         fail(QString::fromLatin1(kCodeStart023),
-             QStringLiteral("配置校验超时（%1 秒）：内核在 -test 阶段卡住")
-                 .arg(kTestTimeoutMs / 1000));
-    });
+             QStringLiteral("配置校验失败：校验进程异常终止（可能是内核崩溃）"),
+             QStringLiteral("Configuration test process terminated abnormally"));
+        return;
+    }
+
+    if (exitCode == 0) {
+        launchCore();
+        return;
+    }
+
+    fail(QString::fromLatin1(kCodeStart023),
+         translateCoreMessage(m_collectedTestOutput, m_realityContext, m_hysteriaContext),
+         QStringLiteral("Configuration test failed (exit=%1)").arg(exitCode));
+}
+
+void XrayProcess::onTestTimeout(quint64 generation)
+{
+    if (m_state != State::Starting || generation != m_generation || m_testProc == nullptr) {
+        return;
+    }
+
+    QProcess *process = m_testProc;
+    m_testProc = nullptr;
+    process->disconnect(this);
+    drainOutput(process, QString::fromLatin1(kTestPrefix), true);
+    if (process->state() != QProcess::NotRunning) {
+        process->kill();
+        process->waitForFinished(kKillWaitMs);
+    }
+    process->deleteLater();
+
+    fail(QString::fromLatin1(kCodeStart023),
+         QStringLiteral("配置校验超时（%1 秒）：内核在 -test 阶段卡住")
+             .arg(m_testTimeoutMs / 1000),
+         QStringLiteral("Configuration test timed out after %1 ms").arg(m_testTimeoutMs));
 }
 
 void XrayProcess::launchCore()
 {
-    setState(State::Starting);
+    if (m_socksPort <= 0 || m_httpPort <= 0) {
+        fail(QString::fromLatin1(kCodeStart023),
+             QStringLiteral("内核配置缺少本地 socks/http 入站端口"),
+             QStringLiteral("Core configuration does not define both socks and http ports"));
+        return;
+    }
 
-    m_partial.clear();
-    m_stopRequested = false;
-    m_proc = new QProcess(this);
-    m_proc->setProcessChannelMode(QProcess::MergedChannels);
-    applyAssetEnvironment(m_proc);
+    m_partialBytes.clear();
+    m_consecutiveProbeSuccesses = 0;
 
-    connect(m_proc, &QProcess::readyReadStandardOutput, this, [this]() {
-        if (m_proc == nullptr) {
+    QProcess *process = new QProcess(this);
+    m_proc = process;
+    const quint64 generation = m_generation;
+    process->setProcessChannelMode(QProcess::MergedChannels);
+    configureChildForParentDeath(process);
+    applyAssetEnvironment(process, m_corePath);
+
+    connect(process, &QProcess::readyRead, this, [this, process, generation]() {
+        if (m_proc != process || generation != m_generation) {
             return;
         }
-        const QString text = QString::fromUtf8(m_proc->readAllStandardOutput());
-        const int before = m_logLineCounter;
-        emitOutputLines(text, QString(), false);
-        if (m_logLineCounter != before) {
-            checkStartedKeyword();
+        const QByteArray bytes = process->readAllStandardOutput();
+        if (!bytes.isEmpty()) {
+            emitOutputBytes(bytes, QString(), false);
         }
     });
 
-    connect(m_proc, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
-        if (err == QProcess::FailedToStart) {
-            fail(QString::fromLatin1(kCodeMissing021),
-                 QStringLiteral("内核无法执行：%1（可能是架构不符或缺少运行库）").arg(m_corePath));
+    connect(process, &QProcess::started, this, [this, process, generation]() {
+        if (m_proc != process || generation != m_generation) {
+            return;
         }
+        onCoreStarted(process, generation);
     });
 
-    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this](int exitCode, QProcess::ExitStatus status) { onFinished(exitCode, status); });
+    connect(process, &QProcess::errorOccurred, this,
+            [this, process, generation](QProcess::ProcessError error) {
+                if (m_proc != process || generation != m_generation) {
+                    return;
+                }
+                onCoreError(process, generation, error);
+            });
 
-    m_proc->start(m_corePath,
-                  {QStringLiteral("run"), QStringLiteral("-c"), m_configPath});
-    if (!m_proc->waitForStarted(kReadyTimeoutMs)) {
-        if (m_lastErrorCode.isEmpty()) {
-            fail(QString::fromLatin1(kCodeStart023),
-                 QStringLiteral("内核启动失败：进程无法拉起（%1 内未起来）").arg(kReadyTimeoutMs));
-        }
-        return;
-    }
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, process, generation](int exitCode, QProcess::ExitStatus status) {
+                if (m_proc != process || generation != m_generation) {
+                    return;
+                }
+                onCoreFinished(process, generation, exitCode, status);
+            });
 
-    writePidFile(m_proc->processId());
-
-    startReadyTimer();
+    m_readyTimer->start(m_readyTimeoutMs);
+    process->start(m_corePath,
+                   {QStringLiteral("run"), QStringLiteral("-c"), m_configPath});
 }
 
-void XrayProcess::startReadyTimer()
+void XrayProcess::onCoreStarted(QProcess *process, quint64 generation)
 {
-    m_readyTimer->start(kReadyTimeoutMs);
-    if (m_socksPort > 0) {
-        m_probeTimer->start(kPortProbeIntervalMs);
+    if (m_proc != process || generation != m_generation || m_state != State::Starting) {
+        return;
     }
+    writePidFile(process->processId());
+    m_consecutiveProbeSuccesses = 0;
+    m_probeTimer->start(m_probeIntervalMs);
 }
 
-void XrayProcess::probeSocksPort()
+void XrayProcess::onCoreError(QProcess *process, quint64 generation,
+                              QProcess::ProcessError error)
 {
-    if (m_state != State::Starting || m_socksPort <= 0) {
-        m_probeTimer->stop();
+    if (m_proc != process || generation != m_generation) {
         return;
     }
-    if (m_probeSocket != nullptr) {
+    if (error != QProcess::FailedToStart) {
         return;
     }
-    auto *socket = new QTcpSocket(this);
-    m_probeSocket = socket;
-    connect(socket, &QTcpSocket::connected, this, [this, socket]() {
-        if (m_probeSocket == socket) {
-            m_probeSocket = nullptr;
-        }
-        socket->abort();
-        socket->deleteLater();
-        checkReady();
-    });
-    connect(socket, &QTcpSocket::errorOccurred, this, [this, socket]() {
-        if (m_probeSocket == socket) {
-            m_probeSocket = nullptr;
-        }
-        socket->deleteLater();
-    });
-    socket->connectToHost(QHostAddress::LocalHost, static_cast<quint16>(m_socksPort));
+
+    m_proc = nullptr;
+    stopRuntimeTimers();
+    process->disconnect(this);
+    process->deleteLater();
+    fail(QString::fromLatin1(kCodeMissing021),
+         QStringLiteral("内核无法执行：%1（可能是架构不符或缺少运行库）").arg(m_corePath),
+         QStringLiteral("Failed to start Xray core process"));
 }
 
-void XrayProcess::checkStartedKeyword()
+void XrayProcess::onCoreFinished(QProcess *process, quint64 generation, int exitCode,
+                                 QProcess::ExitStatus status)
 {
-    if (m_state != State::Starting) {
+    if (m_proc != process || generation != m_generation) {
         return;
     }
-    if (!m_lastLogLine.contains(QLatin1String(kStartedKeyword), Qt::CaseInsensitive)) {
-        return;
-    }
-    checkReady();
-}
 
-void XrayProcess::checkReady()
-{
-    if (m_state != State::Starting) {
-        return;
-    }
-    m_readyTimer->stop();
-    if (m_probeTimer->isActive()) {
-        m_probeTimer->stop();
-    }
-    setState(State::Running);
-    emit ready();
-    emit started();
-}
+    m_proc = nullptr;
+    process->disconnect(this);
+    drainOutput(process, QString(), false);
+    process->deleteLater();
 
-void XrayProcess::onFinished(int exitCode, QProcess::ExitStatus status)
-{
-    if (m_proc != nullptr) {
-        const QString tail = QString::fromUtf8(m_proc->readAllStandardOutput());
-        if (!tail.isEmpty()) {
-            emitOutputLines(tail, QString(), false);
-        }
-    }
-
+    stopRuntimeTimers();
+    abortProbeCycle();
     removePidFile();
-    if (m_probeTimer->isActive()) {
-        m_probeTimer->stop();
-    }
+    m_lastExitCode = exitCode;
 
     if (m_stopRequested) {
-        m_lastExitCode = exitCode;
         return;
     }
 
-    m_lastExitCode = exitCode;
     const bool crashed = (status == QProcess::CrashExit);
-
     QString detail;
     if (crashed) {
         detail = QStringLiteral("内核意外退出（exit=%1，崩溃）").arg(exitCode);
@@ -605,24 +892,191 @@ void XrayProcess::onFinished(int exitCode, QProcess::ExitStatus status)
     } else {
         detail = QStringLiteral("内核意外退出（exit=0，但进程不该自行结束）");
     }
-    const QString translated = translateCoreMessage(m_lastCoreOutput, m_realityContext,
-                                                     m_hysteriaContext);
+    const QString translated =
+        translateCoreMessage(m_lastCoreOutput, m_realityContext, m_hysteriaContext);
     if (!translated.isEmpty()) {
         detail += QStringLiteral("；") + translated;
     }
-    fail(QString::fromLatin1(kCodeStart023), detail);
+
+    const QString logDetail =
+        QStringLiteral("Xray core exited unexpectedly (exit=%1, status=%2)")
+            .arg(exitCode)
+            .arg(crashed ? QStringLiteral("crashed") : QStringLiteral("normal"));
+    fail(QString::fromLatin1(kCodeStart023), detail, logDetail);
+}
+
+void XrayProcess::onReadyTimeout()
+{
+    if (m_state != State::Starting) {
+        return;
+    }
+    if (m_proc != nullptr) {
+        drainOutput(m_proc, QString(), false);
+    }
+    fail(QString::fromLatin1(kCodeStart023),
+         QStringLiteral("内核启动超时（本地 socks/http 端口在 %1 ms 内未就绪）")
+             .arg(m_readyTimeoutMs),
+         QStringLiteral("Core readiness timeout after %1 ms (socks=%2, http=%3)")
+             .arg(m_readyTimeoutMs)
+             .arg(m_socksPort)
+             .arg(m_httpPort));
+}
+
+void XrayProcess::clearProbeSockets()
+{
+    if (m_socksProbeSocket != nullptr) {
+        QTcpSocket *socket = m_socksProbeSocket;
+        m_socksProbeSocket = nullptr;
+        QObject::disconnect(socket, nullptr, this, nullptr);
+        socket->abort();
+        socket->deleteLater();
+    }
+    if (m_httpProbeSocket != nullptr) {
+        QTcpSocket *socket = m_httpProbeSocket;
+        m_httpProbeSocket = nullptr;
+        QObject::disconnect(socket, nullptr, this, nullptr);
+        socket->abort();
+        socket->deleteLater();
+    }
+}
+
+void XrayProcess::abortProbeCycle()
+{
+    ++m_probeCycleId;
+    m_probeCycleInFlight = false;
+    m_probeSocksOk = false;
+    m_probeHttpOk = false;
+    if (m_probeCycleTimer != nullptr) {
+        m_probeCycleTimer->stop();
+    }
+    clearProbeSockets();
+}
+
+void XrayProcess::probePorts()
+{
+    if (m_state != State::Starting) {
+        if (m_probeTimer != nullptr) {
+            m_probeTimer->stop();
+        }
+        return;
+    }
+    if (m_proc == nullptr || m_proc->state() != QProcess::Running
+        || m_socksPort <= 0 || m_httpPort <= 0 || m_probeCycleInFlight) {
+        return;
+    }
+
+    const quint64 cycleId = ++m_probeCycleId;
+    m_probeCycleInFlight = true;
+    m_probeSocksOk = false;
+    m_probeHttpOk = false;
+
+    auto *socks = new QTcpSocket(this);
+    auto *http = new QTcpSocket(this);
+    m_socksProbeSocket = socks;
+    m_httpProbeSocket = http;
+
+    auto wireSocket = [this, cycleId](QTcpSocket *socket, bool isSocks) {
+        connect(socket, &QTcpSocket::connected, this,
+                [this, socket, isSocks, cycleId]() {
+                    QTcpSocket *&slot =
+                        isSocks ? m_socksProbeSocket : m_httpProbeSocket;
+                    if (slot != socket) {
+                        return;
+                    }
+                    slot = nullptr;
+                    socket->disconnect(this);
+                    socket->abort();
+                    socket->deleteLater();
+                    handleProbeSocketResult(isSocks, true, cycleId);
+                });
+        connect(socket, &QTcpSocket::errorOccurred, this,
+                [this, socket, isSocks, cycleId](QAbstractSocket::SocketError) {
+                    QTcpSocket *&slot =
+                        isSocks ? m_socksProbeSocket : m_httpProbeSocket;
+                    if (slot != socket) {
+                        return;
+                    }
+                    slot = nullptr;
+                    socket->disconnect(this);
+                    socket->deleteLater();
+                    handleProbeSocketResult(isSocks, false, cycleId);
+                });
+    };
+
+    wireSocket(socks, true);
+    wireSocket(http, false);
+    m_probeCycleTimer->start(m_probeCycleTimeoutMs);
+    socks->connectToHost(QHostAddress::LocalHost, static_cast<quint16>(m_socksPort));
+    http->connectToHost(QHostAddress::LocalHost, static_cast<quint16>(m_httpPort));
+}
+
+void XrayProcess::handleProbeSocketResult(bool socks, bool connected, quint64 cycleId)
+{
+    if (m_state != State::Starting || cycleId != m_probeCycleId
+        || !m_probeCycleInFlight) {
+        return;
+    }
+    if (!connected) {
+        finishProbeCycle(false);
+        return;
+    }
+    if (socks) {
+        m_probeSocksOk = true;
+    } else {
+        m_probeHttpOk = true;
+    }
+    if (m_probeSocksOk && m_probeHttpOk) {
+        finishProbeCycle(true);
+    }
+}
+
+void XrayProcess::finishProbeCycle(bool success)
+{
+    if (!m_probeCycleInFlight) {
+        return;
+    }
+    m_probeCycleInFlight = false;
+    ++m_probeCycleId;
+    if (m_probeCycleTimer != nullptr) {
+        m_probeCycleTimer->stop();
+    }
+    clearProbeSockets();
+
+    if (success) {
+        ++m_consecutiveProbeSuccesses;
+        if (m_consecutiveProbeSuccesses >= m_requiredProbeSuccesses) {
+            checkReady();
+        }
+    } else {
+        m_consecutiveProbeSuccesses = 0;
+    }
+}
+
+void XrayProcess::checkReady()
+{
+    if (m_state != State::Starting || m_proc == nullptr
+        || m_proc->state() != QProcess::Running || m_proc->processId() <= 0
+        || m_socksPort <= 0 || m_httpPort <= 0
+        || m_consecutiveProbeSuccesses < m_requiredProbeSuccesses) {
+        return;
+    }
+    stopRuntimeTimers();
+    abortProbeCycle();
+    setState(State::Running);
+    emit ready();
+    emit started();
 }
 
 void XrayProcess::writePidFile(qint64 pid)
 {
     const QString path = Paths::corePidFile();
     QDir().mkpath(Paths::runtimeDir());
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return;
     }
-    f.write(QByteArray::number(pid));
-    f.close();
+    file.write(QByteArray::number(pid));
+    file.close();
     QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 }
 
@@ -638,51 +1092,52 @@ void XrayProcess::start(const QString &corePath, const QJsonObject &config)
 {
     if (m_state == State::Starting || m_state == State::Running
         || m_state == State::Stopping) {
-        const QString line = QStringLiteral("[忽略] 内核已在 %1 状态，忽略重复启动请求")
-                                 .arg(stateName(m_state));
+        const QString line =
+            QStringLiteral("[info] Core is already %1; ignoring start request")
+                .arg(stateKey(m_state));
         AppLog::instance().info(line);
         emit logLine(line);
         return;
     }
 
-    if (m_proc != nullptr) {
-        m_proc->disconnect(this);
-        if (m_proc->state() != QProcess::NotRunning) {
-            m_proc->kill();
-            m_proc->waitForFinished(kKillWaitMs);
-        }
-        m_proc->deleteLater();
-        m_proc = nullptr;
-    }
+    stopAllTimers();
+    abortProbeCycle();
+    clearProbeSockets();
+    destroyProcess(m_testProc, false);
+    destroyProcess(m_proc, false);
+    releaseSingleInstanceLock();
+
     m_lastErrorCode.clear();
     m_lastErrorDetail.clear();
     m_lastCoreOutput.clear();
+    m_collectedTestOutput.clear();
+    m_partialBytes.clear();
+    m_lastExitCode = 0;
     m_stopRequested = false;
-
+    m_consecutiveProbeSuccesses = 0;
+    m_probeCycleInFlight = false;
     m_corePath = corePath;
     m_config = config;
     m_configPath.clear();
 
-    m_realityContext = false;
-    m_hysteriaContext = false;
-    const QJsonArray outbounds = config.value(QStringLiteral("outbounds")).toArray();
-    if (!outbounds.isEmpty()) {
-        const QJsonObject out = outbounds.first().toObject();
-        const QString protocol = out.value(QStringLiteral("protocol")).toString();
-        const QString security = out.value(QStringLiteral("streamSettings"))
-                                     .toObject()
-                                     .value(QStringLiteral("security"))
-                                     .toString();
-        m_hysteriaContext = (protocol == QLatin1String("hysteria"));
-        m_realityContext = (security == QLatin1String("reality"));
-    }
-    m_socksPort = socksPortFromConfig(config);
+    bool realityContext = false;
+    bool hysteriaContext = false;
+    detectCoreContext(config, &realityContext, &hysteriaContext);
+    m_realityContext = realityContext;
+    m_hysteriaContext = hysteriaContext;
+    parseInboundPorts(config);
+
+    ++m_generation;
+    setState(State::Starting);
 
     if (!acquireSingleInstanceLock()) {
         return;
     }
 
+    // Reap the stale pid before removing the pid file: removePidFile() would
+    // erase the only record of the previous core and turn this into a no-op.
     reapOrphanCore();
+    removePidFile();
 
     if (!validateCorePath(corePath)) {
         return;
@@ -698,7 +1153,7 @@ void XrayProcess::start(const QString &corePath, const QJsonObject &config)
 void XrayProcess::stop()
 {
     if (m_state == State::Idle) {
-        const QString line = QStringLiteral("[信息] 已处于停止状态");
+        const QString line = QStringLiteral("[info] Already stopped");
         AppLog::instance().info(line);
         emit logLine(line);
         emit stopped(0);
@@ -706,7 +1161,13 @@ void XrayProcess::stop()
     }
 
     if (m_state == State::Failed) {
-        m_state = State::Failed;
+        stopAllTimers();
+        abortProbeCycle();
+        clearProbeSockets();
+        destroyProcess(m_testProc, false);
+        destroyProcess(m_proc, false);
+        removePidFile();
+        releaseSingleInstanceLock();
         setState(State::Idle);
         emit stopped(0);
         return;
@@ -714,33 +1175,42 @@ void XrayProcess::stop()
 
     setState(State::Stopping);
     m_stopRequested = true;
+    ++m_generation;
+    stopAllTimers();
+    abortProbeCycle();
+    clearProbeSockets();
+
+    destroyProcess(m_testProc, false);
 
     int exitCode = 0;
-    if (m_proc != nullptr && m_proc->state() != QProcess::NotRunning) {
-        m_proc->terminate();
-        if (!m_proc->waitForFinished(kTerminateWaitMs)) {
-            m_proc->kill();
-            if (!m_proc->waitForFinished(kKillWaitMs)) {
+    if (m_proc != nullptr) {
+        QProcess *process = m_proc;
+        m_proc = nullptr;
+        QObject::disconnect(process, nullptr, this, nullptr);
+        const qint64 pid = process->processId();
+        if (process->state() != QProcess::NotRunning) {
+            process->terminate();
+            bool finished = process->waitForFinished(kTerminateWaitMs);
+            if (!finished) {
+                process->kill();
+                finished = process->waitForFinished(kKillWaitMs);
+            }
+            if (!finished) {
+                process->deleteLater();
+                removePidFile();
+                releaseSingleInstanceLock();
                 fail(QString::fromLatin1(kCodeStart023),
-                     QStringLiteral("内核无法终止（SIGKILL 后仍未退出，pid=%1）")
-                         .arg(m_proc->processId()));
+                     QStringLiteral("内核无法终止（SIGKILL 后仍未退出，pid=%1）").arg(pid),
+                     QStringLiteral("Xray core did not exit after SIGKILL (pid=%1)").arg(pid));
                 return;
             }
-            exitCode = m_proc->exitCode();
-        } else {
-            exitCode = m_proc->exitCode();
+            exitCode = process->exitCode();
         }
+        process->deleteLater();
     }
 
-    if (m_probeTimer->isActive()) {
-        m_probeTimer->stop();
-    }
-    if (m_readyTimer->isActive()) {
-        m_readyTimer->stop();
-    }
     removePidFile();
     releaseSingleInstanceLock();
-
     setState(State::Idle);
     emit stopped(exitCode);
 }
@@ -790,7 +1260,8 @@ QString XrayProcess::translateCoreMessage(const QString &rawOutput, bool reality
     if (lower.contains(QLatin1String("please add/set \"encryption\""))) {
         return QStringLiteral("vless 用户缺少 encryption:\"none\"（这是内核必填项）");
     }
-    if (lower.contains(QLatin1String("without tls")) && lower.contains(QLatin1String("prohibited"))) {
+    if (lower.contains(QLatin1String("without tls"))
+        && lower.contains(QLatin1String("prohibited"))) {
         return QStringLiteral("该节点的协议在无 TLS 时不允许连接公网地址："
                               "请确认订阅里的 security 参数是否被漏掉（应为本节点开启 tls 或 reality）");
     }
@@ -798,9 +1269,10 @@ QString XrayProcess::translateCoreMessage(const QString &rawOutput, bool reality
     QStringList lines;
     for (const QString &line : raw.split(QLatin1Char('\n'))) {
         const QString trimmed = line.trimmed();
-        if (trimmed.isEmpty()) {
+        if (trimmed.isEmpty() || trimmed.startsWith(QLatin1String("Xray "))
+            || trimmed.startsWith(QLatin1String("A unified platform"))
+            || trimmed.contains(QLatin1String("infra/conf/serial: Reading config:")))
             continue;
-        }
         lines << trimmed;
         if (lines.size() >= 2) {
             break;
@@ -810,7 +1282,7 @@ QString XrayProcess::translateCoreMessage(const QString &rawOutput, bool reality
         return QStringLiteral("内核没有给出任何错误信息（退出码非 0）");
     }
     QString detail = QStringLiteral("%1 %2")
-                         .arg(QString::fromUtf8(kTestPrefix),
+                         .arg(QString::fromLatin1(kTestPrefix),
                               Redact::logLine(lines.join(QStringLiteral(" | "))));
     if (hysteriaContext) {
         detail += QStringLiteral("；当前内核可能不支持 hysteria2，请升级 Xray");

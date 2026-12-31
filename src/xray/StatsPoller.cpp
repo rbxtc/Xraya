@@ -8,6 +8,33 @@
 #include <QProcess>
 #include <QTimer>
 
+#include <cmath>
+#include <limits>
+
+namespace {
+
+qint64 addClamped(qint64 left, qint64 right)
+{
+    constexpr qint64 kMax = std::numeric_limits<qint64>::max();
+    if (right > kMax - left)
+        return kMax;
+    return left + right;
+}
+
+qint64 scaledRate(qint64 deltaBytes, qint64 elapsedMs)
+{
+    if (deltaBytes <= 0 || elapsedMs <= 0)
+        return 0;
+    constexpr qint64 kMax = std::numeric_limits<qint64>::max();
+    const long double rate = static_cast<long double>(deltaBytes) * 1000.0L
+                             / static_cast<long double>(elapsedMs);
+    if (rate >= static_cast<long double>(kMax))
+        return kMax;
+    return static_cast<qint64>(rate);
+}
+
+} // namespace
+
 StatsPoller::StatsPoller(QObject *parent)
     : QObject(parent)
 {
@@ -149,8 +176,8 @@ void StatsPoller::onProcessFinished()
     m_lastDownlink = downTotal;
     m_sinceLastSample.start();
 
-    const qint64 upBps = (upDelta > 0) ? (upDelta * 1000 / elapsedMs) : 0;
-    const qint64 downBps = (downDelta > 0) ? (downDelta * 1000 / elapsedMs) : 0;
+    const qint64 upBps = scaledRate(upDelta, elapsedMs);
+    const qint64 downBps = scaledRate(downDelta, elapsedMs);
     emit sampled(upBps, downBps, false);
 }
 
@@ -185,10 +212,15 @@ bool StatsPoller::parseStatsJson(const QByteArray &json, qint64 *uplink, qint64 
             continue;
         }
         const QJsonValue value = entry.value(QStringLiteral("value"));
-        const qint64 bytes = value.isDouble() ? static_cast<qint64>(value.toDouble()) : 0;
-        if (bytes < 0) {
+        if (!value.isDouble()) {
             continue;
         }
+        const double raw = value.toDouble();
+        constexpr double kMaxAsDouble =
+            static_cast<double>(std::numeric_limits<qint64>::max());
+        if (!std::isfinite(raw) || raw < 0.0 || raw >= kMaxAsDouble)
+            continue;
+        const qint64 bytes = static_cast<qint64>(raw);
 
         const QStringList parts = name.split(QStringLiteral(">>>"));
         if (parts.size() != 4) {
@@ -204,10 +236,10 @@ bool StatsPoller::parseStatsJson(const QByteArray &json, qint64 *uplink, qint64 
             continue;
         }
         if (parts.at(3) == QLatin1String("uplink")) {
-            up += bytes;
+            up = addClamped(up, bytes);
             sawAny = true;
         } else if (parts.at(3) == QLatin1String("downlink")) {
-            down += bytes;
+            down = addClamped(down, bytes);
             sawAny = true;
         }
     }

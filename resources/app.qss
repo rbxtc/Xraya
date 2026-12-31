@@ -10,7 +10,8 @@
  * StatusPill are custom-painted in src/ui/M3.*. This stylesheet only covers
  * native widgets (inputs, menus, scrollbars and similar). Do not add
  * object-name-based styling for the M3 widgets; that would reintroduce a
- * second color source.
+ * second color source. Native child labels such as pageTitle and pageSubtitle
+ * keep their typography here and use the same Theme palette placeholders.
  *
  * Qt stylesheet limitations that still apply:
  *   - No CSS variables, letter-spacing, line-height, box-shadow or transitions.
@@ -24,6 +25,9 @@
 /* The font family is intentionally inherited from the desktop environment
  * (KDE Plasma / Wayland) and never overridden here. Hierarchy is expressed
  * only through relative sizes and weights. */
+QLabel#pageTitle { font-size: 24px; font-weight: bold; color: @ON_SURFACE@; }
+QLabel#pageSubtitle { font-size: 13px; color: @ON_SURFACE_VARIANT@; }
+
 QWidget {
     font-size: 13px;
     color: @ON_SURFACE@;
@@ -82,6 +86,15 @@ QPushButton:disabled {
     color: @TEXT_DISABLED@;
     border-color: @OUTLINE_VARIANT@;
     background-color: transparent;
+}
+
+/* M3::PillButton paints itself; neutralize the native QPushButton box model
+ * so Small (32px) buttons are not inflated by the fallback padding. */
+QPushButton[m3Pill="true"] {
+    padding: 0px;
+    min-height: 0px;
+    border: none;
+    background: transparent;
 }
 
 QToolButton {
@@ -147,7 +160,7 @@ QLineEdit:read-only:focus {
 QLineEdit:disabled,
 QComboBox:disabled {
     color: @TEXT_DISABLED@;
-    background-color: @SURFACE_HIGH;
+    background-color: @SURFACE_HIGH@;
 }
 
 QLineEdit[echoMode="2"] {
@@ -391,12 +404,35 @@ QMenu::separator {
 
 QWidget#mapPane,
 QWidget#bottomSheet,
+QWidget#sheetDock,
+QWidget#inspectorPanel,
 QWidget#sheetHeader,
-QWidget#sheetHeaderStack,
-QWidget#summaryRow,
 QWidget#sheetDockControls,
+QWidget#sheetActions,
+QWidget#ipBar,
+QWidget#sheetStack,
 QWidget#ipDetailPage {
     background: transparent;
+}
+
+QScrollArea#inspectorScroll {
+    background: transparent;
+    border: none;
+}
+
+QScrollArea#inspectorScroll > QWidget > QWidget {
+    background: transparent;
+}
+
+/* The node summary is the only clickable block inside the collapsed dock. It
+ * reveals a subtle 8px inner hover surface instead of adding another border. */
+QWidget#summaryNodeBlock {
+    background: transparent;
+    border-radius: 8px;
+}
+
+QWidget#summaryNodeBlock:hover {
+    background: @HOVER@;
 }
 
 QLabel#sheetSummary {
@@ -407,30 +443,29 @@ QLabel#sheetSummary {
 }
 
 QLabel#sheetProtocol {
-    color: @PRIMARY@;
-    font-size: 11px;
+    color: @ON_SECONDARY_CONTAINER@;
+    background-color: @SECONDARY_CONTAINER@;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-size: 10px;
     font-weight: 700;
+}
+
+QLabel#sheetSummaryMeta {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
     background: transparent;
 }
 
 QLabel#connectionIp {
     color: @ON_SURFACE@;
-    font-size: 12px;
+    font-size: 11px;
     background: transparent;
-}
-
-QLabel#regionCode {
-    color: @ON_SECONDARY_CONTAINER@;
-    background-color: @SECONDARY_CONTAINER@;
-    border-radius: 6px;
-    padding: 1px 7px;
-    font-size: 10px;
-    font-weight: 700;
 }
 
 QLabel#sheetSpeed {
     color: @ON_SURFACE_VARIANT@;
-    font-size: 12px;
+    font-size: 10px;
     background: transparent;
 }
 
@@ -440,18 +475,52 @@ QLabel#connectionLatency {
     background: transparent;
 }
 
-/* The collapsed summary blocks and the IP bar are M3::Card instances; the
- * fourth block is a PillButton and #sheetActions only provides layout. */
-QWidget#sheetActions {
+QLabel#summaryStatus {
+    color: @TEXT_TERTIARY@;
+    background-color: @SURFACE_HIGHEST@;
+    border-radius: 7px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+QLabel#summaryStatus[connected="true"] {
+    color: @SUCCESS@;
+    background-color: @SUCCESS_CONTAINER@;
+}
+
+QLabel#summaryRouting {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
     background: transparent;
-    border: none;
+}
+
+QLabel#summaryFlag {
+    font-size: 14px;
+    background: transparent;
 }
 
 QLabel#summaryCaption {
     color: @TEXT_TERTIARY@;
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 600;
     background: transparent;
+}
+
+/* Session runtime readouts live in the inspector's card; numbers stay on the
+ * fixed-width font configured in code. */
+QLabel#sessionDuration,
+QLabel#sessionTraffic {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
+    background: transparent;
+}
+
+/* #sheetActions only lays out the connect button and the inspector toggle;
+ * the buttons themselves are custom-painted M3::PillButton instances. */
+QWidget#sheetActions {
+    background: transparent;
+    border: none;
 }
 
 /* Quick-switch page inside the bottom sheet. */
@@ -701,126 +770,24 @@ QWidget#nodeServerPortRow {
     background: transparent;
 }
 
-/* Hint line on the expanded bottom-sheet detail page. */
-QLabel#sheetDetailHint {
-    color: @TEXT_TERTIARY@;
-    font-size: 12px;
-    background: transparent;
-}
-
 /* ===========================================================================
- * M3 Expressive: large IP bar, information cards, IP detail page and hop list.
- *
- * All colors use theme placeholders and follow theme or accent changes.
+ * M3 Expressive: inspector header, information cards, IP detail page and hop
+ * list. All colors use theme placeholders and follow theme or accent changes.
  * =========================================================================== */
 
-/* ---------- Large IP bar (expanded header) ---------- */
+/* ---------- Inspector header (IP bar) ---------- */
 
-/* Background and hover are painted by M3::Card. */
-
-/* #ipBarRegion is a NodeBadge that paints the region code or globe plus the
- * status dot, so no background or font rules are needed. */
+/* Background and hover are painted by M3::Card. #ipBarRegion is a NodeBadge
+ * that paints the region code or globe plus the status dot. */
 
 QLabel#ipBarNode {
     color: @ON_SURFACE@;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 700;
     background: transparent;
 }
 
 /* #ipBarProtocol is an M3::Badge (tonal pill with theme colors). */
-
-QLabel#ipBarIp {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 12px;
-    background: transparent;
-}
-
-QLabel#ipBarLocation {
-    color: @TEXT_TERTIARY@;
-    font-size: 12px;
-    background: transparent;
-}
-
-QLabel#ipBarLatency {
-    color: @SUCCESS@;
-    font-size: 12px;
-    font-weight: 700;
-    background: transparent;
-}
-
-QLabel#ipBarLatency[available="false"] {
-    color: @TEXT_TERTIARY@;
-}
-
-/* ---------- Expanded cards ---------- */
-
-/* Background, radius and hover are painted by M3::Card. */
-
-QLabel#cardTitle {
-    color: @ON_SURFACE_VARIANT@;
-    font-size: 11px;
-    font-weight: 700;
-    padding-top: 2px;
-    background: transparent;
-}
-
-QLabel#cardNodeValue,
-QLabel#cardProtocolValue,
-QLabel#cardLocalValue {
-    color: @ON_SURFACE@;
-    font-size: 18px;
-    font-weight: 700;
-    background: transparent;
-}
-
-QLabel#cardNodeSub,
-QLabel#cardProtocolSub,
-QLabel#cardLocalSub {
-    color: @TEXT_TERTIARY@;
-    font-size: 11px;
-    background: transparent;
-}
-
-QLabel#cardSpeedCaption {
-    color: @TEXT_TERTIARY@;
-    font-size: 10px;
-    background: transparent;
-}
-
-QLabel#cardSpeedDown,
-QLabel#cardSpeedUp,
-QLabel#cardSpeedPeak,
-QLabel#cardSpeedTotal {
-    color: @ON_SURFACE@;
-    font-size: 14px;
-    background: transparent;
-}
-
-QLabel#summaryFlag {
-    font-size: 14px;
-    background: transparent;
-}
-
-QLabel#summaryStatus {
-    color: @TEXT_TERTIARY@;
-    background-color: @SURFACE_HIGHEST@;
-    border-radius: 7px;
-    padding: 0px 6px;
-    font-size: 10px;
-    font-weight: 700;
-}
-
-QLabel#summaryStatus[connected="true"] {
-    color: @SUCCESS@;
-    background-color: @SUCCESS_CONTAINER@;
-}
-
-QLabel#summaryRouting {
-    color: @TEXT_TERTIARY@;
-    font-size: 10px;
-    background: transparent;
-}
 
 QLabel#ipBarTransport,
 QLabel#ipBarSecurity {
@@ -849,13 +816,31 @@ QLabel#ipBarLatency[available="false"] {
     background-color: @SURFACE_HIGHEST@;
 }
 
-QLabel#cardFieldCaption {
-    color: @TEXT_TERTIARY@;
-    font-size: 10px;
+/* ---------- Inspector cards ---------- */
+
+/* Background, radius and hover are painted by M3::Card. */
+
+QLabel#cardTitle {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
+    font-weight: 700;
+    padding-top: 2px;
     background: transparent;
 }
 
-QLabel#cardLinkServer,
+QLabel#cardFieldCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 11px;
+    background: transparent;
+}
+
+QLabel#cardLinkServer {
+    color: @ON_SURFACE@;
+    font-size: 12px;
+    font-weight: 600;
+    background: transparent;
+}
+
 QLabel#cardLinkPort,
 QLabel#cardLinkFlow,
 QLabel#cardLinkFingerprint,
@@ -864,10 +849,16 @@ QLabel#cardLinkPath,
 QLabel#cardLinkHost,
 QLabel#cardLinkMux,
 QLabel#cardLinkTls,
-QLabel#cardExitIp,
 QLabel#cardExitLocation {
     color: @ON_SURFACE_VARIANT@;
     font-size: 11px;
+    background: transparent;
+}
+
+QLabel#cardExitIp {
+    color: @ON_SURFACE@;
+    font-size: 13px;
+    font-weight: 700;
     background: transparent;
 }
 
@@ -878,18 +869,36 @@ QLabel#cardExitMethod {
 }
 
 QLabel#cardListenScope {
-    color: @ON_SECONDARY_CONTAINER@;
-    background-color: @SECONDARY_CONTAINER@;
-    border-radius: 7px;
-    padding: 0px 6px;
-    font-size: 10px;
-    font-weight: 700;
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 11px;
+    background: transparent;
 }
 
-QLabel#cardCoreRuntime,
-QLabel#cardProxyState {
+QLabel#cardCorePath {
+    color: @ON_SURFACE_VARIANT@;
+    font-size: 12px;
+    background: transparent;
+}
+
+QLabel#cardCoreRuntime {
     color: @TEXT_TERTIARY@;
     font-size: 10px;
+    background: transparent;
+}
+
+QLabel#cardSpeedCaption {
+    color: @TEXT_TERTIARY@;
+    font-size: 10px;
+    background: transparent;
+}
+
+QLabel#cardSpeedDown,
+QLabel#cardSpeedUp,
+QLabel#cardSpeedPeak,
+QLabel#cardSpeedTotal {
+    color: @ON_SURFACE@;
+    font-size: 13px;
+    font-weight: 700;
     background: transparent;
 }
 
@@ -897,8 +906,24 @@ QLabel#cardProxyState {
 
 QLabel#ipDetailTitle {
     color: @ON_SURFACE@;
-    font-size: 19px;
+    font-size: 17px;
     font-weight: 700;
+    background: transparent;
+}
+
+QLabel#ipDetailIp {
+    color: @ON_SURFACE@;
+    font-size: 14px;
+    font-weight: 700;
+    background: transparent;
+}
+
+QLabel#ipDetailLocation,
+QLabel#ipDetailIsp,
+QLabel#ipDetailLatency,
+QLabel#ipDetailHopCount {
+    color: @ON_SURFACE@;
+    font-size: 13px;
     background: transparent;
 }
 
@@ -908,10 +933,7 @@ QLabel#ipDetailTitle {
 QLabel#showHopRouteLabel {
     color: @ON_SURFACE_VARIANT@;
     font-size: 12px;
-}
-
-QCheckBox#showHopRouteSwitch {
-    spacing: 10px;
+    background: transparent;
 }
 
 QLabel#routeStatusLabel {
@@ -924,11 +946,17 @@ QLabel#routeStatusLabel[level="danger"] {
     color: @DANGER@;
 }
 
+QLabel#hopEmptyHint {
+    color: @TEXT_TERTIARY@;
+    font-size: 12px;
+    background: transparent;
+}
+
 QListWidget#hopList {
     background-color: @SURFACE_LOWEST@;
     color: @ON_SURFACE@;
     border: 1px solid transparent;
-    border-radius: @SHAPE_MD@;
+    border-radius: @SHAPE_XS@;
     outline: none;
     padding: 6px;
 }

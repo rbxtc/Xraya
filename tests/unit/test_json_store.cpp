@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
 
@@ -271,6 +272,52 @@ private slots:
                  1);
     }
 
+    void backupFailurePreservesPreviousCopy()
+    {
+        ScopedDataRoot root;
+        QVERIFY(root.isValid());
+        const QString path = root.path(QStringLiteral("previous.json"));
+        const QString backup = path + QStringLiteral(".bak");
+        const QJsonObject first{{QStringLiteral("revision"), 1}};
+        QVERIFY(JsonStore::writeObject(path, first));
+        QVERIFY(JsonStore::backup(path));
+        for (const QByteArray &invalid : {QByteArray(), QByteArray("{broken")}) {
+            QFile damaged(path);
+            QVERIFY(damaged.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(damaged.write(invalid), invalid.size());
+            damaged.close();
+            QVERIFY(!JsonStore::backup(path));
+        }
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QDir().mkdir(path));
+        QVERIFY(!JsonStore::backup(path));
+        const auto recovered = JsonStore::readObject(backup);
+        QVERIFY(recovered.has_value());
+        QCOMPARE(*recovered, first);
+    }
+
+    void backupRejectsLinksAndLeavesPrimaryIntact()
+    {
+        ScopedDataRoot root;
+        QVERIFY(root.isValid());
+        const QString path = root.path(QStringLiteral("store.json"));
+        const QString other = root.path(QStringLiteral("other.json"));
+        const QString backup = path + QStringLiteral(".bak");
+        const QJsonObject first{{QStringLiteral("revision"), 1}};
+        const QJsonObject second{{QStringLiteral("revision"), 2}};
+        QVERIFY(JsonStore::writeObject(path, first));
+        QVERIFY(JsonStore::writeObject(other, second));
+        QVERIFY(QFile::link(other, backup));
+        QVERIFY(!JsonStore::saveWithBackup(path, QJsonDocument(second)));
+        QVERIFY(QFileInfo(backup).isSymLink());
+        QVERIFY(!JsonStore::backup(backup));
+        const auto original = JsonStore::readObject(path);
+        const auto target = JsonStore::readObject(other);
+        QVERIFY(original && target);
+        QCOMPARE(*original, first);
+        QCOMPARE(*target, second);
+    }
+
     void backupCreatesOwnerOnlyCopy()
     {
         ScopedDataRoot scoped;
@@ -280,7 +327,7 @@ private slots:
         obj.insert(QStringLiteral("password"), QStringLiteral("hunter2"));
         QVERIFY(JsonStore::save(path, QJsonDocument(obj)).has_value());
 
-        JsonStore::backup(path);
+        QVERIFY(JsonStore::backup(path));
 
         const QString bak = path + QStringLiteral(".bak");
         QVERIFY2(QFileInfo::exists(bak), "backup() 必须生成 .bak");

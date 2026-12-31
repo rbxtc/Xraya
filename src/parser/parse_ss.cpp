@@ -3,6 +3,8 @@
 #include "UriParser.h"
 #include "parse_internal.h"
 
+#include <QUrl>
+
 namespace {
 
 using UriParser::ParseError;
@@ -43,6 +45,18 @@ bool passwordHasExpectedPskLength(const QString &password, int expectedBytes)
     const QByteArray decoded = QByteArray::fromBase64(normalized.toLatin1(),
                                                      QByteArray::Base64Encoding);
     return decoded.size() == expectedBytes;
+}
+
+bool decodeBase64PercentTolerant(const QString &raw, QByteArray *decoded)
+{
+    if (Base64::decode(raw, decoded)) {
+        return true;
+    }
+    if (!raw.contains(QLatin1Char('%'))) {
+        return false;
+    }
+    const QString decodedPercent = QUrl::fromPercentEncoding(raw.toUtf8());
+    return decodedPercent != raw && Base64::decode(decodedPercent, decoded);
 }
 
 QString stripPathSuffix(const QString &hostPort)
@@ -106,11 +120,15 @@ ParseOutcome parseSs(const QString &uri)
 
         QString credential;
         QByteArray decoded;
-        if (Base64::decode(userinfo, &decoded)
+        if (decodeBase64PercentTolerant(userinfo, &decoded)
             && QString::fromUtf8(decoded).contains(QLatin1Char(':'))) {
             credential = QString::fromUtf8(decoded);
         } else {
-            credential = userinfo;
+            QString plain = userinfo;
+            if (!plain.contains(QLatin1Char(':')) && plain.contains(QLatin1Char('%'))) {
+                plain = QUrl::fromPercentEncoding(plain.toUtf8());
+            }
+            credential = plain.contains(QLatin1Char(':')) ? plain : userinfo;
         }
 
         const qsizetype colon = credential.indexOf(QLatin1Char(':'));
@@ -124,7 +142,7 @@ ParseOutcome parseSs(const QString &uri)
         splitHostPort(hostPort, nullptr, nullptr, &host, &portText);
     } else {
         QByteArray decoded;
-        if (!Base64::decode(rest, &decoded)) {
+        if (!decodeBase64PercentTolerant(rest, &decoded)) {
             return failure(codes::kNodeProto, {},
                            QStringLiteral("ss 链接内容无法识别（不是合法的 base64）"));
         }

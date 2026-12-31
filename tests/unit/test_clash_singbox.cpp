@@ -11,6 +11,9 @@
 
 #include <QtTest>
 
+#include <QByteArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 
@@ -37,6 +40,13 @@ QStringList allNames(const UriParser::ParsedSubscription &parsed)
         names << node.outcome.profile.name;
     }
     return names;
+}
+
+QString vmessUri(const QJsonObject &object)
+{
+    return QStringLiteral("vmess://")
+           + QString::fromLatin1(
+               QJsonDocument(object).toJson(QJsonDocument::Compact).toBase64());
 }
 
 } // namespace
@@ -386,6 +396,28 @@ private slots:
         QVERIFY(m_parsed.nodes.size() >= 7);
     }
 
+    void httpAndSocksOutboundsAreNodes()
+    {
+        const auto result = UriParser::parseLines(QStringLiteral(R"({"outbounds":[
+          {"type":"socks","tag":"local-socks","server":"127.0.0.1","server_port":33100,
+           "version":"5","username":"user","password":" test "},
+          {"type":"http","tag":"local-http","server":"127.0.0.1","server_port":33101,
+           "tls":{"enabled":true,"server_name":"tls.invalid"}},
+          {"type":"socks","version":"4a","server":"127.0.0.1","server_port":33102},
+          {"type":"direct","tag":"direct"}]})"));
+        QCOMPARE(result.nodes.size(), 2);
+        QCOMPARE(result.skipped.size(), 1);
+        QCOMPARE(result.skipped.first().outcome.error.field, QStringLiteral("version"));
+        const auto &socks = result.nodes.first().outcome.profile;
+        QCOMPARE(socks.protocol, Protocol::Socks);
+        QCOMPARE(socks.credentialId, QStringLiteral("user"));
+        QVERIFY(socks.credentialPw == QStringLiteral(" test "));
+        const auto &http = result.nodes.last().outcome.profile;
+        QCOMPARE(http.protocol, Protocol::Http);
+        QCOMPARE(http.security, Security::Tls);
+        QCOMPARE(http.sni, QStringLiteral("tls.invalid"));
+    }
+
     void routingSkeletonIsNotSkipped()
     {
         QCOMPARE(m_parsed.skipped.size(), 1);
@@ -606,9 +638,156 @@ private slots:
     }
 };
 
+class XhttpSubsetParsingTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void clashXhttpModeAndExtraPreserved()
+    {
+        const QString yaml = QStringLiteral(
+            "proxies:\n"
+            "  - name: clash-xhttp\n"
+            "    type: vless\n"
+            "    server: cx.example.com\n"
+            "    port: 443\n"
+            "    uuid: 11111111-2222-4333-8444-555555555555\n"
+            "    tls: true\n"
+            "    network: xhttp\n"
+            "    xhttp-opts:\n"
+            "      path: /cx\n"
+            "      host: cx.example.com\n"
+            "      mode: stream-one\n"
+            "      extra:\n"
+            "        xPaddingBytes: 100-200\n"
+            "        xPaddingObfsMode: true\n"
+            "        xmux:\n"
+            "          maxConnections: 4\n");
+        const auto result = ClashSubset::parse(yaml);
+        QVERIFY2(result.ok, qPrintable(result.errorDetail));
+        QCOMPARE(result.nodes.size(), 1);
+        const Profile &p = result.nodes.first().outcome.profile;
+        QCOMPARE(p.transport, Transport::Xhttp);
+        QCOMPARE(p.xhttpMode, QStringLiteral("stream-one"));
+        QCOMPARE(p.xhttpPath, QStringLiteral("/cx"));
+        QCOMPARE(p.xhttpHost, QStringLiteral("cx.example.com"));
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingBytes")).toString(),
+                 QStringLiteral("100-200"));
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingObfsMode")).toBool(), true);
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xmux")).toObject()
+                     .value(QStringLiteral("maxConnections")).toString(),
+                 QStringLiteral("4"));
+    }
+
+    void clashXhttpTopLevelModeFallbackAndJsonExtra()
+    {
+        const QString yaml = QStringLiteral(
+            "proxies:\n"
+            "  - name: clash-xhttp-json-extra\n"
+            "    type: vless\n"
+            "    server: cx2.example.com\n"
+            "    port: 443\n"
+            "    uuid: 11111111-2222-4333-8444-666666666666\n"
+            "    tls: true\n"
+            "    network: xhttp\n"
+            "    xhttp-mode: packet-up\n"
+            "    xhttp-opts:\n"
+            "      path: /cx2\n"
+            "      extra: '{\"xPaddingBytes\":100,\"xPaddingObfsMode\":true}'\n");
+        const auto result = ClashSubset::parse(yaml);
+        QVERIFY2(result.ok, qPrintable(result.errorDetail));
+        QCOMPARE(result.nodes.size(), 1);
+        const Profile &p = result.nodes.first().outcome.profile;
+        QCOMPARE(p.xhttpMode, QStringLiteral("packet-up"));
+        QCOMPARE(p.xhttpPath, QStringLiteral("/cx2"));
+        QVERIFY(p.xhttpExtra.value(QStringLiteral("xPaddingBytes")).isDouble());
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingBytes")).toInt(), 100);
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingObfsMode")).toBool(), true);
+    }
+
+    void singBoxXhttpModeAndExtraPreserved()
+    {
+        const QString json = QStringLiteral(
+            "{\"outbounds\":[{"
+            "\"type\":\"vless\",\"tag\":\"sb-xhttp\","
+            "\"server\":\"sb.example.com\",\"server_port\":443,"
+            "\"uuid\":\"11111111-2222-4333-8444-555555555555\","
+            "\"transport\":{\"type\":\"xhttp\",\"path\":\"/sb\","
+            "\"host\":\"sb.example.com\",\"mode\":\"stream-up\","
+            "\"extra\":{\"xPaddingBytes\":120,\"xPaddingObfsMode\":true}}"
+            "}]}");
+        const auto result = SingBoxSubset::parse(json);
+        QVERIFY2(result.ok, qPrintable(result.errorDetail));
+        QCOMPARE(result.nodes.size(), 1);
+        const Profile &p = result.nodes.first().outcome.profile;
+        QCOMPARE(p.transport, Transport::Xhttp);
+        QCOMPARE(p.xhttpMode, QStringLiteral("stream-up"));
+        QCOMPARE(p.xhttpPath, QStringLiteral("/sb"));
+        QCOMPARE(p.xhttpHost, QStringLiteral("sb.example.com"));
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingBytes")).toInt(), 120);
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingObfsMode")).toBool(), true);
+    }
+
+    void vmessXhttpModeAndExtraPreserved()
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("v"), QStringLiteral("2"));
+        object.insert(QStringLiteral("ps"), QStringLiteral("vmess-xhttp"));
+        object.insert(QStringLiteral("add"), QStringLiteral("vm.example.com"));
+        object.insert(QStringLiteral("port"), QStringLiteral("443"));
+        object.insert(QStringLiteral("id"), QStringLiteral("11111111-2222-4333-8444-555555555555"));
+        object.insert(QStringLiteral("aid"), QStringLiteral("0"));
+        object.insert(QStringLiteral("net"), QStringLiteral("xhttp"));
+        object.insert(QStringLiteral("host"), QStringLiteral("vm.example.com"));
+        object.insert(QStringLiteral("path"), QStringLiteral("/vm"));
+        object.insert(QStringLiteral("tls"), QStringLiteral("tls"));
+        object.insert(QStringLiteral("mode"), QStringLiteral("stream-one"));
+        QJsonObject extra;
+        extra.insert(QStringLiteral("xPaddingBytes"), 100);
+        object.insert(QStringLiteral("extra"), extra);
+
+        const auto outcome = UriParser::parse(vmessUri(object));
+        QVERIFY2(outcome.ok, qPrintable(outcome.error.detail));
+        const Profile &p = outcome.profile;
+        QCOMPARE(p.transport, Transport::Xhttp);
+        QCOMPARE(p.xhttpMode, QStringLiteral("stream-one"));
+        QCOMPARE(p.xhttpPath, QStringLiteral("/vm"));
+        QCOMPARE(p.xhttpHost, QStringLiteral("vm.example.com"));
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingBytes")).toInt(), 100);
+    }
+
+    void vmessXhttpOptsObjectIsRead()
+    {
+        QJsonObject extra;
+        extra.insert(QStringLiteral("xPaddingObfsMode"), true);
+        QJsonObject opts;
+        opts.insert(QStringLiteral("mode"), QStringLiteral("packet-up"));
+        opts.insert(QStringLiteral("extra"), extra);
+
+        QJsonObject object;
+        object.insert(QStringLiteral("v"), QStringLiteral("2"));
+        object.insert(QStringLiteral("ps"), QStringLiteral("vmess-xhttp-opts"));
+        object.insert(QStringLiteral("add"), QStringLiteral("vm2.example.com"));
+        object.insert(QStringLiteral("port"), QStringLiteral("443"));
+        object.insert(QStringLiteral("id"), QStringLiteral("11111111-2222-4333-8444-666666666666"));
+        object.insert(QStringLiteral("aid"), QStringLiteral("0"));
+        object.insert(QStringLiteral("net"), QStringLiteral("xhttp"));
+        object.insert(QStringLiteral("path"), QStringLiteral("/vm2"));
+        object.insert(QStringLiteral("tls"), QStringLiteral("tls"));
+        object.insert(QStringLiteral("xhttp-opts"), opts);
+
+        const auto outcome = UriParser::parse(vmessUri(object));
+        QVERIFY2(outcome.ok, qPrintable(outcome.error.detail));
+        const Profile &p = outcome.profile;
+        QCOMPARE(p.xhttpMode, QStringLiteral("packet-up"));
+        QCOMPARE(p.xhttpExtra.value(QStringLiteral("xPaddingObfsMode")).toBool(), true);
+    }
+};
+
 XRAYA_REGISTER_TEST(YamlLiteTest)
 XRAYA_REGISTER_TEST(ClashSubscriptionTest)
 XRAYA_REGISTER_TEST(SingBoxSubscriptionTest)
 XRAYA_REGISTER_TEST(SubscriptionFormatSniffTest)
+XRAYA_REGISTER_TEST(XhttpSubsetParsingTest)
 
 #include "test_clash_singbox.moc"

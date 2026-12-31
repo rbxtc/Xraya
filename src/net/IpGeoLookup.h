@@ -35,11 +35,17 @@ public:
     };
 
     static constexpr int kTimeoutMs = 4500;
+    static constexpr int kExitTimeoutMs = 12000;
 
     explicit IpGeoLookup(QObject *parent = nullptr);
     ~IpGeoLookup() override;
 
     void lookup(const QString &ipOrHost);
+    // Queries the service root (no target) through the configured proxy to
+    // discover the current exit IP and its geolocation.
+    void lookupExit();
+    void setSocksProxy(const QString &host, quint16 port);
+    bool hasSocksProxy() const { return m_proxyPort != 0; }
     void cancel();
     bool isBusy() const { return m_busy; }
 
@@ -60,6 +66,7 @@ private:
     void onServiceResolved(int gen, const QHostInfo &info);
     void requestGeo(const QString &ip, int gen);
     void startGeoRequest(const QString &ip, int gen);
+    void startGeoRequestUrl(const QUrl &url, int gen);
     void onReplyFinished(int gen);
     void onBodyReceived(const QByteArray &body, int gen);
     void deliver(const GeoInfo &info);
@@ -75,6 +82,8 @@ private:
     QString m_pendingIp;
 
     QString m_serviceIpv4;
+    QString m_proxyHost;
+    quint16 m_proxyPort = 0;
 
     QHash<QString, GeoInfo> m_cache;
 

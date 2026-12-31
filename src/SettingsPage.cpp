@@ -8,6 +8,7 @@
 #include "Profile.h"
 #include "Settings.h"
 #include "Theme.h"
+#include "support/CaptureMode.h"
 
 #include <QButtonGroup>
 #include <QColor>
@@ -24,7 +25,6 @@
 #include <QPixmap>
 #include <QProcess>
 #include <QPushButton>
-#include <QResizeEvent>
 #include <QSettings>
 #include <QScrollArea>
 #include <QStyle>
@@ -78,10 +78,9 @@ QWidget *formRow(const QString &iconResource, const QString &titleText,
     icon->setObjectName(QStringLiteral("settingsRowIcon"));
     icon->setFixedSize(36, 36);
     icon->setAlignment(Qt::AlignCenter);
-    icon->setPixmap(themedIcon(iconResource.isEmpty() ? QStringLiteral(":/icons/info.svg")
-                                                      : iconResource,
-                                Theme::palette().onSecondaryContainer, 20)
-                        .pixmap(20, 20));
+    const QString glyph = iconResource.isEmpty() ? QStringLiteral(":/icons/info.svg") : iconResource;
+    icon->setProperty("iconResource", glyph);
+    icon->setPixmap(themedIcon(glyph, Theme::palette().onSecondaryContainer).pixmap(20, 20));
     layout->addWidget(icon, 0, Qt::AlignVCenter);
 
     auto *textColumn = new QWidget(row);
@@ -196,8 +195,7 @@ SettingsPage::SettingsPage(QWidget *parent)
 
     auto *column = new QWidget;
     column->setObjectName(QStringLiteral("settingsColumn"));
-    column->setFixedWidth(920);
-    m_column = column;
+    column->setMaximumWidth(kFormMaxWidth);
 
     auto *root = new QVBoxLayout(column);
     root->setContentsMargins(0, 16, 0, 24);
@@ -212,11 +210,10 @@ SettingsPage::SettingsPage(QWidget *parent)
     auto *host = new QWidget;
     host->setObjectName(QStringLiteral("settingsContent"));
     auto *hostLayout = new QHBoxLayout(host);
-    hostLayout->setContentsMargins(0, 0, 0, 0);
+    // Let the viewport resize its content in the same frame as the window.
+    hostLayout->setContentsMargins(16, 0, 16, 0);
     hostLayout->setSpacing(0);
-    hostLayout->addStretch(1);
-    hostLayout->addWidget(column, 0, Qt::AlignTop);
-    hostLayout->addStretch(1);
+    hostLayout->addWidget(column, 1, Qt::AlignTop);
 
     scroll->setWidget(host);
 
@@ -224,28 +221,12 @@ SettingsPage::SettingsPage(QWidget *parent)
 
     auto *scrollHost = new QWidget(this);
     auto *scrollHostLayout = new QHBoxLayout(scrollHost);
-    scrollHostLayout->setContentsMargins(0, 0, 0, 0);
+    scrollHostLayout->setContentsMargins(24, 0, 24, 0);
     scrollHostLayout->setSpacing(0);
-    scrollHostLayout->addStretch(1);
-    scrollHostLayout->addWidget(scroll, 0);
-    scrollHostLayout->addStretch(1);
+    scrollHostLayout->addWidget(scroll, 1);
     outer->addWidget(scrollHost, 1);
-    m_scroll = scroll;
 
     reload();
-}
-
-void SettingsPage::resizeEvent(QResizeEvent *event)
-{
-    QWidget::resizeEvent(event);
-
-    const int scrollWidth = qBound(320, event->size().width() - 48, 960);
-    if (m_scroll)
-        m_scroll->setFixedWidth(scrollWidth);
-    if (m_column) {
-        const int available = qMax(280, scrollWidth - 40);
-        m_column->setFixedWidth(qMin(kFormMaxWidth, available));
-    }
 }
 
 SettingsPage::~SettingsPage()
@@ -491,34 +472,77 @@ void SettingsPage::buildConnection(QVBoxLayout *root)
     connect(m_socksPort, &M3::NumberField::valueChanged, this,
             [this, updatePortConflict](int v) {
                 emit socksPortChanged(v);
-                QSettings().setValue(QStringLiteral("net/socksPort"), v);
                 updatePortConflict();
+                updateCaptureModeUi();
             });
     connect(m_httpPort, &M3::NumberField::valueChanged, this,
             [this, updatePortConflict](int v) {
                 emit httpPortChanged(v);
-                QSettings().setValue(QStringLiteral("net/httpPort"), v);
                 updatePortConflict();
+                updateCaptureModeUi();
             });
 
     m_systemProxyMode = new M3::Dropdown(this);
     m_systemProxyMode->setObjectName(QStringLiteral("systemProxyModeDropdown"));
-    m_systemProxyMode->addItem(QStringLiteral("仅本地端口"));
-    m_systemProxyMode->addItem(QStringLiteral("连接时自动设置系统代理"));
-    m_systemProxyMode->addItem(QStringLiteral("TUN 虚拟网卡（当前构建不可用）"));
-    connect(m_systemProxyMode, &M3::Dropdown::currentIndexChanged, this, [this](int mode) {
-        if (mode >= 2) {
-            const QSignalBlocker blocker(m_systemProxyMode);
-            m_systemProxyMode->setCurrentIndex(0);
-            mode = 0;
-        }
-        emit systemProxyModeChanged(mode);
-        emit systemProxyAutoChanged(mode == 1);
-    });
+    rebuildCaptureModeItems();
+    connect(m_systemProxyMode, &M3::Dropdown::currentIndexChanged, this,
+            &SettingsPage::onCaptureModeSelected);
     g->addWidget(formRow(QStringLiteral(":/icons/power.svg"),
-                         QStringLiteral("系统代理接管"),
-                         QStringLiteral("支持 KDE Plasma 与 GNOME；断开或退出时自动恢复原状。"),
-                         m_systemProxyMode, this));
+                         QStringLiteral("代理接管模式"),
+                         QStringLiteral("关闭=仅本地端口；系统代理只改桌面设置；"
+                                        "TUN/TPROXY/REDIRECT 需要已安装接管助手。"),
+                         m_systemProxyMode, this, &m_captureModeHint));
+    // Contract §8.1: the hint row must be addressable as captureModeHint (GUI tests assert it by name).
+    if (m_captureModeHint)
+        m_captureModeHint->setObjectName(QStringLiteral("captureModeHint"));
+
+    // ---- Transparent proxy port (editable only in TPROXY/REDIRECT) ----
+    auto *capturePortRow = new QWidget(this);
+    auto *capturePortLayout = new QHBoxLayout(capturePortRow);
+    capturePortLayout->setContentsMargins(0, 0, 0, 0);
+    capturePortLayout->setSpacing(8);
+    m_capturePort = new M3::NumberField(capturePortRow);
+    m_capturePort->setObjectName(QStringLiteral("capturePortField"));
+    m_capturePort->setRange(0, 65535);
+    m_capturePort->setValue(0);
+    m_capturePort->setMinimumWidth(132);
+    auto *capturePortAutoLabel = new QLabel(QStringLiteral("自动"), capturePortRow);
+    capturePortAutoLabel->setObjectName(QStringLiteral("capturePortAutoLabel"));
+    capturePortAutoLabel->setProperty("level", "info");
+    capturePortAutoLabel->setToolTip(
+        QStringLiteral("0 = 自动：从 HTTP 端口 + 1 起向后扫描空闲端口（默认 10810）。"));
+    capturePortLayout->addWidget(m_capturePort);
+    capturePortLayout->addWidget(capturePortAutoLabel);
+    capturePortLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    capturePortRow->setMinimumWidth(240);
+    connect(m_capturePort, &M3::NumberField::valueChanged, this,
+            &SettingsPage::onCapturePortEdited);
+    connect(m_capturePort, &M3::NumberField::valueChanged, this,
+            [this, capturePortAutoLabel](int) {
+                capturePortAutoLabel->setVisible(m_capturePort->value() == 0);
+            });
+    g->addWidget(formRow(QStringLiteral(":/icons/lan.svg"),
+                         QStringLiteral("透明代理端口"),
+                         QStringLiteral("TPROXY / REDIRECT 的 dokodemo-door 入站端口；"
+                                        "0 = 自动（默认 10810）。与 SOCKS/HTTP/API 端口冲突时拒绝保存。"),
+                         capturePortRow, this));
+
+    // ---- REDIRECT strict UDP rejection (visible only in mode 4) ----
+    m_redirectRejectAllUdp = makeSwitch(QStringLiteral("redirectRejectAllUdpSwitch"), this);
+    connect(m_redirectRejectAllUdp, &QAbstractButton::toggled, this, [this](bool checked) {
+        Settings &s = Settings::instance();
+        s.setRedirectRejectAllUdp(checked);
+        s.save();
+        emit redirectRejectAllUdpChanged(checked);
+        updateCaptureModeUi();
+    });
+    m_redirectRejectAllUdpRow =
+        formRow(QStringLiteral(":/icons/lan.svg"),
+                QStringLiteral("REDIRECT 拒绝全部 IPv4 UDP"),
+                QStringLiteral("默认关闭。开启后拒绝所有 IPv4 UDP（含 NTP、游戏、WebRTC），"
+                               "只保留 TCP 透明代理。"),
+                m_redirectRejectAllUdp, this);
+    g->addWidget(m_redirectRejectAllUdpRow);
 
     m_systemProxyBypass = new QLineEdit(this);
     m_systemProxyBypass->setObjectName(QStringLiteral("systemProxyBypassEdit"));
@@ -677,6 +701,7 @@ void SettingsPage::buildSystem(QVBoxLayout *root)
         if (m_dnsDirect)
             m_dnsDirect->setEnabled(checked);
         emit dnsEnabledChanged(checked);
+        updateCaptureModeUi();
     });
     g->addWidget(formRow(QStringLiteral(":/icons/database.svg"), QStringLiteral("安全 DNS"),
                          QStringLiteral("由内核接管 DNS，代理流量走远程 DoH，避免 DNS 泄漏。"),
@@ -815,16 +840,14 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
                          m_subscriptionFetchMode, this));
 
     m_geoMode = new M3::Dropdown(this);
-    m_geoMode->addItem(QStringLiteral("名称启发式（离线，推荐）"));
     m_geoMode->addItem(QStringLiteral("离线 GeoIP 库"));
     m_geoMode->addItem(QStringLiteral("在线 API（第三方，需要联网）"));
     m_geoMode->setCurrentIndex(0);
     g->addWidget(formRow(QStringLiteral(":/icons/globe.svg"), QStringLiteral("定位方式"),
-                         QStringLiteral("名称启发式不联网；在线 API 会把节点地址发给第三方。"),
+                         QStringLiteral("离线库不联网；在线 API 会把节点地址发给第三方。"),
                          m_geoMode, this));
     connect(m_geoMode, &M3::Dropdown::currentIndexChanged, this, [this](int idx) {
         emit geoModeChanged(idx);
-        QSettings().setValue(QStringLiteral("geo/mode"), idx);
     });
 
     auto *geoRow = new QWidget(this);
@@ -943,6 +966,18 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
     if (!m_coreVersion)
         return;
 
+    const quint64 generation = ++m_versionProbeGeneration;
+
+    if (!m_versionProbe) {
+        m_versionProbe = new QProcess(this);
+        m_versionProbe->setProcessChannelMode(QProcess::MergedChannels);
+    }
+    QObject::disconnect(m_versionProbe, nullptr, this, nullptr);
+    if (m_versionProbe->state() != QProcess::NotRunning) {
+        m_versionProbe->kill();
+        m_versionProbe->waitForFinished(500);
+    }
+
     if (corePath.isEmpty() || !QFileInfo::exists(corePath)) {
         m_coreVersion->setText(QStringLiteral("未检测到内核"));
         m_coreVersion->setToolTip(QString());
@@ -951,27 +986,23 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
         return;
     }
 
-    if (!m_versionProbe) {
-        m_versionProbe = new QProcess(this);
-        m_versionProbe->setProcessChannelMode(QProcess::MergedChannels);
-    }
-    if (m_versionProbe->state() != QProcess::NotRunning) {
-        m_versionProbe->kill();
-        m_versionProbe->waitForFinished(500);
-    }
-
-    QObject::disconnect(m_versionProbe, nullptr, this, nullptr);
-
     m_coreVersion->setText(QStringLiteral("正在检测…"));
+    m_coreVersion->setToolTip(QString());
     if (m_coreHint)
         m_coreHint->setText(QStringLiteral("当前内核：正在检测版本…"));
 
     connect(m_versionProbe, &QProcess::errorOccurred, this,
-            [this](QProcess::ProcessError) {
+            [this, generation](QProcess::ProcessError processError) {
+                if (generation != m_versionProbeGeneration)
+                    return;
+                if (processError != QProcess::FailedToStart)
+                    return;
                 m_coreVersion->setText(QStringLiteral("无法执行：%1").arg(m_versionProbe->errorString()));
             });
     connect(m_versionProbe, &QProcess::finished, this,
-            [this](int exitCode, QProcess::ExitStatus status) {
+            [this, generation](int exitCode, QProcess::ExitStatus status) {
+                if (generation != m_versionProbeGeneration)
+                    return;
                 const QString out = QString::fromUtf8(m_versionProbe->readAll()).trimmed();
                 if (status != QProcess::NormalExit || exitCode != 0 || out.isEmpty()) {
                     m_coreVersion->setText(
@@ -989,9 +1020,14 @@ void SettingsPage::probeCoreVersion(const QString &corePath)
             });
 
     m_versionProbe->start(corePath, {QStringLiteral("version")});
-    QTimer::singleShot(5000, this, [this] {
-        if (m_versionProbe && m_versionProbe->state() != QProcess::NotRunning) {
+    QTimer::singleShot(5000, this, [this, generation] {
+        if (generation != m_versionProbeGeneration || !m_versionProbe)
+            return;
+        if (m_versionProbe->state() != QProcess::NotRunning) {
+            ++m_versionProbeGeneration;
+            QObject::disconnect(m_versionProbe, nullptr, this, nullptr);
             m_versionProbe->kill();
+            m_versionProbe->waitForFinished(300);
             m_coreVersion->setText(QStringLiteral("检测超时（5s 无响应）"));
         }
     });
@@ -1032,6 +1068,236 @@ void SettingsPage::setSystemProxyActive(bool active)
     m_systemProxyNow->setChecked(active);
 }
 
+// ---- Five capture modes (docs/capture-modes.md §8.1) ----
+
+namespace {
+
+// User-visible names must match the settings page, tray and §1.1 verbatim.
+QString captureModeDisplayName(int mode)
+{
+    switch (mode) {
+    case Settings::kCaptureModeLocalOnly:
+        return QStringLiteral("关闭（仅本地端口）");
+    case Settings::kCaptureModeSystemProxy:
+        return QStringLiteral("系统代理（HTTP/SOCKS 指向本机）");
+    case Settings::kCaptureModeTun:
+        return QStringLiteral("TUN 虚拟网卡（全局接管）");
+    case Settings::kCaptureModeTproxy:
+        return QStringLiteral("TPROXY 透明代理（TCP+UDP）");
+    case Settings::kCaptureModeRedirect:
+        return QStringLiteral("REDIRECT 透明代理（仅 TCP）");
+    default:
+        return QStringLiteral("关闭（仅本地端口）");
+    }
+}
+
+} // namespace
+
+void SettingsPage::rebuildCaptureModeItems()
+{
+    if (!m_systemProxyMode)
+        return;
+
+    const CaptureMode::Capabilities caps = CaptureMode::probe();
+    const int previous = m_systemProxyMode->currentIndex();
+    {
+        const QSignalBlocker blocker(m_systemProxyMode);
+        m_systemProxyMode->clearItems();
+        for (int mode = 0; mode < Settings::kCaptureModeCount; ++mode) {
+            QString text = captureModeDisplayName(mode);
+            // M3::Dropdown has no per-item disable API (Item only has text/data),
+            // so the reason is appended to the text and selection reverts in onCaptureModeSelected.
+            if (!CaptureMode::isSupported(static_cast<CaptureMode::Mode>(mode))) {
+                const QString reason =
+                    CaptureMode::unsupportedReason(static_cast<CaptureMode::Mode>(mode));
+                text += QStringLiteral("（不可用：%1）")
+                            .arg(reason.isEmpty() ? QStringLiteral("当前环境不支持") : reason);
+            }
+            m_systemProxyMode->addItem(text, mode);
+        }
+        m_systemProxyMode->setCurrentIndex(
+            qBound(0, previous, Settings::kCaptureModeCount - 1));
+    }
+    Q_UNUSED(caps)
+}
+
+void SettingsPage::onCaptureModeSelected(int index)
+{
+    if (!m_systemProxyMode)
+        return;
+    const int mode = qBound(0, index, Settings::kCaptureModeCount - 1);
+    Settings &s = Settings::instance();
+
+    if (!CaptureMode::isSupported(static_cast<CaptureMode::Mode>(mode))) {
+        // Unavailable item: revert immediately to the current valid value and explain why in the hint row.
+        const int fallback = qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+        {
+            const QSignalBlocker blocker(m_systemProxyMode);
+            m_systemProxyMode->setCurrentIndex(fallback);
+        }
+        const QString reason =
+            CaptureMode::unsupportedReason(static_cast<CaptureMode::Mode>(mode));
+        // Store as a one-shot notice so the immediately following updateCaptureModeUi() does not overwrite it.
+        m_captureModeNotice =
+            QStringLiteral("「%1」当前不可用：%2")
+                .arg(captureModeDisplayName(mode),
+                     reason.isEmpty() ? QStringLiteral("当前环境不支持") : reason);
+        m_captureModeNoticeLevel = QStringLiteral("danger");
+        updateCaptureModeUi();
+        return;
+    }
+
+    m_captureModeNotice.clear();
+    m_captureModeNoticeLevel.clear();
+    s.setCaptureMode(mode);
+    s.save();
+    updateCaptureModeUi();
+    emit captureModeChanged(mode);
+    emit systemProxyModeChanged(mode);
+    emit systemProxyAutoChanged(s.systemProxyAuto());
+}
+
+void SettingsPage::onCapturePortEdited(int port)
+{
+    Settings &s = Settings::instance();
+    if (!s.setCapturePort(port)) {
+        // Rejected save: keep the previous valid value and restore the control so UI and settings stay consistent.
+        const QString conflict = s.capturePortConflict(port);
+        m_captureModeNotice =
+            conflict.isEmpty()
+                ? QStringLiteral("透明代理端口 %1 非法，已保留上一次合法值").arg(port)
+                : conflict + QStringLiteral("，已保留上一次合法值");
+        m_captureModeNoticeLevel = QStringLiteral("danger");
+        const bool transparent = s.captureMode() == Settings::kCaptureModeTproxy
+            || s.captureMode() == Settings::kCaptureModeRedirect;
+        const int displayedPort = transparent ? s.capturePort() : 0;
+        if (m_capturePort) {
+            const QSignalBlocker blocker(m_capturePort);
+            m_capturePort->setValue(displayedPort);
+        }
+        if (auto *autoLabel = findChild<QLabel *>(QStringLiteral("capturePortAutoLabel"))) {
+            autoLabel->setVisible(displayedPort == 0);
+        }
+        updateCaptureModeUi();
+        return;
+    }
+    m_captureModeNotice.clear();
+    m_captureModeNoticeLevel.clear();
+    s.save();
+    updateCaptureModeUi();
+    emit capturePortChanged(port);
+}
+
+void SettingsPage::updateCaptureModeUi()
+{
+    Settings &s = Settings::instance();
+    const int mode = qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+    const bool transparent =
+        mode == Settings::kCaptureModeTproxy || mode == Settings::kCaptureModeRedirect;
+
+    if (m_systemProxyMode) {
+        const QSignalBlocker blocker(m_systemProxyMode);
+        m_systemProxyMode->setCurrentIndex(mode);
+    }
+
+    const int displayedPort = transparent ? s.capturePort() : 0;
+    if (m_capturePort) {
+        const QSignalBlocker blocker(m_capturePort);
+        m_capturePort->setValue(displayedPort);
+        m_capturePort->setEnabled(transparent);
+        m_capturePort->setToolTip(
+            transparent ? QStringLiteral("0 = 自动（从 HTTP 端口 + 1 起扫描，默认 10810）")
+                        : QStringLiteral("只有 TPROXY / REDIRECT 使用透明代理端口"));
+    }
+    if (auto *autoLabel = findChild<QLabel *>(QStringLiteral("capturePortAutoLabel"))) {
+        autoLabel->setVisible(displayedPort == 0);
+    }
+
+    if (m_systemProxyNow) {
+        const bool proxySwitchAllowed =
+            mode == Settings::kCaptureModeLocalOnly || mode == Settings::kCaptureModeSystemProxy;
+        m_systemProxyNow->setEnabled(proxySwitchAllowed);
+        m_systemProxyNow->setToolTip(
+            proxySwitchAllowed
+                ? QString()
+                : QStringLiteral("透明代理模式下由连接流程驱动，无法单独启用系统代理"));
+    }
+
+    if (m_redirectRejectAllUdp) {
+        const QSignalBlocker blocker(m_redirectRejectAllUdp);
+        m_redirectRejectAllUdp->setChecked(s.redirectRejectAllUdp());
+        m_redirectRejectAllUdp->setEnabled(mode == Settings::kCaptureModeRedirect);
+    }
+    if (m_redirectRejectAllUdpRow)
+        m_redirectRejectAllUdpRow->setVisible(mode == Settings::kCaptureModeRedirect);
+
+    if (!m_captureModeHint)
+        return;
+
+    // Hint precedence: one-shot notice (unavailable item/port conflict) > persisted mode unavailable
+    // > port conflict > REDIRECT tradeoff > default description.
+    QString hint;
+    QString level;
+    if (!m_captureModeNotice.isEmpty()) {
+        hint = m_captureModeNotice;
+        level = m_captureModeNoticeLevel;
+    }
+    if (hint.isEmpty() && !CaptureMode::isSupported(static_cast<CaptureMode::Mode>(mode))) {
+        // Example: TUN was selected last session but /dev/net/tun is missing on this boot. Tell the user explicitly;
+        // otherwise they will think capture is active (same principle as AC-UI-10 "never lie").
+        const QString reason =
+            CaptureMode::unsupportedReason(static_cast<CaptureMode::Mode>(mode));
+        hint = QStringLiteral("已保存的模式「%1」当前不可用：%2；连接时会回退到仅本地端口。")
+                   .arg(captureModeDisplayName(mode),
+                        reason.isEmpty() ? QStringLiteral("当前环境不支持") : reason);
+        level = QStringLiteral("danger");
+    }
+    if (hint.isEmpty() && transparent) {
+        const QString conflict = s.capturePortConflict(s.capturePort());
+        if (!conflict.isEmpty()) {
+            hint = conflict + QStringLiteral("，已拒绝保存");
+            level = QStringLiteral("danger");
+        }
+    }
+    if (mode == Settings::kCaptureModeRedirect) {
+        const QString redirectNote =
+            QStringLiteral("REDIRECT 仅接管 TCP；公网 UDP/53、UDP/853、UDP/443 会被拒绝"
+                           "以防泄漏，需要完整 UDP 代理请改用 TPROXY 或 TUN。");
+        if (hint.isEmpty()) {
+            hint = redirectNote;
+            level = QStringLiteral("warning");
+        } else {
+            hint += QStringLiteral(" ") + redirectNote;
+        }
+        if (s.redirectRejectAllUdp()) {
+            hint += QStringLiteral(" 当前已开启「拒绝全部 IPv4 UDP」，"
+                                   "将拒绝全部 IPv4 UDP，可能影响 NTP、游戏、WebRTC。");
+            if (level.isEmpty() || level == QStringLiteral("warning"))
+                level = QStringLiteral("warning");
+        }
+        if (!s.dnsEnabled()) {
+            hint += QStringLiteral(" REDIRECT 下建议启用 DNS 接管，"
+                                   "否则公网 DNS 查询会被拒绝导致解析失败。");
+        }
+    }
+    if (hint.isEmpty() && mode == Settings::kCaptureModeTproxy) {
+        hint = QStringLiteral("TPROXY 同时接管 TCP 与 UDP，需要已安装的接管助手安装 nft/iptables "
+                              "规则与策略路由。");
+    }
+    if (hint.isEmpty() && mode == Settings::kCaptureModeTun) {
+        hint = QStringLiteral("TUN 由 xray autoRoute 接管全局流量与 DNS，需要 root 助手创建虚拟网卡。");
+    }
+    if (hint.isEmpty()) {
+        hint = QStringLiteral("关闭=仅本地端口；系统代理只改桌面设置；"
+                              "TUN/TPROXY/REDIRECT 需要已安装接管助手。");
+    }
+    m_captureModeHint->setText(hint);
+    m_captureModeHint->setProperty("level", level.isEmpty() ? QVariant() : QVariant(level));
+    m_captureModeHint->style()->unpolish(m_captureModeHint);
+    m_captureModeHint->style()->polish(m_captureModeHint);
+    m_captureModeHint->update();
+}
+
 void SettingsPage::pickWallpaper()
 {
     const QString path = QFileDialog::getOpenFileName(
@@ -1044,11 +1310,19 @@ void SettingsPage::pickWallpaper()
     reload();
 }
 
+void SettingsPage::setRoutingMode(int mode)
+{
+    const QSignalBlocker blocker(m_routingMode);
+    m_routingMode->setCurrentIndex(qBound(0, mode, 3));
+}
+
 void SettingsPage::reload()
 {
     QSettings qs;
 
     Settings &settings = Settings::instance();
+    m_captureModeNotice.clear();
+    m_captureModeNoticeLevel.clear();
 
     {
         const QSignalBlocker b1(m_mapOpacity);
@@ -1062,6 +1336,8 @@ void SettingsPage::reload()
         const QSignalBlocker b9(m_allowInsecure);
         const QSignalBlocker b10(m_systemProxyMode);
         const QSignalBlocker b11(m_systemProxyBypass);
+        const QSignalBlocker b10b(m_capturePort);
+        const QSignalBlocker b10c(m_redirectRejectAllUdp);
         const QSignalBlocker b12(m_closeToTray);
         const QSignalBlocker b13(m_autoConnectLast);
         const QSignalBlocker b14(m_autostart);
@@ -1080,12 +1356,8 @@ void SettingsPage::reload()
         m_socksPort->setValue(settings.socksPort());
         m_httpPort->setValue(settings.httpPort());
 
-        int geoIndex = 0;
-        switch (settings.geoMode()) {
-        case Settings::GeoMode::Heuristic: geoIndex = 0; break;
-        case Settings::GeoMode::Offline:   geoIndex = 1; break;
-        case Settings::GeoMode::Online:    geoIndex = 2; break;
-        }
+        const int geoIndex =
+            settings.geoMode() == Settings::GeoMode::Online ? 1 : 0;
         m_geoMode->setCurrentIndex(geoIndex);
 
         m_routingMode->setCurrentIndex(qBound(0, settings.routingMode(), 3));
@@ -1101,7 +1373,12 @@ void SettingsPage::reload()
             m_allowInsecureHint->setVisible(settings.allowInsecure());
         }
         if (m_systemProxyMode)
-            m_systemProxyMode->setCurrentIndex(settings.systemProxyAuto() ? 1 : 0);
+            m_systemProxyMode->setCurrentIndex(
+                qBound(0, settings.captureMode(), Settings::kCaptureModeCount - 1));
+        if (m_capturePort)
+            m_capturePort->setValue(settings.capturePort());
+        if (m_redirectRejectAllUdp)
+            m_redirectRejectAllUdp->setChecked(settings.redirectRejectAllUdp());
         m_systemProxyBypass->setText(settings.systemProxyBypass());
         m_closeToTray->setChecked(settings.closeToTray());
         m_autoConnectLast->setChecked(settings.autoConnectLast());
@@ -1159,6 +1436,10 @@ void SettingsPage::reload()
     }
     m_corePath->setCursorPosition(0);
 
+    // Capability probing is instant (stat/findExecutable only) and may run directly on the UI thread.
+    rebuildCaptureModeItems();
+    updateCaptureModeUi();
+
     reloadAbout();
 
     applyTheme();
@@ -1174,54 +1455,10 @@ void SettingsPage::applyTheme()
     if (m_themeSegment)
         m_themeSegment->update();
     const QColor iconColor = Theme::palette().onSecondaryContainer;
-    const QList<QPair<QString, QString>> rowIcons = {
-        {QStringLiteral(":/icons/palette.svg"), QStringLiteral("主题")},
-        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("地图透明度")},
-        {QStringLiteral(":/icons/opacity.svg"), QStringLiteral("界面透明度")},
-        {QStringLiteral(":/icons/colorize.svg"), QStringLiteral("强调色")},
-        {QStringLiteral(":/icons/image.svg"), QStringLiteral("壁纸")},
-        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("内核")},
-        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("本地端口")},
-        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("路由模式")},
-        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("允许局域网")},
-        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("Mux 多路复用")},
-        {QStringLiteral(":/icons/signal.svg"), QStringLiteral("允许不安全 TLS")},
-        {QStringLiteral(":/icons/power.svg"), QStringLiteral("系统代理接管")},
-        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("立即启用系统代理")},
-        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("系统代理绕过地址")},
-        {QStringLiteral(":/icons/close.svg"), QStringLiteral("关闭窗口时最小化到系统托盘")},
-        {QStringLiteral(":/icons/power.svg"), QStringLiteral("启动时自动连接上次节点")},
-        {QStringLiteral(":/icons/refresh.svg"), QStringLiteral("开机自启动")},
-        {QStringLiteral(":/icons/download.svg"), QStringLiteral("启动时最小化到托盘")},
-        {QStringLiteral(":/icons/database.svg"), QStringLiteral("安全 DNS")},
-        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("远程 DNS")},
-        {QStringLiteral(":/icons/lan.svg"), QStringLiteral("直连 DNS")},
-        {QStringLiteral(":/icons/download.svg"), QStringLiteral("订阅拉取")},
-        {QStringLiteral(":/icons/signal.svg"), QStringLiteral("真测速目标 URL")},
-        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("测速并发数与超时")},
-        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("出口 IP 查询")},
-        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("运行配置")},
-        {QStringLiteral(":/icons/download.svg"), QStringLiteral("内核更新")},
-        {QStringLiteral(":/icons/layers.svg"), QStringLiteral("分流规则")},
-        {QStringLiteral(":/icons/globe.svg"), QStringLiteral("定位方式")},
-        {QStringLiteral(":/icons/database.svg"), QStringLiteral("GeoIP 库")},
-        {QStringLiteral(":/icons/database.svg"), QStringLiteral("配置导入与导出")},
-        {QStringLiteral(":/icons/info.svg"), QStringLiteral("应用版本")},
-        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("内核版本")},
-        {QStringLiteral(":/icons/terminal.svg"), QStringLiteral("运行时与架构")},
-        {QStringLiteral(":/icons/folder.svg"), QStringLiteral("数据目录")},
-    };
-    for (QWidget *row : findChildren<QWidget *>(QStringLiteral("settingsRow"))) {
-        auto *label = row->findChild<QLabel *>(QStringLiteral("settingsLabel"));
-        auto *icon = row->findChild<QLabel *>(QStringLiteral("settingsRowIcon"));
-        if (!label || !icon)
-            continue;
-        for (const auto &entry : rowIcons) {
-            if (label->text() == entry.second) {
-                icon->setPixmap(themedIcon(entry.first, iconColor, 20).pixmap(20, 20));
-                break;
-            }
-        }
+    const auto icons = findChildren<QLabel *>(QStringLiteral("settingsRowIcon"));
+    for (QLabel *icon : icons) {
+        const QString glyph = icon->property("iconResource").toString();
+        icon->setPixmap(themedIcon(glyph, iconColor).pixmap(20, 20));
     }
 }
 

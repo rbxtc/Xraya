@@ -1,0 +1,25 @@
+// Allow only active local sessions in the wheel group, and only xraya's own
+// units and installation actions.
+//
+// Polkit scope (docs/capture-modes.md section 2.4):
+//   - Installation (pkexec scripts/install-capture-helper.sh) and unit
+//     start/stop are gated by Polkit;
+//   - Runtime authorization is enforced by socket permissions
+//     (0660 root:wheel) plus SO_PEERCRED. The helper does not query Polkit at
+//     runtime, avoiding a polkit-gobject dependency and D-Bus round trips.
+polkit.addRule(function(action, subject) {
+    if (!subject.isInGroup("wheel") || !subject.local || !subject.active) {
+        return null;
+    }
+    if (action.id === "org.xraya.capture.install") {
+        return polkit.Result.YES;
+    }
+    if (action.id === "org.xraya.capture.manage" ||
+        action.id === "org.freedesktop.systemd1.manage-units") {
+        var unit = action.lookup("unit");
+        if (unit && unit.indexOf("xraya-captured") === 0) {
+            return polkit.Result.YES;
+        }
+    }
+    return null;
+});

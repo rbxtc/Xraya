@@ -2,6 +2,8 @@
 //
 // TCP connect latency probe used for node latency badges.
 
+#include "ProbeFailure.h"
+
 #include <QElapsedTimer>
 #include <QList>
 #include <QObject>
@@ -30,6 +32,7 @@ public:
     void probe(const QString &host, int port);
 
     void cancel();
+    ProbeFailure lastFailure() const { return m_failure; }
     bool isBusy() const { return m_busy; }
 
     void setCandidatesForTest(const QList<QHostAddress> &candidates);
@@ -53,7 +56,8 @@ private:
     void onConnected();
     void onSocketError();
     void finishWith(int rttMs);
-    void failWith(const QString &reason);
+    void failWith(ProbeFailure failure, const QString &reason);
+    void cancelLookup();
     void teardownSocket();
 
     QTcpSocket *m_socket = nullptr;
@@ -70,6 +74,6 @@ private:
     QList<QHostAddress> m_testCandidates;
 
     int m_lookupId = -1;
-    static inline int m_lookupCounter = 0;
+    ProbeFailure m_failure = ProbeFailure::None;
     bool m_timedOut = false;
 };

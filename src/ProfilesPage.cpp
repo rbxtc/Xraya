@@ -1,10 +1,12 @@
 #include "ProfilesPage.h"
+#include "SubscriptionDialog.h"
 
 #include "ConfigBuilder.h"
 #include "NodeEditorDialog.h"
 #include "Profile.h"
 #include "ProfileStore.h"
 #include "QrCode.h"
+#include "Redact.h"
 #include "Settings.h"
 #include "ShareUri.h"
 #include "Subscription.h"
@@ -28,12 +30,15 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QItemSelectionModel>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPersistentModelIndex>
+#include <QScreen>
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
@@ -45,6 +50,7 @@
 #include <QWheelEvent>
 #include <QStyledItemDelegate>
 #include <QTreeWidget>
+#include <QTimer>
 #include <QTreeWidgetItem>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -59,6 +65,8 @@ constexpr int kRoleId = Qt::UserRole + 1;        // subscriptionId / profileId
 constexpr int kRoleLatencyText = Qt::UserRole + 2;
 constexpr int kRoleLatencyLevel = Qt::UserRole + 3;
 constexpr int kRoleConnected = Qt::UserRole + 4;
+constexpr int kRoleLatencySort = Qt::UserRole + 5;
+constexpr int kRoleBaseToolTip = Qt::UserRole + 6;
 
 constexpr const char *kKindGroup = "group";
 constexpr const char *kKindProfile = "profile";
@@ -200,6 +208,21 @@ public:
     std::function<void(const QString &, RowAction)> rowActionHandler;
 
 protected:
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+            && event->modifiers().testAnyFlags(Qt::ControlModifier | Qt::AltModifier
+                                               | Qt::ShiftModifier | Qt::MetaModifier) == false
+            && currentIndex().data(kRoleKind).toString() == QLatin1String(kKindProfile)
+            && (currentIndex().flags() & Qt::ItemIsEnabled)) {
+            if (!event->isAutoRepeat() && rowActionHandler)
+                rowActionHandler(currentIndex().data(kRoleId).toString(), RowAction::Connect);
+            event->accept();
+            return;
+        }
+        QTreeWidget::keyPressEvent(event);
+    }
+
     void drawRow(QPainter *painter, const QStyleOptionViewItem &option,
                  const QModelIndex &index) const override
     {
@@ -284,8 +307,20 @@ protected:
 
     void mousePressEvent(QMouseEvent *event) override
     {
+        m_pressedAction = -1;
+        m_pressedIndex = QPersistentModelIndex();
         if (event->button() == Qt::LeftButton) {
             const QModelIndex index = indexAt(event->position().toPoint());
+            if (index.isValid() && index.column() == 1
+                && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)
+                && (index.flags() & Qt::ItemIsEnabled)) {
+                m_pressedAction = rowActionAt(visualRect(index), event->position().toPoint());
+                if (m_pressedAction >= 0) {
+                    m_pressedIndex = index;
+                    event->accept();
+                    return;
+                }
+            }
             if (index.isValid() && index.column() == 0
                 && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)
                 && (index.flags() & Qt::ItemIsEnabled)) {
@@ -293,14 +328,13 @@ protected:
                 const int x = event->position().toPoint().x();
                 if (x >= cell.left() + 14 && x <= cell.left() + 38) {
                     const QModelIndex rowIndex = index.sibling(index.row(), 0);
-                    if (selectionModel()->isSelected(rowIndex)) {
-                        selectionModel()->select(rowIndex,
-                                                 QItemSelectionModel::Deselect);
-                    } else {
-                        selectionModel()->select(rowIndex,
-                                                 QItemSelectionModel::Select);
-                        setCurrentIndex(rowIndex);
-                    }
+                    const auto command = selectionModel()->isSelected(rowIndex)
+                        ? QItemSelectionModel::Deselect
+                        : (selectionMode() == QAbstractItemView::SingleSelection
+                               ? QItemSelectionModel::ClearAndSelect
+                               : QItemSelectionModel::Select);
+                    selectionModel()->setCurrentIndex(rowIndex, QItemSelectionModel::NoUpdate);
+                    selectionModel()->select(rowIndex, command | QItemSelectionModel::Rows);
                     event->accept();
                     return;
                 }
@@ -311,22 +345,39 @@ protected:
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
-        if (event->button() == Qt::LeftButton) {
+        const QPersistentModelIndex pressed = m_pressedIndex;
+        const int pressedAction = m_pressedAction;
+        m_pressedIndex = QPersistentModelIndex();
+        m_pressedAction = -1;
+        if (event->button() == Qt::LeftButton && pressed.isValid() && pressedAction >= 0) {
             const QModelIndex index = indexAt(event->position().toPoint());
-            if (index.isValid() && index.column() == 1
-                && index.data(kRoleKind).toString() == QLatin1String(kKindProfile)) {
-                const int action = rowActionAt(visualRect(index), event->position().toPoint());
-                if (action >= 0) {
-                    if (rowActionHandler) {
-                        rowActionHandler(index.data(kRoleId).toString(),
-                                         static_cast<RowAction>(action));
-                    }
-                    event->accept();
-                    return;
-                }
+            if (index == pressed && (index.flags() & Qt::ItemIsEnabled)
+                && rowActionAt(visualRect(index), event->position().toPoint()) == pressedAction
+                && rowActionHandler) {
+                rowActionHandler(index.data(kRoleId).toString(),
+                                 static_cast<RowAction>(pressedAction));
             }
+            event->accept();
+            return;
         }
         QTreeWidget::mouseReleaseEvent(event);
+    }
+
+private:
+    QPersistentModelIndex m_pressedIndex;
+    int m_pressedAction = -1;
+};
+
+class ProfileTreeItem : public QTreeWidgetItem
+{
+public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+
+    bool operator<(const QTreeWidgetItem &other) const override
+    {
+        const int left = data(0, kRoleLatencySort).toInt();
+        const int right = other.data(0, kRoleLatencySort).toInt();
+        return left != right ? left < right : text(0).localeAwareCompare(other.text(0)) < 0;
     }
 };
 
@@ -579,6 +630,11 @@ void ProfilesPage::buildUi()
     multiSelectButton->setSelected(true);
     connect(multiSelectButton, &QPushButton::clicked, this, [this, multiSelectButton] {
         const bool enabling = m_tree->selectionMode() != QAbstractItemView::ExtendedSelection;
+        if (!enabling) {
+            const QModelIndex current = m_tree->currentIndex();
+            m_tree->selectionModel()->select(current, QItemSelectionModel::ClearAndSelect
+                                                         | QItemSelectionModel::Rows);
+        }
         m_tree->setSelectionMode(enabling ? QAbstractItemView::ExtendedSelection
                                           : QAbstractItemView::SingleSelection);
         multiSelectButton->setSelected(enabling);
@@ -647,6 +703,7 @@ void ProfilesPage::buildUi()
         button->setLeadingIcon(icon, 16);
         button->setFixedWidth(228);
         moreLayout->addWidget(button);
+        connect(button, &QPushButton::clicked, m_morePopup, &QWidget::hide);
         return button;
     };
 
@@ -656,12 +713,13 @@ void ProfilesPage::buildUi()
     connect(bestButton, &QPushButton::clicked, this, [this] {
         QString bestId;
         int bestMs = std::numeric_limits<int>::max();
-        for (auto it = m_latencyById.constBegin(); it != m_latencyById.constEnd(); ++it) {
-            bool ok = false;
-            const int ms = it.value().text.section(QLatin1Char(' '), 0, 0).toInt(&ok);
-            if (ok && ms >= 0 && ms < bestMs) {
+        for (const QString &id : visibleProfileIds()) {
+            const int ms = m_latencyById.value(id).ms;
+            const Profile *profile = m_store->find(id);
+            if (!m_pendingLatency.contains(id) && ms >= 0 && ms < bestMs
+                && profile && profile->supported && isKernelSupported(profile->protocol)) {
                 bestMs = ms;
-                bestId = it.key();
+                bestId = id;
             }
         }
         if (bestId.isEmpty()) {
@@ -691,11 +749,7 @@ void ProfilesPage::buildUi()
     connect(clearTimeoutButton, &QPushButton::clicked, this, [this] {
         if (!m_store)
             return;
-        QStringList ids;
-        for (auto it = m_latencyById.constBegin(); it != m_latencyById.constEnd(); ++it) {
-            if (it.value().text == QStringLiteral("超时"))
-                ids.append(it.key());
-        }
+        const QStringList ids = timeoutCandidates();
         if (ids.isEmpty()) {
             emit statusMessage(QStringLiteral("没有超时节点"), 3000);
             return;
@@ -705,19 +759,15 @@ void ProfilesPage::buildUi()
                                      .arg(ids.size()),
                                  QStringLiteral("删除"), QStringLiteral("取消"), true))
             return;
-        m_store->removeProfiles(ids);
+        // A nested dialog can dispatch connection, subscription and probe events.
+        if (ids != timeoutCandidates() || !m_store->removeProfiles(ids))
+            return;
+        if (!persist())
+            return;
         for (const QString &id : ids)
             m_latencyById.remove(id);
-        if (!m_store->save())
-            emit statusMessage(QStringLiteral("节点保存失败（详见日志）"), 5000);
-        else
-            emit statusMessage(QStringLiteral("已移除 %1 个超时节点").arg(ids.size()), 4000);
+        emit statusMessage(QStringLiteral("已移除 %1 个超时节点").arg(ids.size()), 4000);
     });
-
-    auto *selectAllButton = addMoreButton(QStringLiteral("全选当前可见"),
-                                          QStringLiteral(":/icons/check.svg"),
-                                          QStringLiteral("selectAllVisibleButton"));
-    connect(selectAllButton, &QPushButton::clicked, this, &ProfilesPage::selectAllVisible);
 
     auto *clearAllButton = addMoreButton(QStringLiteral("清空节点"),
                                          QStringLiteral(":/icons/trash.svg"),
@@ -728,6 +778,11 @@ void ProfilesPage::buildUi()
     auto *moreSection = new QLabel(QStringLiteral("节点"), m_morePopup);
     moreSection->setObjectName(QStringLiteral("profileMoreSection"));
     moreLayout->addWidget(moreSection);
+    for (auto *button : {clearTimeoutButton, clearAllButton}) {
+        moreLayout->removeWidget(button);
+        button->setVariant(M3::ButtonVariant::Error);
+        moreLayout->addWidget(button);
+    }
 
     connect(m_moreButton, &QPushButton::clicked, this, [this] {
         if (!m_morePopup)
@@ -735,38 +790,19 @@ void ProfilesPage::buildUi()
         m_morePopup->adjustSize();
         const QPoint anchor =
             m_moreButton->mapToGlobal(QPoint(m_moreButton->width(), m_moreButton->height() + 6));
-        m_morePopup->move(anchor.x() - m_morePopup->width(), anchor.y());
+        QPoint position(anchor.x() - m_morePopup->width(), anchor.y());
+        if (const QScreen *screen = m_moreButton->screen()) {
+            const QRect available = screen->availableGeometry().adjusted(6, 6, -6, -6);
+            if (position.y() + m_morePopup->height() > available.bottom())
+                position.setY(m_moreButton->mapToGlobal(QPoint()).y() - m_morePopup->height() - 6);
+            position.setX(qBound(available.left(), position.x(),
+                                 qMax(available.left(), available.right() - m_morePopup->width() + 1)));
+            position.setY(qMax(available.top(), position.y()));
+        }
+        m_morePopup->move(position);
         m_morePopup->show();
         m_morePopup->raise();
     });
-
-    auto *bulkRow = new QWidget(this);
-    bulkRow->setObjectName(QStringLiteral("profileBulkBar"));
-    auto *bulkLayout = new QHBoxLayout(bulkRow);
-    bulkLayout->setContentsMargins(2, 0, 2, 0);
-    bulkLayout->setSpacing(8);
-    auto addBulkAction = [bulkLayout, bulkRow](const QString &text,
-                                                     const QString &icon,
-                                                     const QString &objectName,
-                                                     QPushButton *target) {
-        auto *button = new M3::PillButton(text, bulkRow);
-        button->setObjectName(objectName);
-        button->setButtonSize(M3::ButtonSize::Small);
-        button->setVariant(M3::ButtonVariant::Text);
-        button->setLeadingIcon(icon, 14);
-        connect(button, &QPushButton::clicked, target, &QPushButton::click);
-        bulkLayout->addWidget(button);
-    };
-    addBulkAction(QStringLiteral("更新全部订阅"), QStringLiteral(":/icons/refresh.svg"),
-                  QStringLiteral("bulkUpdateAllButton"), updateAllButton);
-    addBulkAction(QStringLiteral("选最低延迟"), QStringLiteral(":/icons/signal.svg"),
-                  QStringLiteral("bulkBestLatencyButton"), bestButton);
-    addBulkAction(QStringLiteral("移除超时"), QStringLiteral(":/icons/trash.svg"),
-                  QStringLiteral("bulkClearTimeoutButton"), clearTimeoutButton);
-    addBulkAction(QStringLiteral("清空节点"), QStringLiteral(":/icons/trash.svg"),
-                  QStringLiteral("bulkClearAllButton"), clearAllButton);
-    bulkLayout->addStretch(1);
-    layout->addWidget(bulkRow);
 
     m_realLatencyProgressRow = new QWidget(this);
     m_realLatencyProgressRow->setObjectName(QStringLiteral("realLatencyProgressRow"));
@@ -986,12 +1022,16 @@ void ProfilesPage::buildUi()
             case RowAction::Copy: {
                 const Profile *p = m_store ? m_store->find(id) : nullptr;
                 if (!p)
-                    return;
+                    break;
+                QString uri = ShareUri::build(*p);
                 const QString raw = p->rawUri.trimmed();
-                const bool usable = !raw.isEmpty() && !raw.contains(QStringLiteral("***"))
-                                    && !raw.contains(QStringLiteral("****"));
-                if (usable) {
-                    QApplication::clipboard()->setText(raw);
+                const bool rawUsable = !raw.isEmpty()
+                                       && !raw.contains(QStringLiteral("***"))
+                                       && !raw.contains(QStringLiteral("****"));
+                if (uri.isEmpty() && rawUsable)
+                    uri = raw;
+                if (!uri.isEmpty()) {
+                    QApplication::clipboard()->setText(uri);
                     emit statusMessage(QStringLiteral("已复制分享链接"), 3000);
                 } else {
                     QApplication::clipboard()->setText(
@@ -1073,12 +1113,13 @@ void ProfilesPage::buildUi()
     auto *removeButton = new M3::PillButton(QStringLiteral("删除选中节点"), m_morePopup);
     removeButton->setObjectName(QStringLiteral("dangerButton"));
     removeButton->setButtonSize(M3::ButtonSize::Small);
-    removeButton->setVariant(M3::ButtonVariant::Text);
+    removeButton->setVariant(M3::ButtonVariant::Error);
     removeButton->setLeadingIcon(QStringLiteral(":/icons/trash.svg"), 16);
     removeButton->setFixedWidth(228);
     removeButton->setToolTip(QStringLiteral("删除选中的节点（可按住 Ctrl/Shift 多选）"));
     moreLayout->addWidget(removeButton);
     m_removeButton = removeButton;
+    connect(removeButton, &QPushButton::clicked, m_morePopup, &QWidget::hide);
     connect(removeButton, &QPushButton::clicked, this, &ProfilesPage::onRemoveClicked);
 
     auto *manageButton = new M3::PillButton(QStringLiteral("订阅管理"), this);
@@ -1105,10 +1146,22 @@ void ProfilesPage::setStore(ProfileStore *store)
     if (m_store)
         disconnect(m_store, nullptr, this, nullptr);
     m_store = store;
+    m_latencyById.clear();
+    m_pendingLatency.clear();
 
     if (m_store) {
+        connect(m_store, &ProfileStore::saveFailed, this, [this] {
+            m_latencyById.clear();
+        });
         connect(m_store, &ProfileStore::changed, this, &ProfilesPage::rebuild);
-        connect(m_store, &ProfileStore::loaded, this, &ProfilesPage::rebuild);
+        connect(m_store, &ProfileStore::loaded, this, [this] {
+            const QString last = Settings::instance().lastProfileId();
+            if (m_store->find(last))
+                m_selectedProfileId = last;
+            rebuild();
+            if (!m_selectedProfileId.isEmpty() && m_selectedProfileId == last)
+                emit profileSelectionChanged(last);
+        });
     }
     rebuild();
 }
@@ -1139,6 +1192,8 @@ void ProfilesPage::applyTheme()
         m_moreButton->refreshTheme();
     if (m_morePopup)
         m_morePopup->update();
+    for (auto *button : findChildren<M3::PillButton *>())
+        button->refreshTheme();
     if (m_emptyAction)
         m_emptyAction->refreshTheme();
     if (m_batchBar) {
@@ -1251,6 +1306,13 @@ void ProfilesPage::buildTree()
             groupOrder.append(p.subscriptionId);
         idsByGroup[p.subscriptionId].append(p.id);
         byId.insert(p.id, p);
+        bool ok = false;
+        const int ms = p.latencyMs.toInt(&ok);
+        if (ok && ms >= 0)
+            m_latencyById.insert(p.id, {ms, ProbeFailure::None, ProfileStore::dedupKey(p), {}});
+        else if (const auto it = m_latencyById.constFind(p.id); it != m_latencyById.cend()
+                 && (it->ms >= 0 || it->connectionKey != ProfileStore::dedupKey(p)))
+            m_latencyById.remove(p.id);
     }
 
     QSet<QString> knownSubIds;
@@ -1283,14 +1345,12 @@ void ProfilesPage::buildTree()
             });
         } else if (m_sortMode == 3) {
             auto latencyOf = [this](const QString &id) -> int {
-                const auto it = m_latencyById.constFind(id);
-                if (it == m_latencyById.constEnd())
+                const auto result = m_latencyById.value(id);
+                if (m_pendingLatency.contains(id))
                     return std::numeric_limits<int>::max();
-                bool ok = false;
-                const int ms = it.value().text.section(QLatin1Char(' '), 0, 0).toInt(&ok);
-                if (ok && ms >= 0)
-                    return ms;
-                return it.value().text == QStringLiteral("超时")
+                if (result.ms >= 0)
+                    return result.ms;
+                return result.failure == ProbeFailure::Timeout
                            ? std::numeric_limits<int>::max() - 1
                            : std::numeric_limits<int>::max();
             };
@@ -1353,7 +1413,6 @@ void ProfilesPage::buildTree()
             }
         }
         group->setText(0, groupParts.join(QStringLiteral("  ·  ")));
-        group->setText(1, groupMetaText(sub, allIds.size(), visibleIds.size(), !needleText.isEmpty()));
         group->setToolTip(0, QStringLiteral("%1\n%2\n共 %3 个节点%4")
                                  .arg(group->text(0),
                                       sub.displayUrl())
@@ -1534,23 +1593,11 @@ QString ProfilesPage::groupMetaText(const Subscription &sub, int total, int matc
 
 QTreeWidgetItem *ProfilesPage::makeProfileItem(QTreeWidgetItem *group, const Profile &p)
 {
-    auto *item = new QTreeWidgetItem(group);
-    LatencyView latency = m_latencyById.value(p.id);
-    if (latency.text.isEmpty() && p.latencyMs.isValid()) {
-        bool ok = false;
-        const int ms = p.latencyMs.toInt(&ok);
-        if (ok && ms > 0) {
-            latency.text = QStringLiteral("%1 ms").arg(ms);
-            latency.level = ms < 120 ? 1 : (ms < 300 ? 2 : 3);
-            m_latencyById.insert(p.id, latency);
-        }
-    }
+    auto *item = new ProfileTreeItem(group);
     const bool connected = m_connectedProfileIdProvider && m_connectedProfileIdProvider() == p.id;
     for (int column = 0; column < 2; ++column) {
         item->setData(column, kRoleKind, QString::fromLatin1(kKindProfile));
         item->setData(column, kRoleId, p.id);
-        item->setData(column, kRoleLatencyText, latency.text);
-        item->setData(column, kRoleLatencyLevel, latency.level);
         item->setData(column, kRoleConnected, connected);
     }
     m_itemById.insert(p.id, item);
@@ -1580,7 +1627,8 @@ QTreeWidgetItem *ProfilesPage::makeProfileItem(QTreeWidgetItem *group, const Pro
         item->setForeground(1, metaText());
     }
     item->setToolTip(0, tip);
-    item->setToolTip(1, tip);
+    item->setData(1, kRoleBaseToolTip, tip);
+    updateLatencyBadge(p.id);
     return item;
 }
 
@@ -1617,7 +1665,9 @@ void ProfilesPage::restoreSelection(const QString &previousId)
         return;
     }
 
-    if (!needleText.isEmpty())
+    // Hiding the browsed row must not silently select and persist a different row.
+    if ((m_store && m_store->find(previousId)) || !needleText.isEmpty()
+        || !m_filterSubscriptionId.isEmpty())
         return;
 
     for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
@@ -1703,15 +1753,23 @@ void ProfilesPage::selectProfile(const QString &profileId)
     m_selectedProfileId = profileId;
     if (!m_tree)
         return;
+    if (m_store && m_store->find(profileId) && !m_itemById.contains(profileId)) {
+        m_filterSubscriptionId.clear();
+        const QSignalBlocker blocker(m_search);
+        m_search->clear();
+        rebuild();
+    }
     for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
         QTreeWidgetItem *group = m_tree->topLevelItem(g);
         for (int c = 0; c < group->childCount(); ++c) {
             QTreeWidgetItem *child = group->child(c);
             if (child->data(0, kRoleId).toString() == profileId) {
                 m_rebuilding = true;
+                group->setExpanded(true);
                 m_tree->setCurrentItem(child);
                 m_tree->scrollToItem(child);
                 m_rebuilding = false;
+                updateSelectionActions();
                 return;
             }
         }
@@ -1941,22 +1999,106 @@ void ProfilesPage::setRealLatencyProgress(int done, int total)
     }
 }
 
-void ProfilesPage::setLatencyResult(const QString &profileId, const QString &text, int level)
+QStringList ProfilesPage::timeoutCandidates() const
 {
-    LatencyView view;
-    view.text = text;
-    view.level = qBound(0, level, 3);
-    m_latencyById.insert(profileId, view);
+    const QString active = m_connectedProfileIdProvider ? m_connectedProfileIdProvider() : QString();
+    QStringList result;
+    for (const QString &id : visibleProfileIds()) {
+        if (id != active && !m_pendingLatency.contains(id)
+            && m_latencyById.value(id).failure == ProbeFailure::Timeout)
+            result.append(id);
+    }
+    return result;
+}
 
-    QTreeWidgetItem *item = m_itemById.value(profileId, nullptr);
+void ProfilesPage::setLatencyPending(const QString &id, bool pending)
+{
+    if (pending)
+        m_pendingLatency.insert(id);
+    else
+        m_pendingLatency.remove(id);
+    updateLatencyBadge(id);
+    scheduleLatencySort();
+}
+
+void ProfilesPage::setLatencyResult(const QString &id, int ms, ProbeFailure failure,
+                                    const QString &detail)
+{
+    const auto *profile = m_store ? m_store->find(id) : nullptr;
+    if (profile) {
+        QString safeDetail = detail.left(4096);
+        QStringList sensitive = {profile->credentialId, profile->credentialPw, profile->publicKey,
+                                 profile->shortId, profile->rawUri, profile->server, profile->sni,
+                                 profile->wsHost, profile->xhttpHost, profile->httpupgradeHost};
+        std::sort(sensitive.begin(), sensitive.end(), [](const QString &a, const QString &b) {
+            return a.size() > b.size();
+        });
+        for (const QString &value : sensitive) {
+            if (value.isEmpty())
+                continue;
+            safeDetail.replace(value, QStringLiteral("***"), Qt::CaseInsensitive);
+            safeDetail.replace(QString::fromLatin1(QUrl::toPercentEncoding(value)),
+                               QStringLiteral("***"), Qt::CaseInsensitive);
+        }
+        safeDetail = Redact::text(safeDetail).left(1024).toHtmlEscaped();
+        m_latencyById.insert(id, {failure == ProbeFailure::None ? ms : -1, failure,
+                                 ProfileStore::dedupKey(*profile), safeDetail});
+    }
+    setLatencyPending(id, false);
+}
+
+void ProfilesPage::updateLatencyBadge(const QString &id)
+{
+    QTreeWidgetItem *item = m_itemById.value(id, nullptr);
     if (!item)
         return;
-    for (int column = 0; column < 2; ++column) {
-        item->setData(column, kRoleLatencyText, view.text);
-        item->setData(column, kRoleLatencyLevel, view.level);
+    const auto view = m_latencyById.value(id);
+    item->setToolTip(1, view.detail.isEmpty() ? item->data(1, kRoleBaseToolTip).toString()
+                                            : view.detail);
+    QString text;
+    int level = 0;
+    if (m_pendingLatency.contains(id)) {
+        text = QStringLiteral("…");
+    } else if (view.ms >= 0) {
+        text = QStringLiteral("%1 ms").arg(view.ms);
+        level = view.ms < 120 ? 1 : (view.ms < 300 ? 2 : 3);
+    } else if (view.failure != ProbeFailure::None) {
+        level = 3;
+        switch (view.failure) {
+        case ProbeFailure::Timeout: text = QStringLiteral("超时"); break;
+        case ProbeFailure::Refused: text = tr("拒绝连接"); break;
+        case ProbeFailure::Resolution: text = tr("解析失败"); break;
+        case ProbeFailure::Network: text = tr("网络错误"); break;
+        case ProbeFailure::Configuration: text = tr("配置错误"); break;
+        case ProbeFailure::Core: text = tr("内核错误"); break;
+        case ProbeFailure::None: break;
+        }
     }
-    if (m_tree)
-        m_tree->viewport()->update();
+    const int rank = m_pendingLatency.contains(id) ? std::numeric_limits<int>::max()
+        : view.ms >= 0 ? view.ms
+        : view.failure == ProbeFailure::Timeout ? std::numeric_limits<int>::max() - 1
+                                               : std::numeric_limits<int>::max();
+    item->setData(0, kRoleLatencySort, rank);
+    for (int column = 0; column < 2; ++column) {
+        item->setData(column, kRoleLatencyText, text);
+        item->setData(column, kRoleLatencyLevel, level);
+    }
+}
+
+void ProfilesPage::scheduleLatencySort()
+{
+    if (m_sortMode != 3 || !m_pendingLatency.isEmpty() || m_latencySortScheduled)
+        return;
+    m_latencySortScheduled = true;
+    QTimer::singleShot(0, this, [this] {
+        m_latencySortScheduled = false;
+        if (!m_tree || m_sortMode != 3 || !m_pendingLatency.isEmpty())
+            return;
+        const int position = m_tree->verticalScrollBar()->value();
+        for (int i = 0; i < m_tree->topLevelItemCount(); ++i)
+            m_tree->topLevelItem(i)->sortChildren(0, Qt::AscendingOrder);
+        m_tree->verticalScrollBar()->setValue(position);
+    });
 }
 
 void ProfilesPage::refreshConnectionState()
@@ -2075,12 +2217,19 @@ void ProfilesPage::selectAllVisible()
 {
     if (!m_tree)
         return;
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    if (auto *button = findChild<M3::PillButton *>(QStringLiteral("profileMultiSelectButton"))) {
+        button->setSelected(true);
+        button->setVariant(M3::ButtonVariant::Tonal);
+    }
     m_tree->clearSelection();
     for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
         QTreeWidgetItem *group = m_tree->topLevelItem(g);
-        group->setSelected(true);
-        for (int c = 0; c < group->childCount(); ++c)
-            group->child(c)->setSelected(true);
+        for (int c = 0; c < group->childCount(); ++c) {
+            auto *child = group->child(c);
+            if (child->flags() & Qt::ItemIsEnabled)
+                child->setSelected(true);
+        }
     }
     updateSelectionActions();
 }
@@ -2101,8 +2250,10 @@ void ProfilesPage::clearAllProfiles()
     QStringList ids;
     for (const Profile &profile : m_store->profiles())
         ids << profile.id;
-    m_store->removeProfiles(ids);
-    persist();
+    if (!m_store->removeProfiles(ids))
+        return;
+    if (!persist())
+        return;
     emit statusMessage(QStringLiteral("已清空 %1 个节点").arg(ids.size()), 4000);
 }
 
@@ -2119,12 +2270,15 @@ bool ProfilesPage::confirmDisconnectAndDelete(const QString &connectedName, int 
         QStringLiteral("断开并删除"), QStringLiteral("取消"), /*destructive=*/true);
 }
 
-void ProfilesPage::persist()
+bool ProfilesPage::persist()
 {
     if (!m_store)
-        return;
-    if (!m_store->save())
+        return false;
+    if (!m_store->save()) {
         emit statusMessage(QStringLiteral("节点保存失败（详见日志）"), 5000);
+        return false;
+    }
+    return true;
 }
 
 void ProfilesPage::onRemoveClicked()
@@ -2160,7 +2314,8 @@ void ProfilesPage::onRemoveClicked()
         emit statusMessage(QStringLiteral("没有删除任何节点"), 3000);
         return;
     }
-    persist();
+    if (!persist())
+        return;
     rebuild();
     emit logMessage(QStringLiteral("已删除 %1 个节点").arg(ids.size()));
     emit statusMessage(QStringLiteral("已删除 %1 个节点").arg(ids.size()), 5000);
@@ -2206,9 +2361,12 @@ void ProfilesPage::onAddClicked()
 
 void ProfilesPage::importShareText(const QString &text)
 {
+    if (!m_store)
+        return;
     const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     QStringList addedIds;
     QStringList failed;
+    int limitSkipped = 0;
     for (const QString &rawLine : lines) {
         const QString line = rawLine.trimmed();
         if (line.isEmpty())
@@ -2221,7 +2379,10 @@ void ProfilesPage::importShareText(const QString &text)
         }
         Profile p = outcome.profile;
         p.subscriptionId = ProfileStore::manualSubscriptionId();
-        m_store->addProfile(p);
+        if (!m_store->addProfile(p)) {
+            ++limitSkipped;
+            continue;
+        }
         const QString key = ProfileStore::dedupKey(p);
         for (const Profile &stored : m_store->profilesOf(p.subscriptionId)) {
             if (ProfileStore::dedupKey(stored) == key) {
@@ -2232,6 +2393,16 @@ void ProfilesPage::importShareText(const QString &text)
     }
 
     if (addedIds.isEmpty()) {
+        if (limitSkipped > 0 && failed.isEmpty()) {
+            M3::Dialog::warning(
+                this, QStringLiteral("新增节点"),
+                QStringLiteral("节点数量已达上限 %1，无法继续新增。")
+                    .arg(ProfileStore::kMaxProfiles));
+            return;
+        }
+        if (limitSkipped > 0)
+            failed.append(QStringLiteral("节点数量已达上限 %1")
+                              .arg(ProfileStore::kMaxProfiles));
         M3::Dialog::warning(this, QStringLiteral("新增节点"),
                             QStringLiteral("没有解析出可用的节点。\n\n%1")
                                 .arg(failed.isEmpty() ? QStringLiteral("输入为空")
@@ -2239,13 +2410,16 @@ void ProfilesPage::importShareText(const QString &text)
         return;
     }
 
-    persist();
+    if (!persist())
+        return;
     rebuild();
     selectProfile(addedIds.last());
 
     QString message = QStringLiteral("已新增 %1 个节点").arg(addedIds.size());
     if (!failed.isEmpty())
         message += QStringLiteral("，%1 行无法识别").arg(failed.size());
+    if (limitSkipped > 0)
+        message += QStringLiteral("，%1 行因节点上限未导入").arg(limitSkipped);
     emit logMessage(message);
     emit statusMessage(message, 5000);
 }
@@ -2333,22 +2507,32 @@ void ProfilesPage::copyShareUri(const QString &profileId)
     if (!p)
         return;
 
-    const QString raw = p->rawUri.trimmed();
-    const bool redacted = raw.contains(QStringLiteral("***"))
-                          || raw.contains(QStringLiteral("****"));
-    if (raw.isEmpty() || redacted) {
+    QString uri = ShareUri::build(*p);
+    QString reason;
+    if (uri.isEmpty()) {
+        const QString raw = p->rawUri.trimmed();
+        const bool redacted = raw.contains(QStringLiteral("***"))
+                              || raw.contains(QStringLiteral("****"));
+        if (!raw.isEmpty() && !redacted) {
+            uri = raw;
+        } else if (raw.isEmpty()) {
+            reason = QStringLiteral("导入时没有保留链接原文（解析器不保存原始 URI）");
+        } else {
+            reason = QStringLiteral("保存的链接已脱敏（token/密码被替换为 ***）");
+        }
+    }
+    if (uri.isEmpty()) {
         M3::Dialog::information(
             this, QStringLiteral("复制分享链接"),
             QStringLiteral("这个节点的分享链接无法复制。\n\n"
                            "原因：%1\n\n"
                            "你仍然可以右键选择「复制节点地址（server:port）」，"
                            "或重新导入该订阅以获得最新链接。")
-                .arg(raw.isEmpty() ? QStringLiteral("导入时没有保留链接原文（解析器不保存原始 URI）")
-                                   : QStringLiteral("保存的链接已脱敏（token/密码被替换为 ***）")));
+                .arg(reason));
         return;
     }
 
-    QApplication::clipboard()->setText(raw);
+    QApplication::clipboard()->setText(uri);
     emit statusMessage(QStringLiteral("已复制分享链接"), 3000);
     emit logMessage(QStringLiteral("已复制节点「%1」的分享链接").arg(p->name));
 }
@@ -2395,8 +2579,14 @@ void ProfilesPage::openNodeEditor(const QString &profileId)
         Profile saved = profile;
         if (saved.id.isEmpty())
             saved.subscriptionId = ProfileStore::manualSubscriptionId();
-        m_store->addProfile(saved);
-        persist();
+        QString error;
+        if (!m_store->addProfile(saved, &error)) {
+            if (!saved.id.isEmpty())
+                return error;
+            return QStringLiteral("节点数量已达上限 %1，无法保存。").arg(ProfileStore::kMaxProfiles);
+        }
+        if (!m_store->save())
+            return QStringLiteral("节点保存失败：请检查磁盘空间或写入权限（详见日志）。");
         rebuild();
 
         QString storedId = saved.id;
@@ -2496,7 +2686,8 @@ void ProfilesPage::removeSingleProfile(const QString &profileId)
 
     if (!m_store->removeProfile(profileId))
         return;
-    persist();
+    if (!persist())
+        return;
     rebuild();
     emit logMessage(QStringLiteral("已删除节点「%1」").arg(name));
     emit statusMessage(QStringLiteral("已删除 1 个节点"), 5000);
@@ -2563,7 +2754,8 @@ void ProfilesPage::removeSubscriptionWithConfirm(const QString &subscriptionId)
         emit statusMessage(QStringLiteral("没有删除任何内容"), 3000);
         return;
     }
-    persist();
+    if (!persist())
+        return;
     rebuild();
     emit logMessage(QStringLiteral("已删除订阅「%1」及其 %2 个节点").arg(name).arg(nodeCount));
     emit statusMessage(isManual ? QStringLiteral("已清空手动添加的节点")
@@ -2617,12 +2809,8 @@ void ProfilesPage::renameSubscription(const QString &subscriptionId)
 
     auto *interval = new M3::Dropdown(content);
     interval->setObjectName(QStringLiteral("subscriptionIntervalDropdown"));
-    interval->addItem(QStringLiteral("关闭自动更新"));
-    interval->addItem(QStringLiteral("每 12 小时"));
-    interval->addItem(QStringLiteral("每 24 小时"));
-    interval->addItem(QStringLiteral("启动时更新"));
-    const int hours = sub.userInfo.updateIntervalHours;
-    interval->setCurrentIndex(hours == -1 ? 3 : (hours == 12 ? 1 : (hours == 24 ? 2 : 0)));
+    SubscriptionDialog::populateIntervals(interval, sub.userInfo.updateIntervalHours,
+                                          QStringLiteral("关闭自动更新"));
     addRow(QStringLiteral("自动更新"), interval);
 
     dialog.addContent(content);
@@ -2639,26 +2827,44 @@ void ProfilesPage::renameSubscription(const QString &subscriptionId)
             return false;
         }
         const QString urlText = urlEdit->text().trimmed();
-        const QUrl url(urlText);
-        if (!url.isValid()
+        const QUrl url(urlText, QUrl::StrictMode);
+        if (!url.isValid() || url.host().isEmpty()
             || (url.scheme() != QLatin1String("http")
                 && url.scheme() != QLatin1String("https"))) {
             dialog.setMessage(QStringLiteral("订阅地址必须是 http/https URL。"));
             return false;
         }
-        sub.name = name;
-        sub.url = urlText;
-        switch (interval->currentIndex()) {
-        case 1: sub.userInfo.updateIntervalHours = 12; break;
-        case 2: sub.userInfo.updateIntervalHours = 24; break;
-        case 3: sub.userInfo.updateIntervalHours = -1; break;
-        default: sub.userInfo.updateIntervalHours = 0; break;
-        }
-        if (!m_store->upsertSubscription(sub)) {
-            emit statusMessage(QStringLiteral("订阅保存失败（可能达到数量上限）"), 5000);
+        const Subscription *current = m_store->findSubscription(sub.id);
+        if (!current) {
+            dialog.setMessage(QStringLiteral("订阅设置保存失败，请检查磁盘空间或写入权限。"));
             return false;
         }
-        persist();
+        const bool urlChanged = ProfileStore::normalizeUrl(current->url)
+                                != ProfileStore::normalizeUrl(urlText);
+        if (urlChanged && m_store->subscriptionUrlInUse(urlText, sub.id)) {
+            dialog.setMessage(QStringLiteral("该订阅地址已被其他订阅使用，请更换地址。"));
+            return false;
+        }
+        sub = *current;
+        sub.name = name;
+        sub.url = urlText;
+        if (urlChanged) {
+            sub.lastRefreshAt = {};
+            sub.lastRefreshError.clear();
+            sub.userInfo = {};
+        }
+        sub.userInfo.updateIntervalHours = interval->currentData().toInt();
+        if (!m_store->upsertSubscription(sub)) {
+            emit statusMessage(QStringLiteral("订阅保存失败（可能达到数量上限或地址重复）"), 5000);
+            dialog.setMessage(QStringLiteral("订阅保存失败：可能达到数量上限 %1，"
+                                             "或该地址已被其他订阅使用。")
+                                  .arg(ProfileStore::kMaxSubscriptions));
+            return false;
+        }
+        if (!persist()) {
+            dialog.setMessage(QStringLiteral("订阅设置保存失败，请检查磁盘空间或写入权限。"));
+            return false;
+        }
         rebuild();
         emit logMessage(QStringLiteral("订阅已更新：%1").arg(sub.name));
         emit statusMessage(QStringLiteral("订阅设置已保存"), 3000);

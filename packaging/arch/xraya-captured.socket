@@ -1,0 +1,17 @@
+[Unit]
+Description=Xraya privileged capture helper socket
+Documentation=man:xraya-capture-helper(8)
+PartOf=xraya-captured.service
+
+[Socket]
+ListenStream=/run/xraya/capture.sock
+SocketUser=root
+SocketGroup=wheel
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=yes
+Backlog=4
+PassCredentials=yes
+
+[Install]
+WantedBy=sockets.target

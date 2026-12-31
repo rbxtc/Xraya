@@ -11,6 +11,9 @@
 #include <QRegularExpression>
 #include <QUrl>
 
+#include <cmath>
+#include <limits>
+
 namespace {
 
 QString decodeValue(const QString &queryRaw, const QString &key)
@@ -18,7 +21,7 @@ QString decodeValue(const QString &queryRaw, const QString &key)
     return UriParser::detail::queryValue(queryRaw, key);
 }
 
-enum class ExpectType { Bool, Number, String, Object };
+enum class ExpectType { Bool, Number, String, StringOrInteger, Object };
 
 struct KeyRule {
     const char *key;
@@ -31,7 +34,7 @@ constexpr KeyRule kStrictKeys[] = {
     {"xPaddingPlacement", ExpectType::String},
     {"xPaddingHeader", ExpectType::String},
     {"xPaddingKey", ExpectType::String},
-    {"xPaddingBytes", ExpectType::String},
+    {"xPaddingBytes", ExpectType::StringOrInteger},
     {"xmux", ExpectType::Object},
 };
 
@@ -44,6 +47,17 @@ bool matchesType(const QJsonValue &value, ExpectType type)
         return value.isDouble();
     case ExpectType::String:
         return value.isString();
+    case ExpectType::StringOrInteger:
+        if (value.isString()) {
+            return true;
+        }
+        if (value.isDouble()) {
+            const double number = value.toDouble();
+            return std::isfinite(number) && std::floor(number) == number
+                   && number >= std::numeric_limits<qint32>::min()
+                   && number <= std::numeric_limits<qint32>::max();
+        }
+        return false;
     case ExpectType::Object:
         return value.isObject();
     }
@@ -62,7 +76,9 @@ QJsonObject sanitizeStrictKeys(const QJsonObject &in, QStringList *warnings)
             out.remove(key);
             if (warnings != nullptr) {
                 warnings->append(
-                    QStringLiteral("[降级] xhttp 混淆参数 %1 类型不合法，已忽略该项").arg(key));
+                    QStringLiteral("[fallback] xhttp obfuscation parameter %1 has an "
+                                   "invalid type and was ignored")
+                        .arg(key));
             }
         }
     }
@@ -89,7 +105,8 @@ XhttpExtra parseXhttpExtra(const QString &queryRaw, QStringList *warnings)
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         if (warnings != nullptr) {
             warnings->append(
-                QStringLiteral("[降级] xhttp 混淆参数 extra 不是合法的 JSON 对象，已忽略"));
+                QStringLiteral("[fallback] xhttp obfuscation parameter extra is "
+                               "not a valid JSON object and was ignored"));
         }
         return result;
     }
@@ -129,7 +146,8 @@ EchSetting parseEch(const QString &queryRaw, QStringList *warnings)
 
     if (warnings != nullptr) {
         warnings->append(
-            QStringLiteral("[降级] ech 参数格式无法识别，已忽略（不影响该节点连接）"));
+            QStringLiteral("[fallback] Unrecognized ech parameter format; "
+                           "ignored (node connectivity is unaffected)"));
     }
     return result;
 }

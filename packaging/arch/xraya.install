@@ -1,0 +1,51 @@
+post_install() {
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --create /usr/lib/tmpfiles.d/xraya-capture.conf || true
+    fi
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload
+        systemctl enable --now xraya-captured.socket
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+    fi
+}
+
+post_upgrade() {
+    post_install "$@"
+}
+
+pre_upgrade() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl stop xraya-captured.service 2>/dev/null || true
+        systemctl stop xraya-captured.socket 2>/dev/null || true
+    fi
+}
+
+pre_remove() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl disable --now xraya-captured.socket 2>/dev/null || true
+        systemctl stop xraya-captured.service 2>/dev/null || true
+    fi
+    if [[ -x /usr/libexec/xraya-capture-helper ]]; then
+        /usr/libexec/xraya-capture-helper --cleanup-only 2>/dev/null || true
+    fi
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+        systemd-tmpfiles --remove /usr/lib/tmpfiles.d/xraya-capture.conf 2>/dev/null || true
+    fi
+}
+
+post_remove() {
+    if [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+    fi
+}

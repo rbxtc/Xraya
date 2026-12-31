@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QUrl>
 
 namespace SingBoxSubset {
 namespace {
@@ -85,6 +86,32 @@ bool isSupportedSsCipher(const QString &cipher)
     return UriParser::detail::isSupportedSsMethod(cipher);
 }
 
+bool jsonObjectFromText(const QString &text, QJsonObject *out)
+{
+    QString candidate = text.trimmed();
+    if (candidate.startsWith(QLatin1String("%7B"), Qt::CaseInsensitive)) {
+        candidate = QUrl::fromPercentEncoding(candidate.toUtf8());
+    }
+    if (candidate.isEmpty()) {
+        return false;
+    }
+    QJsonParseError error{};
+    const QJsonDocument document = QJsonDocument::fromJson(candidate.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !document.isObject()) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = document.object();
+    }
+    return true;
+}
+
+QString allowInsecureWarning()
+{
+    return QStringLiteral("allowInsecure was removed from Xray and was ignored; "
+                          "use pinnedPeerCertSha256 instead");
+}
+
 void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *warnings)
 {
     const QJsonObject transport = outbound.value(QStringLiteral("transport")).toObject();
@@ -105,7 +132,8 @@ void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *
     }
     if (h2Migrated && warnings != nullptr) {
         warnings->append(QStringLiteral(
-            "[迁移] 该节点使用已被 Xray 移除的 HTTP 传输，已按 XHTTP 兼容模式生成"));
+            "[migrated] Node used the removed HTTP transport; generated as XHTTP "
+            "compatibility mode"));
     }
 
     const QString path = jsonString(transport, "path");
@@ -124,11 +152,42 @@ void applyTransport(const QJsonObject &outbound, Profile *profile, QStringList *
     profile->wsHost = host;
 
     switch (mapped) {
-    case Transport::Xhttp:
+    case Transport::Xhttp: {
         profile->xhttpPath = effectivePath;
         profile->xhttpHost = host;
-        profile->xhttpMode = QStringLiteral("auto");
+        QString mode = jsonString(transport, "mode").toLower();
+        static const QStringList kModes = {
+            QStringLiteral("auto"), QStringLiteral("packet-up"),
+            QStringLiteral("stream-up"), QStringLiteral("stream-one"),
+        };
+        if (mode.isEmpty()) {
+            mode = QStringLiteral("auto");
+        } else if (!kModes.contains(mode)) {
+            if (warnings != nullptr) {
+                warnings->append(QStringLiteral(
+                    "[fallback] Unknown xhttp mode \"%1\"; using auto").arg(mode));
+            }
+            mode = QStringLiteral("auto");
+        }
+        profile->xhttpMode = mode;
+
+        const QJsonValue extraValue = transport.value(QStringLiteral("extra"));
+        if (extraValue.isObject()) {
+            profile->xhttpExtra = extraValue.toObject();
+        } else if (extraValue.isString()) {
+            QJsonObject extra;
+            if (jsonObjectFromText(extraValue.toString(), &extra)) {
+                profile->xhttpExtra = extra;
+            } else if (warnings != nullptr) {
+                warnings->append(QStringLiteral(
+                    "[fallback] xhttp extra is not a valid JSON object and was ignored"));
+            }
+        } else if (!extraValue.isUndefined() && !extraValue.isNull() && warnings != nullptr) {
+            warnings->append(QStringLiteral(
+                "[fallback] xhttp extra is not a JSON object and was ignored"));
+        }
         break;
+    }
     case Transport::HttpUpgrade:
         profile->httpupgradePath = effectivePath;
         profile->httpupgradeHost = host;
@@ -208,7 +267,7 @@ void applyTls(const QJsonObject &outbound, Profile *profile, QStringList *warnin
 
     if (jsonBool(tls, "insecure", false)) {
         if (warnings != nullptr) {
-            warnings->append(detail::kAllowInsecureWarning);
+            warnings->append(allowInsecureWarning());
         }
     }
 
@@ -224,8 +283,7 @@ bool isNonNodeType(const QString &type)
     static const QStringList kNonNodes = {
         QStringLiteral("direct"),   QStringLiteral("block"),
         QStringLiteral("selector"), QStringLiteral("urltest"),
-        QStringLiteral("dns"),      QStringLiteral("socks"),
-        QStringLiteral("http"),
+        QStringLiteral("dns"),
     };
     return kNonNodes.contains(type);
 }
@@ -349,7 +407,8 @@ Result parse(const QString &jsonText)
                     || flow == QLatin1String("xtls-rprx-vision-udp443")) {
                     profile.flow = flow;
                 } else if (!flow.isEmpty()) {
-                    outcome.warnings.append(QStringLiteral("[降级] 未知 flow 取值已清空"));
+                    outcome.warnings.append(QStringLiteral(
+                        "[fallback] Unknown flow value was cleared"));
                 }
             } else {
                 QString cipher = jsonString(outbound, "security").toLower();
@@ -361,7 +420,8 @@ Result parse(const QString &jsonText)
                 if (!kAllowed.contains(cipher)) {
                     if (!cipher.isEmpty()) {
                         outcome.warnings.append(
-                            QStringLiteral("[降级] 未知 vmess 加密方式已按 auto 处理"));
+                            QStringLiteral("[fallback] Unknown vmess cipher was "
+                                           "treated as auto"));
                     }
                     cipher = QStringLiteral("auto");
                 }
@@ -379,6 +439,19 @@ Result parse(const QString &jsonText)
                 continue;
             }
             profile.credentialPw = password;
+        } else if (type == QLatin1String("socks") || type == QLatin1String("http")) {
+            const bool socks = type == QLatin1String("socks");
+            if (socks && outbound.contains(QStringLiteral("version"))
+                && jsonString(outbound, "version") != QLatin1String("5")) {
+                lineResult.outcome = failure(codes::kNodeValue, QStringLiteral("version"),
+                                             QStringLiteral("Only SOCKS version 5 is supported"));
+                lineResult.maskedHead = QStringLiteral("#") + QString::number(index);
+                result.skipped.append(lineResult);
+                continue;
+            }
+            profile.protocol = socks ? Protocol::Socks : Protocol::Http;
+            profile.credentialId = outbound.value(QStringLiteral("username")).toString();
+            profile.credentialPw = outbound.value(QStringLiteral("password")).toString();
         } else if (type == QLatin1String("shadowsocks")) {
             profile.protocol = Protocol::Shadowsocks;
             const QString method = jsonString(outbound, "method").toLower();
@@ -405,7 +478,8 @@ Result parse(const QString &jsonText)
             profile.protocol = Protocol::Hysteria2;
             profile.credentialPw = jsonString(outbound, "password");
             if (profile.credentialPw.isEmpty()) {
-                outcome.warnings.append(QStringLiteral("[注意] 该 hysteria2 节点无认证密码"));
+                outcome.warnings.append(QStringLiteral(
+                    "[notice] This hysteria2 node has no authentication password"));
             }
             profile.transport = Transport::Hysteria;
             profile.security = Security::Tls;
@@ -419,7 +493,8 @@ Result parse(const QString &jsonText)
             profile.security = Security::Tls;
             profile.transport = Transport::Tcp;
             outcome.warnings.append(
-                QStringLiteral("[不支持] 该协议无法连接，仅作展示，可删除"));
+                QStringLiteral("[unsupported] This protocol cannot connect and is "
+                               "display-only; it may be removed"));
             profile.name = detail::finalizeName(
                 name, QStringLiteral("tuic-%1:%2").arg(server).arg(port));
             lineResult.outcome = outcome;
@@ -436,7 +511,8 @@ Result parse(const QString &jsonText)
                           .arg(server)
                           .arg(port));
             outcome.warnings.append(
-                QStringLiteral("[不支持] 该协议无法连接，仅作展示，可删除"));
+                QStringLiteral("[unsupported] This protocol cannot connect and is "
+                               "display-only; it may be removed"));
             lineResult.outcome = outcome;
             result.nodes.append(lineResult);
             continue;

@@ -3,8 +3,11 @@
 // Node management page: subscriptions, search, filtering and batch operations.
 
 #include "ui/M3.h"
+#include "ProbeFailure.h"
 
+#include <QDateTime>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -48,7 +51,9 @@ public:
     QStringList visibleProfileIds() const;
     void setSortMode(int mode);
     void setRealLatencyProgress(int done, int total);
-    void setLatencyResult(const QString &profileId, const QString &text, int level);
+    void setLatencyPending(const QString &profileId, bool pending);
+    void setLatencyResult(const QString &profileId, int ms, ProbeFailure failure,
+                          const QString &detail = QString());
     void refreshConnectionState();
     void setLatencyProgress(int done, int total);
 
@@ -91,7 +96,7 @@ private:
     void importShareText(const QString &text);
     void removeSingleProfile(const QString &profileId);
 
-    void persist();
+    bool persist();
 
     QString connectedNameAmong(const QStringList &profileIds) const;
     QString connectedNameInSubscription(const QString &subscriptionId) const;
@@ -143,7 +148,17 @@ private:
     QString m_filterSubscriptionId;
 
     QHash<QString, QTreeWidgetItem *> m_itemById;
-    struct LatencyView { QString text; int level = 0; };
+    struct LatencyView {
+        int ms = -1;
+        ProbeFailure failure = ProbeFailure::None;
+        QString connectionKey;
+        QString detail;
+    };
+    QSet<QString> m_pendingLatency;
+    void updateLatencyBadge(const QString &id);
+    void scheduleLatencySort();
+    bool m_latencySortScheduled = false;
+    QStringList timeoutCandidates() const;
     QHash<QString, LatencyView> m_latencyById;
 
     QString m_selectedProfileId;

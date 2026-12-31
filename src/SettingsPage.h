@@ -12,8 +12,6 @@ class QLineEdit;
 class QButtonGroup;
 class QVBoxLayout;
 class QProcess;
-class QResizeEvent;
-class QScrollArea;
 
 class SettingsPage : public M3::Page
 {
@@ -24,6 +22,7 @@ public:
     ~SettingsPage() override;
 
     void reload();
+    void setRoutingMode(int mode);
 
     void setSystemProxyActive(bool active);
 
@@ -51,6 +50,11 @@ signals:
     void systemProxyBypassChanged(const QString &bypass);
     void systemProxyToggled(bool enabled);
     void systemProxyModeChanged(int mode);
+    // Five capture modes (docs/capture-modes.md §8.1): mode 0..4.
+    void captureModeChanged(int mode);
+    // Transparent proxy port: 0 = automatic; emitted only when valid.
+    void capturePortChanged(int port);
+    void redirectRejectAllUdpChanged(bool enabled);
 
     void closeToTrayChanged(bool enabled);
     void autoConnectLastChanged(bool enabled);
@@ -74,9 +78,6 @@ signals:
     void coreUpdateRequested();
     void configPreviewRequested();
 
-protected:
-    void resizeEvent(QResizeEvent *event) override;
-
 private:
     void buildAppearance(QVBoxLayout *root);
     void buildConnection(QVBoxLayout *root);
@@ -86,6 +87,12 @@ private:
 
     void probeCoreVersion(const QString &corePath);
     void reloadAbout();
+
+    // Capture mode UI (docs/capture-modes.md §8.1).
+    void rebuildCaptureModeItems();
+    void updateCaptureModeUi();
+    void onCaptureModeSelected(int index);
+    void onCapturePortEdited(int port);
 
     void pickWallpaper();
     void pickCore();
@@ -113,6 +120,13 @@ private:
     M3::Dropdown *m_systemProxyMode = nullptr;
     M3::Switch *m_systemProxyNow = nullptr;
     QLineEdit *m_systemProxyBypass = nullptr;
+    M3::NumberField *m_capturePort = nullptr;
+    QLabel *m_captureModeHint = nullptr;
+    M3::Switch *m_redirectRejectAllUdp = nullptr;
+    QWidget *m_redirectRejectAllUdpRow = nullptr;
+    // One-shot notice (unavailable selection / port conflict); takes precedence over the regular hint.
+    QString m_captureModeNotice;
+    QString m_captureModeNoticeLevel;
 
     M3::Switch *m_closeToTray = nullptr;
     M3::Switch *m_autoConnectLast = nullptr;
@@ -129,12 +143,10 @@ private:
     M3::NumberField *m_realDelayConcurrency = nullptr;
     M3::Switch *m_exitIpLookup = nullptr;
 
-    QWidget *m_column = nullptr;
-    QScrollArea *m_scroll = nullptr;
-
     QLabel *m_appVersion = nullptr;    // XRAYA_VERSION
     QLabel *m_coreVersion = nullptr;
     QLabel *m_projectPath = nullptr;
     QLabel *m_qtVersion = nullptr;
     QProcess *m_versionProbe = nullptr;
+    quint64 m_versionProbeGeneration = 0;
 };

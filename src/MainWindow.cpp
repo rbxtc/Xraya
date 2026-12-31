@@ -3,6 +3,7 @@
 #include "AppLog.h"
 #include "BottomSheet.h"
 #include "ConnectionController.h"
+#include "support/CaptureMode.h"
 #include "CoreLocator.h"
 #include "MapPane.h"
 #include "MapView.h"
@@ -42,10 +43,13 @@
 #include <QColor>
 #include <QCoreApplication>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFontDatabase>
+#include <QFontInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -72,6 +76,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QUrl>
+#include <QUuid>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -106,18 +111,18 @@
 
 namespace {
 
-QString coreSourceLabel(const QString &source)
+QString coreSourceLogLabel(const QString &source)
 {
     if (source == QLatin1String("settings"))
-        return QStringLiteral("设置");
+        return QStringLiteral("settings");
     if (source == QLatin1String("qsettings"))
-        return QStringLiteral("旧配置");
+        return QStringLiteral("legacy settings");
     if (source == QLatin1String("app-bin"))
-        return QStringLiteral("应用 bin 目录");
+        return QStringLiteral("application bin directory");
     if (source == QLatin1String("app-dir"))
-        return QStringLiteral("应用目录");
+        return QStringLiteral("application directory");
     if (source == QLatin1String("system"))
-        return QStringLiteral("系统路径");
+        return QStringLiteral("system PATH");
     return source;
 }
 
@@ -182,9 +187,25 @@ QIcon makeThemedIcon(const QString &resourcePath, const QColor &color,
 
 QFont monoDataFont(int pixelSize)
 {
-    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    static const bool hasJetBrainsMono =
+        QFontInfo(QFont(QStringLiteral("JetBrains Mono")))
+            .family()
+            .contains(QStringLiteral("JetBrains Mono"));
+    QFont font = hasJetBrainsMono
+                     ? QFont(QStringLiteral("JetBrains Mono"))
+                     : QFontDatabase::systemFont(QFontDatabase::FixedFont);
     font.setPixelSize(pixelSize);
     return font;
+}
+
+QString normalizedSecurityLabel(Security security)
+{
+    const QString name = securityName(security);
+    if (name.compare(QStringLiteral("tls"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("TLS");
+    if (name.compare(QStringLiteral("reality"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("Reality");
+    return QStringLiteral("无");
 }
 
 QString formatDuration(qint64 seconds)
@@ -214,6 +235,21 @@ QString formatBytes(qint64 bytesPerSecond)
     return QStringLiteral("%1 GB").arg(value / (1024.0 * 1024.0 * 1024.0), 0, 'f', 2);
 }
 
+QString compactRate(const QString &rate)
+{
+    if (rate.isEmpty() || rate == QStringLiteral("—"))
+        return rate;
+    QString compact = rate;
+    compact.remove(QStringLiteral("/s"));
+    compact.remove(QLatin1Char(' '));
+    compact.replace(QStringLiteral("MB"), QStringLiteral("M"));
+    compact.replace(QStringLiteral("KB"), QStringLiteral("K"));
+    compact.replace(QStringLiteral("GB"), QStringLiteral("G"));
+    if (compact.endsWith(QLatin1Char('B')))
+        compact.chop(1);
+    return compact;
+}
+
 bool validGeoPoint(double lon, double lat)
 {
     if (!qIsFinite(lon) || !qIsFinite(lat))
@@ -223,6 +259,33 @@ bool validGeoPoint(double lon, double lat)
     if (qAbs(lon) < 0.0001 && qAbs(lat) < 0.0001)
         return false;
     return true;
+}
+
+bool isPrivateOrReservedAddress(const QString &text)
+{
+    QHostAddress address;
+    if (!address.setAddress(text.trimmed()) || address.isNull())
+        return false;
+    if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+        static const QHostAddress k10(QStringLiteral("10.0.0.0"));
+        static const QHostAddress k100(QStringLiteral("100.64.0.0"));
+        static const QHostAddress k169(QStringLiteral("169.254.0.0"));
+        static const QHostAddress k172(QStringLiteral("172.16.0.0"));
+        static const QHostAddress k192(QStringLiteral("192.168.0.0"));
+        static const QHostAddress k224(QStringLiteral("224.0.0.0"));
+        static const QHostAddress k240(QStringLiteral("240.0.0.0"));
+        return address.isLoopback()
+            || address.isInSubnet(k10, 8)
+            || address.isInSubnet(k100, 10)
+            || address.isInSubnet(k169, 16)
+            || address.isInSubnet(k172, 12)
+            || address.isInSubnet(k192, 16)
+            || address.isInSubnet(k224, 4)
+            || address.isInSubnet(k240, 4);
+    }
+    static const QHostAddress kFc(QStringLiteral("fc00::"));
+    return address.isLoopback() || address.isLinkLocal()
+        || address.isInSubnet(kFc, 7);
 }
 
 QString countryFlag(const QString &code)
@@ -281,8 +344,14 @@ LogLevel logLevelOf(const QString &line)
 
 bool logLineIsSuccess(const QString &line)
 {
+    const QString lower = line.toLower();
     return line.contains(QStringLiteral("已连接")) || line.contains(QStringLiteral("连接成功"))
-           || line.contains(QStringLiteral("测速完成")) || line.contains(QStringLiteral("已复制"));
+           || line.contains(QStringLiteral("测速完成")) || line.contains(QStringLiteral("已复制"))
+           || lower.contains(QStringLiteral("connected (local proxy"))
+           || lower.contains(QStringLiteral("all subscriptions updated"))
+           || lower.contains(QStringLiteral("logs exported"))
+           || lower.contains(QStringLiteral("system proxy enabled"))
+           || lower.contains(QStringLiteral("latency tests completed"));
 }
 
 QJsonValue redactConfigValue(const QJsonValue &value)
@@ -347,7 +416,9 @@ MainWindow::MainWindow(QWidget *parent)
     }
 
     buildUi();
-    m_snackbar = new M3::Snackbar(m_host);
+    connect(&AppLog::instance(), &AppLog::lineAdded, this, &MainWindow::onAppLogLine);
+    for (const QString &line : AppLog::instance().recentLines())
+        onAppLogLine(line);
     statusBar()->hide();
     connect(m_sheet, &BottomSheet::heightChanged, this, [this](int) {
         updateSnackbarInsets();
@@ -368,7 +439,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_sheet->setSparklineAccent(m_accentColor);
     m_sheet->setSparklineRunning(false);
     if (m_map)
-        m_map->setLocalOrigin(QPointF(121.47, 31.23), QStringLiteral("本地"));
+        m_map->clearLocalOrigin();
     m_sheet->clearConnectionInfo();
     updateSheetDetail(nullptr);
 
@@ -377,7 +448,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_profilesPage->setStore(m_store);
 
     connect(m_store, &ProfileStore::saveFailed, this, [this](const QString &error) {
-        appendLog(QStringLiteral("节点保存失败：%1").arg(error));
+        appendLog(QStringLiteral("Failed to save profiles: %1").arg(error));
         showSnack(QStringLiteral("节点保存失败（详见日志）"), 5000);
     });
 
@@ -390,8 +461,81 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_conn, &ConnectionController::stateChanged, this, [this](ConnectionController::State s) {
         onConnectionStateChanged(static_cast<int>(s));
     });
-    connect(m_conn, &ConnectionController::logLine, this, &MainWindow::onConnectionLog);
     connect(m_conn, &ConnectionController::errorOccurred, this, &MainWindow::onConnectionError);
+    connect(m_conn, &ConnectionController::captureResidualStateRetained, this,
+            [this](const QString &message) {
+                appendLog(QStringLiteral("Capture residual state retained: %1")
+                              .arg(message.isEmpty() ? QStringLiteral("rollback unconfirmed")
+                                                     : message));
+                showSnack(
+                    QStringLiteral("接管规则未能确认回滚，可能存在残留：%1")
+                        .arg(message.isEmpty() ? QStringLiteral("请点击清理残留")
+                                               : message),
+                    15000, QStringLiteral("清理残留"), [this] {
+                        if (m_conn)
+                            m_conn->cleanupCaptureResidualAsync();
+                    });
+            });
+    if (CaptureMode *capture = m_conn->captureModeController()) {
+        connect(capture, &CaptureMode::helperUnavailable, this, [this](const QString &reason) {
+            if (reason.trimmed().isEmpty())
+                return;
+            appendLog(QStringLiteral("Capture helper unavailable: %1").arg(reason));
+            showSnack(QStringLiteral("接管助手不可用：%1").arg(reason), 8000);
+        });
+        connect(capture, &CaptureMode::cleanupFinished, this,
+                [this](quint64, bool cleaned, int errorCode, const QString &message) {
+                    if (errorCode == 0) {
+                        if (cleaned)
+                            appendLog(QStringLiteral("Capture residual cleanup completed"));
+                        m_helperDirtyNotified = false;
+                        return;
+                    }
+                    appendLog(QStringLiteral("Capture residual cleanup failed: %1")
+                                  .arg(message.isEmpty() ? QStringLiteral("unknown error")
+                                                         : message));
+                    showSnack(
+                        QStringLiteral("接管残留清理失败：%1")
+                            .arg(message.isEmpty() ? QStringLiteral("请查看日志并重试")
+                                                   : message),
+                        12000, QStringLiteral("重试清理"), [this] {
+                            if (m_conn)
+                                m_conn->cleanupCaptureResidualAsync();
+                        });
+                });
+        connect(capture, &CaptureMode::helperStatusChanged, this, [this, capture] {
+            const CaptureMode::HelperStatus status = capture->helperStatus();
+            if (!status.known) {
+                m_helperDirtyNotified = false;
+                return;
+            }
+            if (!status.dirty) {
+                m_helperDirtyNotified = false;
+                return;
+            }
+            if (m_helperDirtyNotified)
+                return;
+            m_helperDirtyNotified = true;
+            const QString detail = status.diagnostic.trimmed().isEmpty()
+                                       ? QStringLiteral("helper 报告上次回滚未完成")
+                                       : status.diagnostic.trimmed();
+            appendLog(QStringLiteral("Capture helper reports dirty residual state: %1")
+                          .arg(detail));
+            showSnack(
+                QStringLiteral("检测到接管残留状态（%1）。请点击「清理残留」执行清理，"
+                               "否则可能影响网络。")
+                    .arg(detail),
+                15000, QStringLiteral("清理残留"), [this] {
+                    if (m_conn)
+                        m_conn->cleanupCaptureResidualAsync();
+                });
+        });
+    }
+    connect(m_conn, &ConnectionController::outboundIssue, this, [this](const QString &message) {
+        if (message.isEmpty())
+            return;
+        showSnack(QStringLiteral("节点连接异常，请查看日志：%1").arg(message), 8000);
+    });
 
     m_latency = new LatencyProbe(this);
     connect(m_latency, &LatencyProbe::finished, this,
@@ -401,7 +545,7 @@ MainWindow::MainWindow(QWidget *parent)
                 const QString fam = LatencyProbe::familyLabel(family);
                 const QString suffix = fam.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(fam);
                 m_insightLatency = QStringLiteral("%1 ms%2").arg(rttMs).arg(suffix);
-                appendLog(QStringLiteral("连接耗时：%1 ms%2（含域名解析）")
+                appendLog(QStringLiteral("Connection latency: %1 ms%2 (including DNS)")
                               .arg(rttMs)
                               .arg(suffix));
                 refreshIpPresentation();
@@ -411,11 +555,12 @@ MainWindow::MainWindow(QWidget *parent)
         if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
             return;
         m_insightLatency = QStringLiteral("—");
-        appendLog(QStringLiteral("连接耗时测量失败：%1").arg(reason));
+        appendLog(QStringLiteral("Connection latency probe failed: %1").arg(reason));
         refreshIpPresentation();
     });
 
     m_geo = new IpGeoLookup(this);
+    m_geo->setObjectName(QStringLiteral("exitGeoLookup"));
     connect(m_geo, &IpGeoLookup::finished, this,
             [this](const IpGeoLookup::GeoInfo &info) {
                 if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
@@ -426,7 +571,7 @@ MainWindow::MainWindow(QWidget *parent)
                     m_insightRegion = info.countryCode;
                     m_insightLocation = joinNonEmpty({info.country, info.region, info.city});
                     m_insightIsp = joinNonEmpty({info.isp, info.org, info.asn});
-                    appendLog(QStringLiteral("节点 IP：%1（%2）")
+                    appendLog(QStringLiteral("Exit IP: %1 (%2)")
                                   .arg(info.ip, m_insightLocation));
                 } else {
                     m_nodeGeo = IpGeoLookup::GeoInfo{};
@@ -434,7 +579,7 @@ MainWindow::MainWindow(QWidget *parent)
                     m_insightRegion = QStringLiteral("—");
                     m_insightLocation = QStringLiteral("未知");
                     m_insightIsp = QStringLiteral("—");
-                    appendLog(QStringLiteral("IP 归属地查询失败：%1").arg(info.error));
+                    appendLog(QStringLiteral("IP geolocation lookup failed: %1").arg(info.error));
                 }
                 refreshIpPresentation();
                 updateMapInsight();
@@ -442,14 +587,12 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_userLocation = new UserLocation(this);
     connect(m_userLocation, &UserLocation::resolved, this, [this](UserLocation::Precision precision) {
-        if (!m_insightConnected || m_insightRequestGeneration != m_insightGeneration)
-            return;
         const QPointF coord = m_userLocation->coordinate();
         const bool usable = (precision == UserLocation::Precision::Precise
                              || precision == UserLocation::Precision::Coarse)
                             && validGeoPoint(coord.x(), coord.y());
-        m_hasOrigin = usable;
         if (usable) {
+            m_hasOrigin = true;
             m_originLonLat = coord;
             m_originLabel = joinNonEmpty({m_userLocation->cityName(),
                                           m_userLocation->countryCode()});
@@ -457,12 +600,11 @@ MainWindow::MainWindow(QWidget *parent)
                 m_map->setLocalOrigin(coord,
                                       m_originLabel.isEmpty() ? QStringLiteral("本地")
                                                               : m_originLabel);
-        } else {
-            m_originLonLat = QPointF();
-            m_originLabel.clear();
         }
-        updateMapInsight();
+        if (m_insightConnected && m_insightRequestGeneration == m_insightGeneration)
+            updateMapInsight();
     });
+    QTimer::singleShot(0, this, &MainWindow::requestLocalOrigin);
 
     m_stats = new StatsPoller(this);
     connect(m_stats, &StatsPoller::sampled, this,
@@ -493,7 +635,8 @@ MainWindow::MainWindow(QWidget *parent)
                                               : QStringLiteral("—");
                 m_sheet->setSpeedMetrics(downText, upText, peakText, totalText);
                 if (downBps > 0 || upBps > 0) {
-                    m_sheet->setSpeedText(QStringLiteral("↓ %1  ↑ %2").arg(downText, upText));
+                    m_sheet->setSpeedText(QStringLiteral("↓ %1  ↑ %2")
+                                              .arg(compactRate(downText), compactRate(upText)));
                 } else {
                     // Zero from this counter means "not settled yet", not a
                     // trustworthy zero-rate measurement.
@@ -511,13 +654,18 @@ MainWindow::MainWindow(QWidget *parent)
         m_sheet->setSpeedText(QStringLiteral("—"));
         if (m_statsLastError != reason) {
             m_statsLastError = reason;
-            appendLog(QStringLiteral("速率查询不可用：%1").arg(reason));
+            appendLog(QStringLiteral("Traffic rate query unavailable: %1").arg(reason));
         }
     });
 
     QSettings qs;
     const QString legacyCorePath = qs.value(QStringLiteral("core/path")).toString();
     Settings &settings = Settings::instance();
+    if (!settings.lastError().isEmpty()) {
+        appendLog(QStringLiteral("Settings load warning: %1").arg(settings.lastError()));
+        showSnack(QStringLiteral("设置读取异常，已保留可用配置：%1").arg(settings.lastError()),
+                  7000);
+    }
     const CoreLocator::Result coreResult =
         CoreLocator::locate(settings.corePath(), legacyCorePath);
 
@@ -532,11 +680,11 @@ MainWindow::MainWindow(QWidget *parent)
             qs.setValue(QStringLiteral("core/path"), coreResult.path);
             qs.sync();
         }
-        appendLog(QStringLiteral("内核：%1（来源：%2）")
-                      .arg(coreResult.path, coreSourceLabel(coreResult.source)));
+        appendLog(QStringLiteral("Core: %1 (source: %2)")
+                      .arg(coreResult.path, coreSourceLogLabel(coreResult.source)));
     } else {
         appendLog(QStringLiteral(
-            "未检测到 Xray 核心，请将 xray 放到应用目录或 bin 目录，或在设置中选择。"));
+            "No Xray core detected; place xray in the application/bin directory or select it in Settings."));
     }
 
     syncConnectionSettingsFromQSettings();
@@ -544,42 +692,96 @@ MainWindow::MainWindow(QWidget *parent)
     if (m_settingsPage)
         m_settingsPage->reload();
 
-    m_store->load();
-    rebuildQuickSwitchList();
+    if (!m_store->load()) {
+        appendLog(QStringLiteral(
+            "Failed to load profiles.json; no profiles were restored. Check the data directory."));
+        showSnack(QStringLiteral("节点数据读取失败，请检查数据目录或日志"), 6000);
+    }
     if (m_store->legacyMigrated())
         m_store->save();
     if (m_store->count() > 0) {
         const QVector<Subscription> subs = m_store->subscriptions();
         if (!subs.isEmpty())
             m_subName = subs.first().name;
-        m_profilesPage->rebuild();
-        appendLog(QStringLiteral("已恢复上次导入的 %1 个节点").arg(m_store->count()));
+        appendLog(QStringLiteral("Restored %1 previously imported profiles").arg(m_store->count()));
     }
 
     m_systemProxy = new SystemProxy(this);
     connect(m_systemProxy, &SystemProxy::activeChanged, this, [this](bool active) {
         refreshSystemProxyUi();
         rebuildTrayMenus();
-        appendLog(active ? QStringLiteral("系统代理：已接管")
-                         : QStringLiteral("系统代理：已恢复"));
+        appendLog(active ? QStringLiteral("System proxy: enabled")
+                         : QStringLiteral("System proxy: restored"));
     });
     connect(m_systemProxy, &SystemProxy::message, this, [this](const QString &text) {
-        appendLog(text);
+        appendLog(QStringLiteral("System proxy operation updated"));
         showSnack(text, 5000);
     });
     {
         QString cleanupError;
         if (SystemProxy::cleanupResidual(m_systemProxy, &cleanupError))
-            appendLog(QStringLiteral("已清理上次异常退出残留的系统代理设置"));
+            appendLog(QStringLiteral("Cleaned residual system proxy settings from a previous crash"));
         else if (!cleanupError.isEmpty())
-            appendLog(QStringLiteral("系统代理残留清理失败：%1").arg(cleanupError));
+            appendLog(QStringLiteral("Failed to clean residual system proxy settings: %1")
+                          .arg(cleanupError));
     }
     refreshSystemProxyUi();
 
+    if (m_conn) {
+        m_conn->setPreConnectGate([this](QString *errorMessage) -> bool {
+            if (!m_conn)
+                return true;
+            if (m_conn->captureMode() != Settings::kCaptureModeSystemProxy)
+                return true;
+            if (!m_systemProxy) {
+                if (errorMessage)
+                    *errorMessage = QStringLiteral("System proxy backend is unavailable");
+                return false;
+            }
+            const Settings &settings = Settings::instance();
+            const int httpPort = m_conn->httpPort();
+            const int socksPort = m_conn->socksPort();
+            QString error;
+            if (!m_systemProxy->enable(httpPort, socksPort, settings.systemProxyBypass(),
+                                       &error)) {
+                appendLog(QStringLiteral(
+                    "Failed to apply system proxy before connect (http=%1 socks=%2): %3")
+                              .arg(httpPort)
+                              .arg(socksPort)
+                              .arg(error));
+                if (errorMessage)
+                    *errorMessage = error;
+                refreshSystemProxyUi();
+                return false;
+            }
+            appendLog(QStringLiteral(
+                "System proxy applied before connect (http=%1 socks=%2)")
+                          .arg(httpPort)
+                          .arg(socksPort));
+            refreshSystemProxyUi();
+            return true;
+        });
+    }
+
+    // Capture helper: clean residual state from a previous crash on startup
+    // (section 6.3) and mirror its state to the tray/overview.
+    if (m_conn) {
+        m_conn->cleanupCaptureResidualAsync();
+        if (CaptureMode *capture = m_conn->captureModeController()) {
+            connect(capture, &CaptureMode::stateChanged, this, [this](CaptureMode::State) {
+                rebuildTrayMenus();
+                refreshCaptureStatusUi();
+            });
+        }
+    }
+
+    // Build the capture-mode menu before attaching it to the tray, so the model
+    // also exists when no tray is available.
+    buildCaptureModeMenu();
     setupTray();
     if (Settings::instance().startMinimized() && m_tray && m_tray->isVisible()) {
         QTimer::singleShot(0, this, &QWidget::hide);
-        appendLog(QStringLiteral("按设置启动时最小化到系统托盘"));
+        appendLog(QStringLiteral("Started minimized to the system tray per settings"));
     }
     connect(m_store, &ProfileStore::changed, this, &MainWindow::rebuildTrayMenus);
     connect(m_store, &ProfileStore::loaded, this, &MainWindow::rebuildTrayMenus);
@@ -594,33 +796,75 @@ MainWindow::MainWindow(QWidget *parent)
     if (Settings::instance().autoConnectLast()) {
         const QString lastId = Settings::instance().lastProfileId();
         if (!lastId.isEmpty() && m_store->find(lastId)) {
-            QTimer::singleShot(600, this, [this, lastId] {
-                if (!m_store || !m_store->find(lastId))
+            QTimer::singleShot(600, this, [this, lastId, request = m_connectionRequest] {
+                if (request != m_connectionRequest || !m_store->find(lastId)
+                    || m_selectedProfileId != lastId || m_quitting)
                     return;
-                if (m_profilesPage)
-                    m_profilesPage->selectProfile(lastId);
-                onProfileSelected(lastId);
-                appendLog(QStringLiteral("启动时自动连接上次节点"));
-                onStartClicked();
+                appendLog(QStringLiteral("Auto-connecting the last profile on startup"));
+                requestConnection(lastId);
             });
         } else if (m_store->count() > 0) {
-            appendLog(QStringLiteral("未记录上次节点，跳过自动连接"));
+            appendLog(QStringLiteral("No last profile recorded; skipping auto-connect"));
         }
     }
 }
 
 MainWindow::~MainWindow()
 {
+    // Shared services can emit synchronously while child controllers shut down.
+    // Disconnect before member containers and their widgets start to disappear.
+    m_quitting = true;
+    QObject::disconnect(&AppLog::instance(), nullptr, this, nullptr);
     if (m_conn)
+        QObject::disconnect(m_conn, nullptr, this, nullptr);
+    stopLatency(LatencyMode::Tcp);
+    stopLatency(LatencyMode::Proxy);
+    if (m_conn) {
+        if (CaptureMode *capture = m_conn->captureModeController())
+            QObject::disconnect(capture, nullptr, this, nullptr);
         m_conn->shutdownForExit();
+    }
+    if (m_systemProxy && m_systemProxy->active()) {
+        QString error;
+        if (!m_systemProxy->disable(&error)) {
+            AppLog::instance().error(
+                QStringLiteral("Failed to restore system proxy during destruction: %1")
+                    .arg(error));
+        }
+    }
     delete m_offlineGeo;
     m_offlineGeo = nullptr;
+}
+
+void MainWindow::buildCaptureModeMenu()
+{
+    // The capture-mode menu is a standalone QMenu with five QActions
+    // (data 0..4). Tray and dock controls share the same text/disabled/checked
+    // rules so tests can verify the model without a system tray.
+    if (m_trayCaptureMenu == nullptr) {
+        m_trayCaptureMenu = new QMenu(QStringLiteral("代理接管模式"), this);
+        m_trayCaptureMenu->setObjectName(QStringLiteral("trayCaptureMenu"));
+    }
+    if (m_dockCaptureMenu == nullptr) {
+        m_dockCaptureMenu = new QMenu(QStringLiteral("接管模式"), this);
+        m_dockCaptureMenu->setObjectName(QStringLiteral("dockCaptureMenu"));
+        m_dockCaptureMenu->setToolTipsVisible(true);
+    }
+    if (m_trayProxyModeGroup == nullptr) {
+        m_trayProxyModeGroup = new QActionGroup(this);
+        m_trayProxyModeGroup->setExclusive(true);
+    }
+    if (m_dockCaptureGroup == nullptr) {
+        m_dockCaptureGroup = new QActionGroup(this);
+        m_dockCaptureGroup->setExclusive(true);
+    }
+    rebuildTrayCaptureMenu();
 }
 
 void MainWindow::setupTray()
 {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) {
-        appendLog(QStringLiteral("当前桌面不提供系统托盘，托盘相关功能不可用"));
+        appendLog(QStringLiteral("System tray is unavailable on this desktop; tray features are disabled"));
         return;
     }
 
@@ -641,39 +885,16 @@ void MainWindow::setupTray()
             onStartClicked();
     });
 
-    auto *proxyModeMenu = m_trayMenu->addMenu(QStringLiteral("代理接管模式"));
-    m_trayProxyModeGroup = new QActionGroup(this);
-    m_trayProxyModeGroup->setExclusive(true);
-    const QStringList proxyModeNames = {QStringLiteral("仅本地端口"),
-                                        QStringLiteral("自动设置系统代理"),
-                                        QStringLiteral("TUN 虚拟网卡（若可用）")};
-    for (int i = 0; i < proxyModeNames.size(); ++i) {
-        QAction *action = proxyModeMenu->addAction(proxyModeNames.at(i));
-        action->setCheckable(true);
-        action->setData(i);
-        if (i == 2) {
-            action->setEnabled(false);
-            action->setToolTip(QStringLiteral("当前构建未包含 TUN 支持"));
-        }
-        m_trayProxyModeGroup->addAction(action);
-        connect(action, &QAction::triggered, this, [this, i] {
-            Settings &s = Settings::instance();
-            s.setSystemProxyAuto(i == 1);
-            s.save();
-            if (i == 0)
-                disableSystemProxy();
-            if (m_settingsPage)
-                m_settingsPage->reload();
-            rebuildTrayMenus();
-        });
-    }
+    buildCaptureModeMenu();
+    m_trayMenu->addMenu(m_trayCaptureMenu);
 
     m_trayRoutingMenu = m_trayMenu->addMenu(QStringLiteral("路由模式"));
     m_trayRoutingGroup = new QActionGroup(this);
     m_trayRoutingGroup->setExclusive(true);
     const QStringList routingNames = {QStringLiteral("规则分流"),
                                       QStringLiteral("全局代理"),
-                                      QStringLiteral("全局直连")};
+                                      QStringLiteral("全局直连"),
+                                      QStringLiteral("纯自定义")};
     for (int i = 0; i < routingNames.size(); ++i) {
         QAction *action = m_trayRoutingMenu->addAction(routingNames.at(i));
         action->setCheckable(true);
@@ -702,7 +923,7 @@ void MainWindow::setupTray()
                            "ALL_PROXY=socks5://127.0.0.1:%2")
                 .arg(http)
                 .arg(socks));
-        appendLog(QStringLiteral("已复制终端代理环境变量"));
+        appendLog(QStringLiteral("Copied terminal proxy environment variables"));
         if (m_tray)
             m_tray->showMessage(QStringLiteral("Xraya"),
                                 QStringLiteral("终端代理命令已复制到剪贴板"),
@@ -725,6 +946,371 @@ void MainWindow::setupTray()
             });
     m_tray->show();
     rebuildTrayMenus();
+}
+
+// ---- Five capture modes (docs/capture-modes.md section 8.2) ----
+
+namespace {
+
+// Tray and settings labels must match section 1.1 verbatim (AC-UI-1 / AC-UI-4).
+QString trayCaptureModeText(int mode)
+{
+    switch (mode) {
+    case Settings::kCaptureModeLocalOnly:
+        return QStringLiteral("关闭（仅本地端口）");
+    case Settings::kCaptureModeSystemProxy:
+        return QStringLiteral("系统代理（HTTP/SOCKS 指向本机）");
+    case Settings::kCaptureModeTun:
+        return QStringLiteral("TUN 虚拟网卡（全局接管）");
+    case Settings::kCaptureModeTproxy:
+        return QStringLiteral("TPROXY 透明代理（TCP+UDP）");
+    case Settings::kCaptureModeRedirect:
+        return QStringLiteral("REDIRECT 透明代理（仅 TCP）");
+    default:
+        return QStringLiteral("关闭（仅本地端口）");
+    }
+}
+
+bool isPrivilegedCaptureMode(int mode)
+{
+    return mode == Settings::kCaptureModeTun || mode == Settings::kCaptureModeTproxy
+        || mode == Settings::kCaptureModeRedirect;
+}
+
+QString captureModeShortText(int mode)
+{
+    switch (mode) {
+    case Settings::kCaptureModeLocalOnly:
+        return QStringLiteral("仅本地入站");
+    case Settings::kCaptureModeSystemProxy:
+        return QStringLiteral("系统代理");
+    case Settings::kCaptureModeTun:
+        return QStringLiteral("TUN");
+    case Settings::kCaptureModeTproxy:
+        return QStringLiteral("TPROXY");
+    case Settings::kCaptureModeRedirect:
+        return QStringLiteral("REDIRECT");
+    default:
+        return QStringLiteral("仅本地入站");
+    }
+}
+
+QString captureModeLogText(int mode)
+{
+    switch (mode) {
+    case Settings::kCaptureModeLocalOnly:
+        return QStringLiteral("local-only");
+    case Settings::kCaptureModeSystemProxy:
+        return QStringLiteral("system-proxy");
+    case Settings::kCaptureModeTun:
+        return QStringLiteral("tun");
+    case Settings::kCaptureModeTproxy:
+        return QStringLiteral("tproxy");
+    case Settings::kCaptureModeRedirect:
+        return QStringLiteral("redirect");
+    default:
+        return QStringLiteral("local-only");
+    }
+}
+
+QString routingModeLogName(int mode)
+{
+    switch (qBound(0, mode, 3)) {
+    case 1:
+        return QStringLiteral("global-proxy");
+    case 2:
+        return QStringLiteral("global-direct");
+    case 3:
+        return QStringLiteral("custom-only");
+    default:
+        return QStringLiteral("rule-based");
+    }
+}
+
+} // namespace
+
+void MainWindow::rebuildTrayCaptureMenu()
+{
+    const bool hasTray = m_trayCaptureMenu != nullptr && m_trayProxyModeGroup != nullptr;
+    const bool hasDock = m_dockCaptureMenu != nullptr && m_dockCaptureGroup != nullptr;
+    if (!hasTray && !hasDock)
+        return;
+
+    if (hasTray && m_trayProxyModeGroup->actions().size() != Settings::kCaptureModeCount) {
+        // Initial menu build: exactly five QActions with data() 0..4 in fixed order.
+        for (QAction *old : m_trayProxyModeGroup->actions())
+            m_trayProxyModeGroup->removeAction(old);
+        m_trayCaptureMenu->clear();
+        for (int mode = 0; mode < Settings::kCaptureModeCount; ++mode) {
+            QAction *action = m_trayCaptureMenu->addAction(trayCaptureModeText(mode));
+            action->setCheckable(true);
+            action->setData(mode);
+            m_trayProxyModeGroup->addAction(action);
+            connect(action, &QAction::triggered, this, [this, mode] {
+                selectCaptureMode(mode);
+            });
+        }
+    }
+    if (hasDock && m_dockCaptureGroup->actions().size() != Settings::kCaptureModeCount) {
+        for (QAction *old : m_dockCaptureGroup->actions())
+            m_dockCaptureGroup->removeAction(old);
+        m_dockCaptureMenu->clear();
+        for (int mode = 0; mode < Settings::kCaptureModeCount; ++mode) {
+            QAction *action = m_dockCaptureMenu->addAction(trayCaptureModeText(mode));
+            action->setCheckable(true);
+            action->setData(mode);
+            m_dockCaptureGroup->addAction(action);
+            connect(action, &QAction::triggered, this, [this, mode] {
+                selectCaptureMode(mode);
+            });
+        }
+    }
+
+    const Settings &s = Settings::instance();
+    const int current = qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+    // Section 8.2 rule 2: disable all five items while Preparing/Stopping/
+    // Connecting/Disconnecting.
+    const int captureState = m_conn
+        ? m_conn->captureState()
+        : static_cast<int>(CaptureMode::State::Disconnected);
+    const bool busy = (m_conn
+                       && (m_conn->state() == ConnectionController::State::Connecting
+                           || m_conn->state() == ConnectionController::State::Disconnecting))
+        || captureState == static_cast<int>(CaptureMode::State::Preparing)
+        || captureState == static_cast<int>(CaptureMode::State::Stopping);
+
+    const auto applyActionState = [&](QAction *action, int checkedMode) {
+        const int mode = action->data().toInt();
+        const bool supported = CaptureMode::isSupported(static_cast<CaptureMode::Mode>(mode));
+        const QString reason =
+            supported ? QString()
+                      : CaptureMode::unsupportedReason(static_cast<CaptureMode::Mode>(mode));
+        // Real disabled state plus a reason suffix: QMenu/QAction supports this
+        // natively, unlike the settings dropdown.
+        action->setText(supported
+                            ? trayCaptureModeText(mode)
+                            : QStringLiteral("%1（不可用：%2）")
+                                  .arg(trayCaptureModeText(mode),
+                                       reason.isEmpty() ? QStringLiteral("当前环境不支持")
+                                                        : reason));
+        action->setEnabled(supported && !busy);
+        action->setToolTip(supported
+                               ? (busy ? QStringLiteral("连接进行中，暂时不能切换接管模式")
+                                       : trayCaptureModeText(mode))
+                               : QStringLiteral("不可用：%1")
+                                     .arg(reason.isEmpty() ? QStringLiteral("当前环境不支持")
+                                                           : reason));
+        const QSignalBlocker blocker(action);
+        action->setChecked(mode == checkedMode);
+    };
+    const bool systemProxyActive = m_systemProxy && m_systemProxy->active();
+    const int dockCurrent =
+        (current == Settings::kCaptureModeLocalOnly && systemProxyActive)
+            ? Settings::kCaptureModeSystemProxy
+            : current;
+    if (hasTray) {
+        for (QAction *action : m_trayProxyModeGroup->actions())
+            applyActionState(action, current);
+    }
+    if (hasDock) {
+        for (QAction *action : m_dockCaptureGroup->actions())
+            applyActionState(action, dockCurrent);
+    }
+
+    updateDockCaptureUi();
+}
+
+void MainWindow::selectCaptureMode(int mode)
+{
+    using S = ConnectionController::State;
+    Settings &s = Settings::instance();
+    const int target = qBound(0, mode, Settings::kCaptureModeCount - 1);
+
+    if (!CaptureMode::isSupported(static_cast<CaptureMode::Mode>(target))) {
+        const QString reason =
+            CaptureMode::unsupportedReason(static_cast<CaptureMode::Mode>(target));
+        showSnack(QStringLiteral("「%1」当前不可用：%2")
+                      .arg(trayCaptureModeText(target),
+                           reason.isEmpty() ? QStringLiteral("当前环境不支持") : reason),
+                  6000);
+        rebuildTrayMenus();
+        return;
+    }
+
+    const int previous = s.captureMode();
+    const int activeMode =
+        (m_conn && m_conn->state() == S::Connected) ? m_conn->captureMode() : -1;
+    const bool busy = m_conn
+        && (m_conn->state() == S::Connecting || m_conn->state() == S::Disconnecting);
+
+    // Section 1.7 exclusivity: restore the system proxy before entering a
+    // privileged capture mode; on failure, revert the selection and abort.
+    if (isPrivilegedCaptureMode(target) && m_systemProxy && m_systemProxy->active()) {
+        appendLog(QStringLiteral("Switching to a privileged capture mode; restoring system proxy first to avoid stacking"));
+        if (!disableSystemProxy(true)) {
+            appendLog(QStringLiteral("System proxy restore failed; capture mode switch cancelled"));
+            showSnack(QStringLiteral("系统代理恢复失败，已取消切换（避免双层劫持）"), 7000);
+            if (m_settingsPage)
+                m_settingsPage->reload();
+            rebuildTrayMenus();
+            return;
+        }
+    }
+    if (target == previous && (activeMode < 0 || target == activeMode)) {
+        rebuildTrayMenus();
+        refreshCaptureStatusUi();
+        return;
+    }
+
+    s.setCaptureMode(target);
+    if (!s.save()) {
+        s.setCaptureMode(previous);
+        showSnack(s.lastError(), 6000);
+        m_settingsPage->reload();
+        rebuildTrayMenus();
+        return;
+    }
+
+    // Section 1.7: when 2/3/4 is active and mode 0 is selected, only
+    // disableAsync runs; leave the system proxy alone because the user may have
+    // enabled it manually.
+
+    appendLog(QStringLiteral("Capture mode: %1 -> %2")
+                  .arg(captureModeLogText(previous), captureModeLogText(target)));
+
+    if (m_settingsPage)
+        m_settingsPage->reload();
+    rebuildTrayMenus();
+    refreshCaptureStatusUi();
+
+    if (busy || activeMode >= 0) {
+        const QString targetId = m_pendingSwitchProfileId.isEmpty()
+            ? m_conn->activeProfileId() : m_pendingSwitchProfileId;
+        if (!targetId.isEmpty() && (m_conn->state() != S::Disconnecting
+                                    || !m_pendingSwitchProfileId.isEmpty())) {
+            showSnack(QStringLiteral("正在应用新的接管模式…"), 4000);
+            requestConnection(targetId, true);
+        }
+    }
+}
+
+void MainWindow::refreshCaptureStatusUi()
+{
+    const Settings &s = Settings::instance();
+    const int mode = m_conn
+        ? qBound(0, m_conn->captureMode(), Settings::kCaptureModeCount - 1)
+        : qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+
+    if (m_trayStatusAction && m_conn
+        && m_conn->state() == ConnectionController::State::Connected
+        && (mode == Settings::kCaptureModeTproxy || mode == Settings::kCaptureModeRedirect)) {
+        // Section 8.2 rule 5: include mode and port in the status once a
+        // transparent mode is active.
+        const QString modeName = mode == Settings::kCaptureModeTproxy
+                                     ? QStringLiteral("TPROXY")
+                                     : QStringLiteral("REDIRECT");
+        m_trayStatusAction->setText(
+            QStringLiteral("Xraya · 已接管（%1 · %2）")
+                .arg(modeName)
+                .arg(m_conn->capturePort() > 0 ? m_conn->capturePort()
+                                               : s.effectiveCapturePort()));
+    }
+
+    updateDockCaptureUi();
+}
+
+void MainWindow::updateDockCaptureUi()
+{
+    if (!m_captureModeButton)
+        return;
+
+    const Settings &s = Settings::instance();
+    const int selectedMode = qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+    const int captureState = m_conn
+        ? m_conn->captureState()
+        : static_cast<int>(CaptureMode::State::Disconnected);
+    const bool busy = (m_conn
+                       && (m_conn->state() == ConnectionController::State::Connecting
+                           || m_conn->state() == ConnectionController::State::Disconnecting))
+        || captureState == static_cast<int>(CaptureMode::State::Preparing)
+        || captureState == static_cast<int>(CaptureMode::State::Stopping);
+
+    const bool systemProxyActive = m_systemProxy && m_systemProxy->active();
+    const bool proxyOverridesLocal =
+        selectedMode == Settings::kCaptureModeLocalOnly && systemProxyActive;
+    const int displayMode =
+        proxyOverridesLocal ? Settings::kCaptureModeSystemProxy : selectedMode;
+    const QString shortText = captureModeShortText(displayMode);
+    m_captureModeButton->setText(shortText);
+    m_captureModeButton->setEnabled(!busy);
+
+    if (busy) {
+        m_captureModeButton->setToolTip(QStringLiteral("连接进行中，暂时不能切换接管模式"));
+    } else if (proxyOverridesLocal) {
+        m_captureModeButton->setToolTip(
+            QStringLiteral("系统代理已接管（设置中的系统代理开关已开启）"
+                           " · 点击切换接管模式"));
+    } else {
+        const bool supported =
+            CaptureMode::isSupported(static_cast<CaptureMode::Mode>(displayMode));
+        const QString reason =
+            supported ? QString()
+                      : CaptureMode::unsupportedReason(
+                            static_cast<CaptureMode::Mode>(displayMode));
+        QString tip = QStringLiteral("接管模式：%1").arg(shortText);
+        if (!supported) {
+            tip += QStringLiteral(" · 不可用：%1")
+                       .arg(reason.isEmpty() ? QStringLiteral("当前环境不支持") : reason);
+        }
+        tip += QStringLiteral(" · 点击切换（仅本地入站 / 系统代理 / TUN / TPROXY / REDIRECT）");
+        m_captureModeButton->setToolTip(tip);
+    }
+    m_captureModeButton->refreshTheme();
+}
+
+void MainWindow::popupDockCaptureMenu()
+{
+    if (!m_captureModeButton)
+        return;
+    if (!m_dockCaptureMenu)
+        buildCaptureModeMenu();
+    if (!m_dockCaptureMenu)
+        return;
+    rebuildTrayCaptureMenu();
+    m_dockCaptureMenu->popup(
+        m_captureModeButton->mapToGlobal(QPoint(0, m_captureModeButton->height() + 4)));
+}
+
+bool MainWindow::shutdownCaptureAndCore()
+{
+    // Exit/close: stop capture and roll back rules before quitting; the order
+    // is not interchangeable.
+    bool captureDirty = false;
+    QString captureWarning;
+    if (m_conn) {
+        m_conn->shutdownForExit();
+        captureDirty = m_conn->hasDirtyCaptureState();
+        captureWarning = m_conn->exitCaptureWarning();
+    }
+    if (captureDirty) {
+        appendLog(QStringLiteral("Exit retained dirty capture state: %1")
+                      .arg(captureWarning.isEmpty() ? QStringLiteral("rollback unconfirmed")
+                                                    : captureWarning));
+        M3::Dialog::warning(
+            this, QStringLiteral("接管残留状态"),
+            QStringLiteral("退出时未能确认接管规则已完全回滚，可能仍有 nft/iptables 规则、"
+                           "策略路由或 TUN 接口残留。\n\n%1\n\n请重新启动 Xraya 触发启动清理，"
+                           "或使用清理残留操作，并检查 xraya-captured.service 状态。")
+                .arg(captureWarning.isEmpty() ? QStringLiteral("回滚状态未确认。")
+                                              : captureWarning));
+    }
+    if (m_systemProxy && !disableSystemProxy(true)) {
+        appendLog(QStringLiteral(
+            "Failed to restore system proxy during exit; keeping the application open "
+            "so the user can retry or restore the desktop proxy manually"));
+        return false;
+    }
+    return true;
 }
 
 void MainWindow::updateTrayIcon()
@@ -768,8 +1354,12 @@ void MainWindow::updateTrayIcon()
 
 void MainWindow::rebuildTrayMenus()
 {
-    if (!m_tray || !m_trayMenu)
+    if (!m_tray || !m_trayMenu) {
+        // Keep the capture-mode menu model up to date (checked/disabled state)
+        // even when no tray is available.
+        rebuildTrayCaptureMenu();
         return;
+    }
 
     using S = ConnectionController::State;
     const S state = m_conn ? m_conn->state() : S::Disconnected;
@@ -777,10 +1367,17 @@ void MainWindow::rebuildTrayMenus()
     const Profile *active = (m_store && !activeId.isEmpty()) ? m_store->find(activeId) : nullptr;
     const bool connected = state == S::Connected;
     const bool busy = state == S::Connecting || state == S::Disconnecting;
+    const int captureState = m_conn
+        ? m_conn->captureState()
+        : static_cast<int>(CaptureMode::State::Disconnected);
 
     if (m_trayStatusAction) {
         QString status;
-        if (connected) {
+        if (captureState == static_cast<int>(CaptureMode::State::Preparing)) {
+            status = QStringLiteral("Xraya · 接管准备中…");
+        } else if (captureState == static_cast<int>(CaptureMode::State::Stopping)) {
+            status = QStringLiteral("Xraya · 正在撤销接管…");
+        } else if (connected) {
             QStringList details;
             const QString flag = countryFlag(m_insightRegion);
             if (!flag.isEmpty())
@@ -790,6 +1387,22 @@ void MainWindow::rebuildTrayMenus()
             details << (active ? active->name : activeId);
             if (!m_insightLatency.isEmpty() && m_insightLatency != QStringLiteral("—"))
                 details << m_insightLatency;
+            const int captureMode = m_conn ? m_conn->captureMode()
+                                           : Settings::instance().captureMode();
+            if (captureMode == Settings::kCaptureModeTproxy
+                || captureMode == Settings::kCaptureModeRedirect) {
+                // Section 8.2 rule 5: show mode and port once a transparent
+                // mode is active.
+                details << QStringLiteral("已接管（%1 · %2）")
+                               .arg(captureMode == Settings::kCaptureModeTproxy
+                                        ? QStringLiteral("TPROXY")
+                                        : QStringLiteral("REDIRECT"))
+                               .arg(m_conn && m_conn->capturePort() > 0
+                                        ? m_conn->capturePort()
+                                        : Settings::instance().effectiveCapturePort());
+            } else if (captureMode == Settings::kCaptureModeTun) {
+                details << QStringLiteral("TUN");
+            }
             status = QStringLiteral("Xraya · 已连接 (%1)").arg(details.join(QStringLiteral(" · ")));
         } else if (state == S::Connecting) {
             status = QStringLiteral("Xraya · 连接中…");
@@ -808,11 +1421,9 @@ void MainWindow::rebuildTrayMenus()
         m_trayToggleAction->setEnabled(!busy);
     }
     if (m_trayProxyModeGroup) {
-        const bool autoProxy = Settings::instance().systemProxyAuto();
-        for (QAction *action : m_trayProxyModeGroup->actions()) {
-            const QSignalBlocker blocker(action);
-            action->setChecked(action->data().toInt() == (autoProxy ? 1 : 0));
-        }
+        // rebuildTrayCaptureMenu owns checked/disabled state and reason text
+        // (section 8.2).
+        rebuildTrayCaptureMenu();
     }
     if (m_trayShowAction) {
         m_trayShowAction->setText(isVisible() && !isMinimized()
@@ -832,10 +1443,10 @@ void MainWindow::rebuildTrayMenus()
         QVector<Profile> profiles = m_store->profiles();
         std::stable_sort(profiles.begin(), profiles.end(),
                          [](const Profile &a, const Profile &b) {
-                             const int la = a.latencyMs.isValid() && a.latencyMs.toInt() > 0
+                             const int la = a.latencyMs.isValid() && a.latencyMs.toInt() >= 0
                                                 ? a.latencyMs.toInt()
                                                 : std::numeric_limits<int>::max();
-                             const int lb = b.latencyMs.isValid() && b.latencyMs.toInt() > 0
+                             const int lb = b.latencyMs.isValid() && b.latencyMs.toInt() >= 0
                                                 ? b.latencyMs.toInt()
                                                 : std::numeric_limits<int>::max();
                              return la < lb;
@@ -845,19 +1456,18 @@ void MainWindow::rebuildTrayMenus()
             const Profile &profile = profiles.at(i);
             QAction *action = m_trayQuickMenu->addAction(profile.name);
             action->setCheckable(true);
-            action->setChecked(profile.id == activeId || profile.id == m_selectedProfileId);
+            action->setChecked(profile.id == (activeId.isEmpty() ? m_selectedProfileId : activeId));
             action->setData(profile.id);
             connect(action, &QAction::triggered, this, [this, id = profile.id] {
                 if (!m_store || !m_store->find(id))
                     return;
-                if (m_profilesPage)
-                    m_profilesPage->selectProfile(id);
+                const QString name = m_store->find(id)->name;
+                m_profilesPage->selectProfile(id);
                 onProfileSelected(id);
-                onStartClicked();
-                if (m_tray)
+                requestConnection(id);
+                if (m_tray && m_conn->state() != ConnectionController::State::Failed)
                     m_tray->showMessage(QStringLiteral("Xraya"),
-                                        QStringLiteral("正在切换到「%1」").arg(
-                                            m_store->find(id)->name),
+                                        QStringLiteral("正在切换到「%1」").arg(name),
                                         QSystemTrayIcon::Information, 2000);
             });
         }
@@ -877,9 +1487,22 @@ void MainWindow::rebuildTrayMenus()
         }
     }
 
-    m_tray->setToolTip(connected && active
-                           ? QStringLiteral("Xraya · 已连接 · %1").arg(active->name)
-                           : QStringLiteral("Xraya · 未连接"));
+    if (connected && m_conn
+        && (m_conn->captureMode() == Settings::kCaptureModeTproxy
+            || m_conn->captureMode() == Settings::kCaptureModeRedirect)) {
+        m_tray->setToolTip(
+            QStringLiteral("Xraya · 已接管（%1 · %2）%3")
+                .arg(m_conn->captureMode() == Settings::kCaptureModeTproxy
+                         ? QStringLiteral("TPROXY")
+                         : QStringLiteral("REDIRECT"))
+                .arg(m_conn->capturePort() > 0 ? m_conn->capturePort()
+                                               : Settings::instance().effectiveCapturePort())
+                .arg(active ? QStringLiteral(" · %1").arg(active->name) : QString()));
+    } else {
+        m_tray->setToolTip(connected && active
+                               ? QStringLiteral("Xraya · 已连接 · %1").arg(active->name)
+                               : QStringLiteral("Xraya · 未连接"));
+    }
     updateTrayIcon();
 }
 
@@ -897,10 +1520,17 @@ void MainWindow::toggleWindowVisibility()
 void MainWindow::quitApplication()
 {
     m_quitting = true;
-    if (m_systemProxy)
-        disableSystemProxy(true);
-    if (m_conn)
-        m_conn->shutdownForExit();
+    // Exit order: stop capture and roll back rules, then restore the system
+    // proxy and the local core.
+    if (!shutdownCaptureAndCore()) {
+        m_quitting = false;
+        M3::Dialog::warning(
+            this, QStringLiteral("退出清理失败"),
+            QStringLiteral("系统代理未能恢复。为避免桌面代理继续指向已停止的本地端口，"
+                           "应用暂时保持运行。\n\n请在桌面代理设置中关闭手动代理，"
+                           "或稍后再次尝试退出。"));
+        return;
+    }
     if (m_tray)
         m_tray->hide();
     QCoreApplication::quit();
@@ -912,17 +1542,22 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (!m_quitting && settings.closeToTray() && m_tray && m_tray->isVisible()) {
         event->ignore();
         hide();
-        appendLog(QStringLiteral("已最小化到系统托盘（代理保持运行）"));
+        appendLog(QStringLiteral("Minimized to the system tray; proxy remains active"));
         m_tray->showMessage(QStringLiteral("Xraya"),
                             QStringLiteral("已最小化到托盘，代理仍在运行"),
                             QSystemTrayIcon::Information, 2500);
         return;
     }
 
-    if (m_systemProxy)
-        disableSystemProxy(true);
-    if (m_conn)
-        m_conn->shutdownForExit();
+    if (!shutdownCaptureAndCore()) {
+        event->ignore();
+        M3::Dialog::warning(
+            this, QStringLiteral("退出清理失败"),
+            QStringLiteral("系统代理未能恢复。为避免桌面代理继续指向已停止的本地端口，"
+                           "应用暂时保持运行。\n\n请在桌面代理设置中关闭手动代理，"
+                           "或稍后再次尝试退出。"));
+        return;
+    }
     event->accept();
 }
 
@@ -931,38 +1566,79 @@ void MainWindow::enableSystemProxy()
     if (!m_systemProxy)
         return;
     Settings &s = Settings::instance();
+
+    const int selectedMode =
+        qBound(0, s.captureMode(), Settings::kCaptureModeCount - 1);
+    const int activeMode = m_conn
+        ? qBound(0, m_conn->captureMode(), Settings::kCaptureModeCount - 1)
+        : selectedMode;
+    const int captureState = m_conn
+        ? m_conn->captureState()
+        : static_cast<int>(CaptureMode::State::Disconnected);
+    const bool transferring = (m_conn
+            && (m_conn->state() == ConnectionController::State::Connecting
+                || m_conn->state() == ConnectionController::State::Disconnecting))
+        || captureState == static_cast<int>(CaptureMode::State::Preparing)
+        || captureState == static_cast<int>(CaptureMode::State::Stopping)
+        || captureState == static_cast<int>(CaptureMode::State::Active);
+    // Section 1.7 hard guard: no entry point (shortcut, map chip, settings
+    // switch, or connection path) may enable the system proxy while a
+    // privileged capture mode is selected, active, or transitioning.
+    if (isPrivilegedCaptureMode(selectedMode) || isPrivilegedCaptureMode(activeMode)
+        || transferring) {
+        QString reason = QStringLiteral("当前为 TUN/TProxy/Redirect 接管模式");
+        if (captureState == static_cast<int>(CaptureMode::State::Preparing))
+            reason = QStringLiteral("接管准备中");
+        else if (captureState == static_cast<int>(CaptureMode::State::Stopping))
+            reason = QStringLiteral("正在撤销接管");
+        else if (!isPrivilegedCaptureMode(selectedMode)
+                 && !isPrivilegedCaptureMode(activeMode))
+            reason = QStringLiteral("连接/断开进行中");
+        appendLog(QStringLiteral("Blocked enabling system proxy: %1 (would stack with transparent capture)").arg(reason));
+        showSnack(QStringLiteral("当前无法开启系统代理：%1").arg(reason), 5000);
+        refreshSystemProxyUi();
+        return;
+    }
+
     const bool connected = m_conn && m_conn->state() == ConnectionController::State::Connected;
     const int socks = connected ? m_conn->socksPort() : s.socksPort();
     const int http = connected ? m_conn->httpPort() : s.httpPort();
 
     QString error;
     if (!m_systemProxy->enable(http, socks, s.systemProxyBypass(), &error)) {
-        appendLog(QStringLiteral("系统代理开启失败：%1").arg(error));
+        appendLog(QStringLiteral("Failed to enable system proxy: %1").arg(error));
         M3::Dialog::warning(this, QStringLiteral("系统代理"), error);
         refreshSystemProxyUi();
         return;
     }
-    appendLog(QStringLiteral("已接管系统代理（HTTP/HTTPS %1 · SOCKS5 %2）")
+    appendLog(QStringLiteral("System proxy enabled (HTTP/HTTPS %1, SOCKS5 %2)")
                   .arg(http)
                   .arg(socks));
     refreshSystemProxyUi();
 }
 
-void MainWindow::disableSystemProxy(bool quiet)
+bool MainWindow::disableSystemProxy(bool quiet)
 {
     if (!m_systemProxy || !m_systemProxy->active()) {
         refreshSystemProxyUi();
-        return;
+        return true;
     }
     QString error;
     if (!m_systemProxy->disable(&error)) {
-        appendLog(QStringLiteral("系统代理恢复失败：%1").arg(error));
+        appendLog(QStringLiteral("Failed to restore system proxy: %1").arg(error));
         if (!quiet)
             showSnack(QStringLiteral("系统代理恢复失败：%1").arg(error), 7000);
+        refreshSystemProxyUi();
+        return false;
+    }
+    const bool stillActive = m_systemProxy->active();
+    if (stillActive) {
+        appendLog(QStringLiteral("System proxy restore failed: settings remain active"));
     } else if (!quiet) {
-        appendLog(QStringLiteral("已恢复系统代理设置"));
+        appendLog(QStringLiteral("System proxy settings restored"));
     }
     refreshSystemProxyUi();
+    return !stillActive;
 }
 
 void MainWindow::refreshSystemProxyUi()
@@ -970,19 +1646,7 @@ void MainWindow::refreshSystemProxyUi()
     const bool active = m_systemProxy && m_systemProxy->active();
     if (m_settingsPage)
         m_settingsPage->setSystemProxyActive(active);
-
-    if (m_proxyQuickButton) {
-        m_proxyQuickButton->setText(active ? QStringLiteral("系统代理: 开")
-                                           : QStringLiteral("系统代理: 关"));
-        m_proxyQuickButton->setVariant(active ? M3::ButtonVariant::Tonal
-                                              : M3::ButtonVariant::Outlined);
-        m_proxyQuickButton->setSelected(active);
-        m_proxyQuickButton->refreshTheme();
-    }
-    if (m_pane) {
-        m_pane->setProxySummary(active ? QStringLiteral("系统代理已开启")
-                                       : QStringLiteral("仅本地端口"));
-    }
+    refreshCaptureStatusUi();
 }
 
 void MainWindow::resetSessionStats()
@@ -1011,17 +1675,20 @@ void MainWindow::updateSessionLabels()
     if (!m_sessionStartedAt.isValid() || !m_connected) {
         m_sessionDurationLabel->setText(QStringLiteral("00:00:00"));
         m_sessionTrafficLabel->setText(QStringLiteral("累计 —"));
+        m_sessionTrafficLabel->setToolTip(QStringLiteral("累计 —"));
         updateSheetRuntime();
         return;
     }
     const qint64 seconds =
         qMax<qint64>(0, m_sessionStartedAt.secsTo(QDateTime::currentDateTime()));
     m_sessionDurationLabel->setText(formatDuration(seconds));
-    m_sessionTrafficLabel->setText(
+    const QString trafficText =
         m_sessionTrafficKnown
             ? QStringLiteral("累计 ↓ %1 · ↑ %2")
                   .arg(formatBytes(m_sessionDownBytes), formatBytes(m_sessionUpBytes))
-            : QStringLiteral("累计 —"));
+            : QStringLiteral("累计 —");
+    m_sessionTrafficLabel->setText(trafficText);
+    m_sessionTrafficLabel->setToolTip(trafficText);
     updateSheetRuntime();
 }
 
@@ -1061,16 +1728,20 @@ void MainWindow::updateSheetRuntime()
     const QString exitText = (live && m_insightConnected && !m_insightIp.isEmpty())
                                  ? m_insightIp
                                  : QStringLiteral("127.0.0.1:%1").arg(socksPort);
-    m_sheet->setSummaryExitInfo(exitText, routingModeName(s.routingMode()), live);
+    const int effectiveMode = live && m_conn && m_conn->state() == ConnectionController::State::Connected
+        ? m_conn->activeRoutingMode() : s.routingMode();
+    m_sheet->setSummaryExitInfo(exitText, routingModeName(effectiveMode), live);
 }
 
 QString MainWindow::routingModeName(int mode)
 {
-    switch (qBound(0, mode, 2)) {
+    switch (qBound(0, mode, 3)) {
     case 1:
         return QStringLiteral("全局代理");
     case 2:
         return QStringLiteral("全局直连");
+    case 3:
+        return QStringLiteral("纯自定义");
     default:
         return QStringLiteral("规则分流");
     }
@@ -1079,31 +1750,44 @@ QString MainWindow::routingModeName(int mode)
 QString MainWindow::geoModeName() const
 {
     switch (Settings::instance().geoMode()) {
-    case Settings::GeoMode::Heuristic:
-        return QStringLiteral("名称启发式");
     case Settings::GeoMode::Offline:
         return QStringLiteral("离线库");
     case Settings::GeoMode::Online:
         return QStringLiteral("在线 GeoIP");
     }
-    return QStringLiteral("启发式");
+    return QStringLiteral("离线库");
 }
 
 void MainWindow::applyRoutingMode(int mode)
 {
-    const int clamped = qBound(0, mode, 2);
+    const int clamped = qBound(0, mode, 3);
     Settings &s = Settings::instance();
+    const int previous = s.routingMode();
     s.setRoutingMode(clamped);
-    s.save();
-    appendLog(QStringLiteral("路由模式：%1（下次连接生效）").arg(routingModeName(clamped)));
-    if (m_routingQuickControl && m_routingQuickControl->currentIndex() != clamped)
-        m_routingQuickControl->setCurrentIndex(clamped);
-    if (m_sheet)
-        m_sheet->setRoutingMode(clamped);
+    if (!s.save()) {
+        s.setRoutingMode(previous);
+        showSnack(s.lastError(), 6000);
+        syncRoutingMode();
+        return;
+    }
+    appendLog(QStringLiteral("Routing mode: %1 (takes effect on the next connection)")
+                  .arg(routingModeLogName(clamped)));
+    syncRoutingMode();
+    if (m_conn && m_conn->state() == ConnectionController::State::Connected
+        && clamped != m_conn->activeRoutingMode())
+        showSnack(QStringLiteral("规则已保存，重连后生效"), 4000);
+}
+
+void MainWindow::syncRoutingMode()
+{
+    const int mode = Settings::instance().routingMode();
     if (m_settingsPage)
-        m_settingsPage->reload();
+        m_settingsPage->setRoutingMode(mode);
+    if (m_routingPage)
+        m_routingPage->setRoutingMode(mode);
     rebuildTrayMenus();
     updateSessionLabels();
+    updateSheetRuntime();
 }
 
 void MainWindow::startGeoUpdate()
@@ -1177,7 +1861,7 @@ void MainWindow::fetchGeoAsset(int index)
     request.setTransferTimeout(60000);
 
     m_geoReply = m_geoNet->get(request);
-    appendLog(QStringLiteral("开始下载 %1…").arg(kNames.at(index)));
+    appendLog(QStringLiteral("Downloading %1...").arg(kNames.at(index)));
     if (m_geoDialogLabel)
         m_geoDialogLabel->setText(QStringLiteral("正在下载 %1…").arg(kNames.at(index)));
     if (m_geoProgress) {
@@ -1217,7 +1901,7 @@ void MainWindow::fetchGeoAsset(int index)
             finishGeoUpdate(false, QStringLiteral("保存 %1 失败：%2").arg(name, file.errorString()));
             return;
         }
-        appendLog(QStringLiteral("%1 已更新（%2 KB）").arg(name).arg(payload.size() / 1024));
+        appendLog(QStringLiteral("%1 updated (%2 KB)").arg(name).arg(payload.size() / 1024));
         fetchGeoAsset(m_geoAssetIndex + 1);
     });
 }
@@ -1230,7 +1914,8 @@ void MainWindow::finishGeoUpdate(bool ok, const QString &message)
     }
     if (m_geoDialogLabel)
         m_geoDialogLabel->setText(message);
-    appendLog(message);
+    appendLog(ok ? QStringLiteral("GeoIP/GeoSite data updated")
+                 : QStringLiteral("GeoIP/GeoSite update failed"));
     emit geoUpdateProgress(ok ? 100 : 0);
     emit geoUpdateFinished(ok, message);
     showSnack(ok ? QStringLiteral("GeoIP 数据已更新") : QStringLiteral("GeoIP 更新失败：%1").arg(message),
@@ -1266,12 +1951,26 @@ void MainWindow::exportBackup()
                 QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     root.insert(QStringLiteral("settings"), Settings::instance().toJson());
 
-    QFile profiles(Paths::dataDir() + QStringLiteral("/profiles.json"));
-    if (profiles.open(QIODevice::ReadOnly)) {
-        const QJsonDocument doc = QJsonDocument::fromJson(profiles.readAll());
-        root.insert(QStringLiteral("profiles"),
-                    doc.isObject() ? QJsonValue(doc.object())
-                                   : QJsonValue(QJsonObject()));
+    const QString profilesPath = Paths::dataDir() + QStringLiteral("/profiles.json");
+    if (QFileInfo::exists(profilesPath)) {
+        QFile profiles(profilesPath);
+        if (!profiles.open(QIODevice::ReadOnly)) {
+            M3::Dialog::warning(
+                this, QStringLiteral("导出备份"),
+                QStringLiteral("无法读取节点数据：%1").arg(profiles.errorString()));
+            return;
+        }
+        QJsonParseError profilesError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(profiles.readAll(), &profilesError);
+        if (profilesError.error != QJsonParseError::NoError || !doc.isObject()) {
+            M3::Dialog::warning(
+                this, QStringLiteral("导出备份"),
+                QStringLiteral("节点数据文件无效：%1").arg(profilesError.errorString()));
+            return;
+        }
+        root.insert(QStringLiteral("profiles"), doc.object());
+    } else {
+        root.insert(QStringLiteral("profiles"), QJsonObject());
     }
 
     QJsonArray rules;
@@ -1287,7 +1986,7 @@ void MainWindow::exportBackup()
                             QStringLiteral("写入失败：%1").arg(file.errorString()));
         return;
     }
-    appendLog(QStringLiteral("已导出备份：%1").arg(path));
+    appendLog(QStringLiteral("Backup exported: %1").arg(path));
     showSnack(QStringLiteral("备份已导出"), 4000);
 }
 
@@ -1312,6 +2011,35 @@ void MainWindow::importBackup()
         return;
     }
     const QJsonObject root = doc.object();
+    const QJsonValue settingsValue = root.value(QStringLiteral("settings"));
+    const QJsonValue profilesValue = root.value(QStringLiteral("profiles"));
+    const QJsonValue rulesValue = root.value(QStringLiteral("routingRules"));
+    if (!settingsValue.isObject() || !profilesValue.isObject() || !rulesValue.isArray()) {
+        M3::Dialog::warning(
+            this, QStringLiteral("恢复备份"),
+            QStringLiteral("备份文件不完整：必须包含 settings、profiles 和 routingRules。"));
+        return;
+    }
+    const QJsonArray rulesArray = rulesValue.toArray();
+    QVector<RoutingRule> stagedRules;
+    stagedRules.reserve(rulesArray.size());
+    for (const QJsonValue &value : rulesArray) {
+        if (!value.isObject()) {
+            M3::Dialog::warning(this, QStringLiteral("恢复备份"),
+                                QStringLiteral("备份中的分流规则格式无效。"));
+            return;
+        }
+        RoutingRule rule = RoutingRule::fromJson(value.toObject());
+        const QString validation = RoutingRuleStore::validate(rule);
+        if (!validation.isEmpty()) {
+            M3::Dialog::warning(this, QStringLiteral("恢复备份"),
+                                QStringLiteral("备份中的分流规则无效：%1").arg(validation));
+            return;
+        }
+        if (rule.id.isEmpty())
+            rule.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        stagedRules.append(rule);
+    }
     if (!M3::Dialog::confirm(
             this, QStringLiteral("恢复备份"),
             QStringLiteral("恢复会覆盖当前的节点、订阅、分流规则与设置，且不可撤销。\n"
@@ -1320,32 +2048,106 @@ void MainWindow::importBackup()
         return;
     }
 
-    if (m_conn && m_conn->state() != ConnectionController::State::Disconnected)
+    if (m_conn && m_conn->state() != ConnectionController::State::Disconnected
+        && m_conn->state() != ConnectionController::State::Failed) {
         m_conn->disconnect();
-
-    if (root.value(QStringLiteral("settings")).isObject()) {
-        Settings::instance().fromJson(root.value(QStringLiteral("settings")).toObject());
-        Settings::instance().save();
-    }
-    if (root.value(QStringLiteral("profiles")).isObject()) {
-        QSaveFile profiles(Paths::dataDir() + QStringLiteral("/profiles.json"));
-        if (profiles.open(QIODevice::WriteOnly)
-            && profiles.write(QJsonDocument(root.value(QStringLiteral("profiles")).toObject())
-                                  .toJson()) >= 0) {
-            profiles.commit();
+        QEventLoop waitLoop;
+        QTimer waitTimer;
+        waitTimer.setSingleShot(true);
+        const QMetaObject::Connection stateConnection =
+            connect(m_conn, &ConnectionController::stateChanged, &waitLoop,
+                    [&waitLoop](ConnectionController::State state) {
+                        if (state == ConnectionController::State::Disconnected
+                            || state == ConnectionController::State::Failed) {
+                            waitLoop.quit();
+                        }
+                    });
+        waitTimer.start(10000);
+        connect(&waitTimer, &QTimer::timeout, &waitLoop, &QEventLoop::quit);
+        if (m_conn->state() != ConnectionController::State::Disconnected
+            && m_conn->state() != ConnectionController::State::Failed) {
+            waitLoop.exec();
+        }
+        disconnect(stateConnection);
+        if (m_conn->state() != ConnectionController::State::Disconnected
+            && m_conn->state() != ConnectionController::State::Failed) {
+            M3::Dialog::warning(
+                this, QStringLiteral("恢复备份"),
+                QStringLiteral("当前连接未能及时断开，备份未导入。请手动断开后重试。"));
+            return;
         }
     }
-    const QJsonArray rules = root.value(QStringLiteral("routingRules")).toArray();
+
+    const QString profilesPath = Paths::dataDir() + QStringLiteral("/profiles.json");
+    QByteArray previousProfiles;
+    bool hadPreviousProfiles = false;
+    {
+        QFile existing(profilesPath);
+        if (existing.open(QIODevice::ReadOnly)) {
+            previousProfiles = existing.readAll();
+            hadPreviousProfiles = true;
+        }
+    }
+    QSaveFile profiles(profilesPath);
+    if (!profiles.open(QIODevice::WriteOnly)
+        || profiles.write(QJsonDocument(profilesValue.toObject()).toJson()) < 0) {
+        M3::Dialog::warning(this, QStringLiteral("恢复备份"),
+                            QStringLiteral("无法写入节点数据：%1").arg(profiles.errorString()));
+        return;
+    }
+
+    const QJsonObject previousSettings = Settings::instance().toJson();
+    Settings::instance().fromJson(settingsValue.toObject());
+    if (!Settings::instance().save()) {
+        Settings::instance().fromJson(previousSettings);
+        profiles.cancelWriting();
+        M3::Dialog::warning(this, QStringLiteral("恢复备份"),
+                            QStringLiteral("无法写入设置，备份未导入。"));
+        return;
+    }
+    if (!profiles.commit()) {
+        Settings::instance().fromJson(previousSettings);
+        Settings::instance().save();
+        M3::Dialog::warning(this, QStringLiteral("恢复备份"),
+                            QStringLiteral("无法提交节点数据，备份未导入：%1")
+                                .arg(profiles.errorString()));
+        return;
+    }
+
     RoutingRuleStore &ruleStore = RoutingRuleStore::shared();
-    ruleStore.clear();
-    for (const QJsonValue &value : rules)
-        ruleStore.add(RoutingRule::fromJson(value.toObject()));
+    QString ruleError;
+    if (!ruleStore.replaceAll(stagedRules, &ruleError)) {
+        bool profilesRestored = true;
+        if (hadPreviousProfiles) {
+            QSaveFile restore(profilesPath);
+            profilesRestored = restore.open(QIODevice::WriteOnly)
+                && restore.write(previousProfiles) >= 0 && restore.commit();
+        } else {
+            profilesRestored = QFile::remove(profilesPath) || !QFileInfo::exists(profilesPath);
+        }
+        Settings::instance().fromJson(previousSettings);
+        const bool settingsRestored = Settings::instance().save();
+        M3::Dialog::warning(
+            this, QStringLiteral("恢复备份"),
+            QStringLiteral("分流规则恢复失败：%1\n%2")
+                .arg(ruleError.isEmpty() ? QStringLiteral("写入失败") : ruleError,
+                     profilesRestored && settingsRestored
+                         ? QStringLiteral("节点与设置已回滚到导入前状态。")
+                         : QStringLiteral("节点或设置回滚未能完全确认，请检查日志与配置文件。")));
+        return;
+    }
+
+    {
+        QSettings qs;
+        qs.setValue(QStringLiteral("migration/connectionSettingsFromJsonAuthoritative"), true);
+        qs.sync();
+    }
 
     m_store->load();
     m_profilesPage->rebuild();
     m_settingsPage->reload();
     applyTheme();
-    appendLog(QStringLiteral("已从备份恢复：%1").arg(path));
+    appendLog(QStringLiteral("Restored from backup: %1").arg(path));
     showSnack(QStringLiteral("备份已恢复"), 5000);
 }
 
@@ -1394,9 +2196,7 @@ void MainWindow::showConfigPreview()
     view->setObjectName(QStringLiteral("configPreviewText"));
     view->setReadOnly(true);
     view->setMinimumHeight(320);
-    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    mono.setPixelSize(12);
-    view->setFont(mono);
+    view->setFont(monoDataFont(12));
     view->setPlainText(redactedConfigText(raw));
     dialog->addContent(view);
 
@@ -1432,7 +2232,7 @@ void MainWindow::showConfigPreview()
                                 QStringLiteral("写入失败：%1").arg(file.errorString()));
             return false;
         }
-        appendLog(QStringLiteral("运行配置已导出：%1").arg(path));
+        appendLog(QStringLiteral("Runtime configuration exported: %1").arg(path));
         showSnack(QStringLiteral("配置已导出"), 3000);
         return false;
     });
@@ -1491,7 +2291,7 @@ void MainWindow::checkCoreUpdate()
             if (m_coreDialogLabel)
                 m_coreDialogLabel->setText(
                     QStringLiteral("查询失败：%1").arg(reply->errorString()));
-            appendLog(QStringLiteral("内核更新查询失败：%1").arg(reply->errorString()));
+            appendLog(QStringLiteral("Core update check failed: %1").arg(reply->errorString()));
             return;
         }
         const QJsonObject release = QJsonDocument::fromJson(reply->readAll()).object();
@@ -1516,7 +2316,7 @@ void MainWindow::checkCoreUpdate()
             if (m_coreDialogLabel)
                 m_coreDialogLabel->setText(
                     QStringLiteral("未在 latest release 中找到 linux-64 的 zip 包。"));
-            appendLog(QStringLiteral("内核更新：未找到 linux-64 资产（tag=%1）").arg(tag));
+            appendLog(QStringLiteral("Core update: no linux-64 asset found (tag=%1)").arg(tag));
             return;
         }
         if (m_coreDialogLabel)
@@ -1540,7 +2340,7 @@ void MainWindow::downloadCoreUpdate(const QUrl &url, const QString &tag)
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Xraya/0.1.0"));
     request.setTransferTimeout(120000);
     m_coreReply = m_coreNet->get(request);
-    appendLog(QStringLiteral("开始下载内核 %1…").arg(tag));
+    appendLog(QStringLiteral("Downloading core %1...").arg(tag));
 
     connect(m_coreReply, &QNetworkReply::downloadProgress, this,
             [this](qint64 received, qint64 total) {
@@ -1564,7 +2364,7 @@ void MainWindow::downloadCoreUpdate(const QUrl &url, const QString &tag)
         if (reply->error() != QNetworkReply::NoError) {
             if (m_coreDialogLabel)
                 m_coreDialogLabel->setText(QStringLiteral("下载失败：%1").arg(reply->errorString()));
-            appendLog(QStringLiteral("内核下载失败：%1").arg(reply->errorString()));
+            appendLog(QStringLiteral("Core download failed: %1").arg(reply->errorString()));
             return;
         }
         const QByteArray payload = reply->readAll();
@@ -1601,7 +2401,7 @@ void MainWindow::finishCoreUpdate()
         const QString message = QStringLiteral("解压内核失败（需要系统安装 unzip）：%1").arg(detail);
         if (m_coreDialogLabel)
             m_coreDialogLabel->setText(message);
-        appendLog(message);
+        appendLog(QStringLiteral("Core update failed: could not extract the archive (unzip required)"));
         return;
     }
 
@@ -1610,7 +2410,7 @@ void MainWindow::finishCoreUpdate()
         const QString message = QStringLiteral("压缩包内未找到 xray 可执行文件。");
         if (m_coreDialogLabel)
             m_coreDialogLabel->setText(message);
-        appendLog(message);
+        appendLog(QStringLiteral("Core update failed: xray executable missing from the archive"));
         return;
     }
 
@@ -1622,7 +2422,7 @@ void MainWindow::finishCoreUpdate()
         const QString message = QStringLiteral("新内核无法执行（version 校验失败），已保留当前内核。");
         if (m_coreDialogLabel)
             m_coreDialogLabel->setText(message);
-        appendLog(message);
+        appendLog(QStringLiteral("Core update failed: extracted core failed version verification; keeping the current core"));
         return;
     }
 
@@ -1645,7 +2445,7 @@ void MainWindow::finishCoreUpdate()
         const QString message = QStringLiteral("替换内核失败：无法写入 %1").arg(destination);
         if (m_coreDialogLabel)
             m_coreDialogLabel->setText(message);
-        appendLog(message);
+        appendLog(QStringLiteral("Core update failed: could not write %1").arg(destination));
         return;
     }
     QFile::setPermissions(destination, QFile::permissions(destination) | QFileDevice::ExeOwner
@@ -1656,7 +2456,7 @@ void MainWindow::finishCoreUpdate()
     settings.setCoreVersion(versionLine);
     settings.save();
 
-    appendLog(QStringLiteral("内核已更新到 %1（%2）").arg(m_coreTag, versionLine));
+    appendLog(QStringLiteral("Core updated to %1 (%2)").arg(m_coreTag, versionLine));
     if (m_coreDialogLabel)
         m_coreDialogLabel->setText(QStringLiteral("已更新到 %1\n%2").arg(m_coreTag, versionLine));
     showSnack(QStringLiteral("内核已更新到 %1").arg(m_coreTag), 6000);
@@ -1668,6 +2468,7 @@ void MainWindow::finishCoreUpdate()
         m_settingsPage->reload();
         m_settingsPage->applyTheme();
     }
+    updateSheetRuntime();
     if (m_coreDialog) {
         m_coreDialog->accept();
         m_coreDialog->deleteLater();
@@ -1685,6 +2486,7 @@ void MainWindow::buildUi()
 
     m_host = new WallpaperHost(this);
     m_host->setObjectName(QStringLiteral("appHost"));
+    m_snackbar = new M3::Snackbar(m_host);
 
     auto *layout = new QHBoxLayout(m_host);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -1704,14 +2506,6 @@ void MainWindow::buildUi()
     connect(m_pane, &MapPane::zoomOutRequested, this, [this] { m_map->zoomBy(0.8); });
     connect(m_pane, &MapPane::resetViewRequested, this, [this] { m_map->resetView(); });
     connect(m_pane, &MapPane::exitChipClicked, this, &MainWindow::reprobeExitIp);
-    connect(m_pane, &MapPane::proxyChipClicked, this, [this] {
-        if (!m_systemProxy)
-            return;
-        if (m_systemProxy->active())
-            disableSystemProxy();
-        else
-            enableSystemProxy();
-    });
 
     m_sidebar = buildSidebar();
     m_sidebar->raise();
@@ -1724,9 +2518,8 @@ void MainWindow::buildUi()
 
     m_startButton = new M3::PillButton(QStringLiteral("连接"));
     m_startButton->setObjectName(QStringLiteral("primaryButton"));
-    m_startButton->setButtonSize(M3::ButtonSize::Large);
+    m_startButton->setButtonSize(M3::ButtonSize::Medium);
     m_startButton->setVariant(M3::ButtonVariant::Filled);
-    m_startButton->setMinimumWidth(148);
     m_startButton->setLeadingIcon(QStringLiteral(":/icons/power.svg"), kButtonIconPixels);
     connect(m_startButton, &QPushButton::clicked, this, [this] {
         if (m_connected)
@@ -1759,6 +2552,7 @@ void MainWindow::buildUi()
     });
     m_routeProbe = new RouteProbe(this);
     m_hopGeo = new IpGeoLookup(this);
+    m_hopGeo->setObjectName(QStringLiteral("hopGeoLookup"));
     connect(m_sheet, &BottomSheet::routeTestRequested, this, &MainWindow::startRouteTest);
     connect(m_sheet, &BottomSheet::showHopRouteChanged, this, [this](bool enabled) {
         if (!m_map)
@@ -1797,7 +2591,7 @@ void MainWindow::buildUi()
                         m_map->setShowHopRoute(false);
                     }
                     refreshIpPresentation();
-                    appendLog(QStringLiteral("线路测试未获得跳点（目标可能屏蔽探测）"));
+                    appendLog(QStringLiteral("Route test returned no hops (target may block probes)"));
                     return;
                 }
 
@@ -1827,7 +2621,7 @@ void MainWindow::buildUi()
                 const int hopCount = maxTtl > 0 ? maxTtl : hops.size();
                 m_hopCountText = QStringLiteral("%1 跳").arg(hopCount);
                 if (truncated)
-                    appendLog(QStringLiteral("线路测试结果可能不完整（超时）"));
+                    appendLog(QStringLiteral("Route test result may be incomplete (timeout)"));
                 refreshIpPresentation();
 
                 if (m_sheet)
@@ -1853,7 +2647,7 @@ void MainWindow::buildUi()
             m_map->setShowHopRoute(false);
         }
         refreshIpPresentation();
-        appendLog(QStringLiteral("线路测试失败：%1").arg(reason));
+        appendLog(QStringLiteral("Route test failed: %1").arg(reason));
     });
     connect(m_hopGeo, &IpGeoLookup::finished, this,
             [this](const IpGeoLookup::GeoInfo &info) {
@@ -1897,26 +2691,26 @@ void MainWindow::buildUi()
     connect(m_routingPage, &RoutingPage::applyRequested, this,
             [this](int mode, bool adBlock, int dnsStrategy) {
                 Settings &s = Settings::instance();
+                const auto previous = s;
                 s.setRoutingMode(qBound(0, mode, 3));
                 s.setAdBlockEnabled(adBlock);
                 s.setDnsStrategy(qBound(0, dnsStrategy, 2));
-                s.save();
-                appendLog(QStringLiteral("分流设置已保存：%1 · 广告拦截 %2 · DNS %3")
-                              .arg(mode == 1 ? QStringLiteral("全局代理")
-                                             : mode == 2 ? QStringLiteral("全局直连")
-                                                         : mode == 3 ? QStringLiteral("纯自定义")
-                                                                     : QStringLiteral("规则分流"),
-                                   adBlock ? QStringLiteral("开") : QStringLiteral("关"),
+                if (!s.save()) {
+                    showSnack(s.lastError(), 6000);
+                    s = previous;
+                    return;
+                }
+                appendLog(QStringLiteral("Routing settings saved: %1, ad blocking %2, DNS %3")
+                              .arg(mode == 1 ? QStringLiteral("global proxy")
+                                             : mode == 2 ? QStringLiteral("global direct")
+                                                         : mode == 3 ? QStringLiteral("custom only")
+                                                                     : QStringLiteral("rule-based"),
+                                   adBlock ? QStringLiteral("on") : QStringLiteral("off"),
                                    dnsStrategy == 0 ? QStringLiteral("AsIs")
                                                     : dnsStrategy == 2
                                                           ? QStringLiteral("IPOnDemand")
                                                           : QStringLiteral("IPIfNonMatch")));
-                if (m_settingsPage)
-                    m_settingsPage->reload();
-                if (m_routingQuickControl)
-                    m_routingQuickControl->setCurrentIndex(
-                        mode <= 2 ? mode : m_routingQuickControl->currentIndex());
-                rebuildTrayMenus();
+                syncRoutingMode();
                 const bool connected = m_conn
                                        && m_conn->state() == ConnectionController::State::Connected;
                 showSnack(connected ? QStringLiteral("规则已保存，重连后生效")
@@ -1938,70 +2732,66 @@ void MainWindow::buildUi()
         Settings &s = Settings::instance();
         s.setCorePath(p);
         s.save();
-        appendLog(QStringLiteral("内核路径：%1").arg(p));
+        appendLog(QStringLiteral("Core path: %1").arg(p));
+        updateSheetRuntime();
     });
 
     connect(m_settingsPage, &SettingsPage::socksPortChanged, this, [this](int port) {
         Settings &s = Settings::instance();
+        const int previousCapturePort = s.capturePort();
         s.setSocksPort(port);
         s.save();
         updateSheetRuntime();
-        appendLog(QStringLiteral("SOCKS 端口：%1").arg(port));
+        appendLog(QStringLiteral("SOCKS port: %1").arg(port));
+        if (previousCapturePort != 0 && s.capturePort() == 0) {
+            appendLog(QStringLiteral("Transparent capture port conflicted with the new SOCKS port; reverted to automatic"));
+            showSnack(QStringLiteral("透明代理端口冲突，已自动改为「自动」"), 6000);
+            if (m_settingsPage)
+                m_settingsPage->reload();
+        }
     });
     connect(m_settingsPage, &SettingsPage::httpPortChanged, this, [this](int port) {
         Settings &s = Settings::instance();
+        const int previousCapturePort = s.capturePort();
         s.setHttpPort(port);
         s.save();
         updateSheetRuntime();
-        appendLog(QStringLiteral("HTTP 端口：%1").arg(port));
+        appendLog(QStringLiteral("HTTP port: %1").arg(port));
+        if (previousCapturePort != 0 && s.capturePort() == 0) {
+            appendLog(QStringLiteral("Transparent capture port conflicted with the new HTTP port; reverted to automatic"));
+            showSnack(QStringLiteral("透明代理端口冲突，已自动改为「自动」"), 6000);
+            if (m_settingsPage)
+                m_settingsPage->reload();
+        }
     });
     connect(m_settingsPage, &SettingsPage::geoModeChanged, this, [this](int mode) {
         Settings &s = Settings::instance();
-        switch (mode) {
-        case 1:  s.setGeoMode(Settings::GeoMode::Offline); break;
-        case 2:  s.setGeoMode(Settings::GeoMode::Online); break;
-        default: s.setGeoMode(Settings::GeoMode::Heuristic); break;
-        }
+        s.setGeoMode(mode == 1 ? Settings::GeoMode::Online : Settings::GeoMode::Offline);
         s.setGeoQueryConsented(s.geoMode() == Settings::GeoMode::Online);
         s.save();
-        appendLog(QStringLiteral("定位方式：%1（下次连接生效）")
+        appendLog(QStringLiteral("Geolocation mode: %1 (takes effect on the next connection)")
                       .arg(s.geoMode() == Settings::GeoMode::Online
-                               ? QStringLiteral("在线 API（会把节点地址发给第三方）")
-                               : (s.geoMode() == Settings::GeoMode::Offline
-                                      ? QStringLiteral("离线 GeoIP 库")
-                                      : QStringLiteral("名称启发式"))));
+                               ? QStringLiteral("online API (sends the node address to a third party)")
+                               : QStringLiteral("offline GeoIP database")));
+        requestLocalOrigin();
     });
     connect(m_settingsPage, &SettingsPage::geoUpdateRequested, this, &MainWindow::startGeoUpdate);
 
-    connect(m_settingsPage, &SettingsPage::routingModeChanged, this, [this](int mode) {
-        Settings &s = Settings::instance();
-        s.setRoutingMode(qBound(0, mode, 3));
-        s.save();
-        appendLog(QStringLiteral("路由模式：%1（下次连接生效）")
-                      .arg(mode == 1 ? QStringLiteral("全局代理")
-                                     : mode == 2 ? QStringLiteral("全局直连")
-                                                 : mode == 3 ? QStringLiteral("纯自定义")
-                                                             : QStringLiteral("规则分流")));
-        if (m_routingQuickControl && mode <= 2)
-            m_routingQuickControl->setCurrentIndex(mode);
-        if (m_sheet && mode <= 2)
-            m_sheet->setRoutingMode(mode);
-        updateSessionLabels();
-        rebuildTrayMenus();
-    });
+    connect(m_settingsPage, &SettingsPage::routingModeChanged, this,
+            &MainWindow::applyRoutingMode);
     connect(m_settingsPage, &SettingsPage::allowLanChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
         s.setAllowLan(enabled);
         s.save();
-        appendLog(QStringLiteral("允许局域网连接：%1（下次连接生效）")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Allow LAN connections: %1 (takes effect on the next connection)")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::muxChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
         s.setMuxEnabled(enabled);
         s.save();
-        appendLog(QStringLiteral("Mux 多路复用：%1（下次连接生效）")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Mux multiplexing: %1 (takes effect on the next connection)")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::allowInsecureChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
@@ -2009,19 +2799,72 @@ void MainWindow::buildUi()
         s.save();
         if (enabled) {
             appendLog(QStringLiteral(
-                "⚠ 当前 Xray 26.x 已移除 allowInsecure，该开关不会写入配置；"
-                "连接时会以警告提示。"));
+                "[warn] Xray 26.x removed allowInsecure; this switch is ignored and "
+                "will be reported as a warning when connecting"));
             showSnack(QStringLiteral("当前内核不支持 allowInsecure，该开关不会生效"), 7000);
         } else {
-            appendLog(QStringLiteral("已关闭「允许不安全 TLS」"));
+            appendLog(QStringLiteral("Disabled allowInsecure TLS"));
         }
     });
-    connect(m_settingsPage, &SettingsPage::systemProxyAutoChanged, this, [this](bool enabled) {
+    connect(m_settingsPage, &SettingsPage::captureModeChanged, this, [this](int mode) {
+        // The settings page only persists the value; capture starts on the next
+        // connection (section 8.1 rule 4). Sync tray/overview state and enforce
+        // system-proxy exclusivity here (section 1.7).
         Settings &s = Settings::instance();
+        const int target = qBound(0, mode, Settings::kCaptureModeCount - 1);
+        s.setCaptureMode(target);
+        s.save();
+        if (isPrivilegedCaptureMode(target) && m_systemProxy && m_systemProxy->active()) {
+            appendLog(QStringLiteral("Switched to a privileged capture mode; restoring system proxy first to avoid stacking"));
+            if (!disableSystemProxy(true)) {
+                // Exclusivity failure must revert the selection to avoid
+                // stacking the system proxy and transparent capture.
+                s.setCaptureMode(Settings::kCaptureModeLocalOnly);
+                s.save();
+                appendLog(QStringLiteral(
+                    "System proxy restore failed; capture mode reverted to LocalOnly"));
+                showSnack(QStringLiteral("系统代理恢复失败，已回退到仅本地端口"), 7000);
+                if (m_settingsPage)
+                    m_settingsPage->reload();
+                rebuildTrayMenus();
+                refreshCaptureStatusUi();
+                return;
+            }
+        }
+        appendLog(QStringLiteral("Capture mode: %1 (takes effect on the next connection)")
+                      .arg(captureModeLogText(target)));
+        rebuildTrayMenus();
+        refreshCaptureStatusUi();
+    });
+    connect(m_settingsPage, &SettingsPage::capturePortChanged, this, [this](int port) {
+        Settings &s = Settings::instance();
+        s.setCapturePort(port);
+        s.save();
+        appendLog(port == 0
+                      ? QStringLiteral("Transparent capture port: automatic (default %1)").arg(s.effectiveCapturePort())
+                      : QStringLiteral("Transparent capture port: %1 (takes effect on the next connection)").arg(port));
+    });
+    connect(m_settingsPage, &SettingsPage::redirectRejectAllUdpChanged, this,
+            [this](bool enabled) {
+                Settings &s = Settings::instance();
+                s.setRedirectRejectAllUdp(enabled);
+                s.save();
+                appendLog(QStringLiteral("REDIRECT reject all IPv4 UDP: %1")
+                              .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
+            });
+    connect(m_settingsPage, &SettingsPage::systemProxyAutoChanged, this, [this](bool enabled) {
+        // Compatibility mirror: semantics converge on captureMode()==1 and
+        // must not overwrite transparent modes.
+        Settings &s = Settings::instance();
+        const int mode = s.captureMode();
+        if (mode == Settings::kCaptureModeTun || mode == Settings::kCaptureModeTproxy
+            || mode == Settings::kCaptureModeRedirect) {
+            return;
+        }
         s.setSystemProxyAuto(enabled);
         s.save();
-        appendLog(QStringLiteral("连接时自动启用系统代理：%1")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Enable system proxy on connect: %1")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::startMinimizedChanged, this, [](bool enabled) {
         Settings &s = Settings::instance();
@@ -2046,7 +2889,7 @@ void MainWindow::buildUi()
         Settings &s = Settings::instance();
         s.setSystemProxyBypass(bypass);
         s.save();
-        appendLog(QStringLiteral("系统代理绕过列表：%1").arg(bypass));
+        appendLog(QStringLiteral("System proxy bypass list: %1").arg(bypass));
         if (m_systemProxy && m_systemProxy->active())
             enableSystemProxy();
     });
@@ -2060,15 +2903,15 @@ void MainWindow::buildUi()
         Settings &s = Settings::instance();
         s.setCloseToTray(enabled);
         s.save();
-        appendLog(QStringLiteral("关闭窗口时最小化到托盘：%1")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Minimize to tray on close: %1")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::autoConnectLastChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
         s.setAutoConnectLast(enabled);
         s.save();
-        appendLog(QStringLiteral("启动时自动连接上次节点：%1")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Auto-connect the last profile on startup: %1")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::autostartChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
@@ -2077,21 +2920,21 @@ void MainWindow::buildUi()
         QString error;
         const QString exec = QFileInfo(QCoreApplication::applicationFilePath()).absoluteFilePath();
         if (!Autostart::setEnabled(enabled, exec, &error)) {
-            appendLog(QStringLiteral("开机自启设置失败：%1").arg(error));
+            appendLog(QStringLiteral("Failed to update autostart setting: %1").arg(error));
             showSnack(QStringLiteral("开机自启设置失败"), 6000);
             if (m_settingsPage)
                 m_settingsPage->reload();
             return;
         }
-        appendLog(QStringLiteral("开机自启：%1").arg(enabled ? QStringLiteral("已写入")
-                                                            : QStringLiteral("已关闭")));
+        appendLog(QStringLiteral("Autostart: %1").arg(enabled ? QStringLiteral("enabled")
+                                                               : QStringLiteral("disabled")));
     });
     connect(m_settingsPage, &SettingsPage::dnsEnabledChanged, this, [this](bool enabled) {
         Settings &s = Settings::instance();
         s.setDnsEnabled(enabled);
         s.save();
-        appendLog(QStringLiteral("安全 DNS：%1（下次连接生效）")
-                      .arg(enabled ? QStringLiteral("开") : QStringLiteral("关")));
+        appendLog(QStringLiteral("Secure DNS: %1 (takes effect on the next connection)")
+                      .arg(enabled ? QStringLiteral("on") : QStringLiteral("off")));
     });
     connect(m_settingsPage, &SettingsPage::dnsRemoteChanged, this, [](const QString &server) {
         if (server.isEmpty())
@@ -2132,7 +2975,7 @@ void MainWindow::buildUi()
         Settings &s = Settings::instance();
         s.setRealDelayUrl(url);
         s.save();
-        appendLog(QStringLiteral("真延迟测速 URL：%1").arg(url));
+        appendLog(QStringLiteral("Real-delay test URL: %1").arg(url));
     });
     connect(m_settingsPage, &SettingsPage::coreUpdateRequested, this, &MainWindow::checkCoreUpdate);
     connect(m_settingsPage, &SettingsPage::configPreviewRequested, this,
@@ -2148,7 +2991,7 @@ void MainWindow::buildUi()
             showSnack(QStringLiteral("未选择节点"), 3000);
             return;
         }
-        enqueueProfileLatency({target->id});
+        enqueueLatency(LatencyMode::Tcp, {target->id});
     });
     connect(m_sheet, &BottomSheet::switchNodeRequested, this, [this] {
         showPage(1);
@@ -2163,9 +3006,11 @@ void MainWindow::buildUi()
         showSnack(QStringLiteral("已复制%1").arg(label), 2500);
     });
 
-    auto *actionLayout = static_cast<QHBoxLayout *>(m_sheet->actionHost()->layout());
-    m_startButton->setParent(m_sheet->actionHost());
-    actionLayout->addWidget(m_startButton);
+    if (QWidget *actionHost = m_sheet->actionHost()) {
+        m_startButton->setParent(actionHost);
+        if (auto *actionLayout = qobject_cast<QHBoxLayout *>(actionHost->layout()))
+            actionLayout->insertWidget(0, m_startButton, 0, Qt::AlignVCenter);
+    }
 
     connect(m_sheet, &BottomSheet::snapChanged, this, [this](BottomSheet::Snap snap) {
         if (snap == BottomSheet::Snap::Collapsed)
@@ -2178,7 +3023,7 @@ void MainWindow::buildUi()
 QWidget *MainWindow::buildSidebar()
 {
     static_assert(std::size(kNavItems) == static_cast<std::size_t>(kSettingsPageIndex) + 1,
-                  "kNavItems 必须与页面栈一一对应（0 主界面 / 1 节点 / 2 日志 / 3 设置）");
+                  "kNavItems must match the page stack one-to-one (0 map / 1 profiles / 2 logs / 3 settings)");
 
     auto *sidebar = new M3::Sidebar(m_host);
     sidebar->setObjectName(QStringLiteral("navList"));
@@ -2239,78 +3084,50 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 
 void MainWindow::buildDockControls()
 {
-    if (!m_sheet || !m_sheet->controlHost())
-        return;
-    auto *host = m_sheet->controlHost();
-    auto *layout = qobject_cast<QHBoxLayout *>(host->layout());
-    if (!layout)
+    if (!m_sheet)
         return;
 
-    m_statusPill = new M3::StatusPill(host);
+    QWidget *statusHost = m_sheet->statusHost();
+    if (!statusHost)
+        statusHost = m_sheet;
+    m_statusPill = new M3::StatusPill(statusHost);
     m_statusPill->setObjectName(QStringLiteral("sheetStatusPill"));
     m_statusText = m_statusPill->label();
-    layout->addWidget(m_statusPill, 0, Qt::AlignVCenter);
+    if (auto *statusLayout = qobject_cast<QHBoxLayout *>(statusHost->layout())) {
+        statusLayout->setContentsMargins(0, 0, 0, 0);
+        statusLayout->addWidget(m_statusPill, 0, Qt::AlignVCenter);
+    }
 
-    m_sessionDurationLabel = new M3::ElidedLabel(QStringLiteral("00:00:00"), host);
+    QWidget *runtimeHost = m_sheet->runtimeHost();
+    if (!runtimeHost)
+        runtimeHost = m_sheet;
+    auto *runtimeLayout = qobject_cast<QHBoxLayout *>(runtimeHost->layout());
+    if (runtimeLayout)
+        runtimeLayout->setSpacing(10);
+
+    m_sessionDurationLabel = new M3::ElidedLabel(QStringLiteral("00:00:00"), runtimeHost);
     m_sessionDurationLabel->setObjectName(QStringLiteral("sessionDuration"));
     m_sessionDurationLabel->setFont(monoDataFont(11));
     m_sessionDurationLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_sessionDurationLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-    layout->addWidget(m_sessionDurationLabel, 0, Qt::AlignVCenter);
+    m_sessionDurationLabel->setToolTip(QStringLiteral("本次连接时长"));
 
-    m_sessionTrafficLabel = new M3::ElidedLabel(QStringLiteral("累计 —"), host);
+    m_sessionTrafficLabel = new M3::ElidedLabel(QStringLiteral("累计 —"), runtimeHost);
     m_sessionTrafficLabel->setObjectName(QStringLiteral("sessionTraffic"));
     m_sessionTrafficLabel->setFont(monoDataFont(11));
     m_sessionTrafficLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_sessionTrafficLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
-    layout->addWidget(m_sessionTrafficLabel, 0, Qt::AlignVCenter);
+    m_sessionTrafficLabel->setToolTip(QStringLiteral("累计 —"));
 
-    layout->addStretch(1);
+    if (runtimeLayout) {
+        runtimeLayout->addWidget(m_sessionDurationLabel, 0, Qt::AlignVCenter);
+        runtimeLayout->addWidget(m_sessionTrafficLabel, 0, Qt::AlignVCenter);
+        runtimeLayout->addStretch(1);
+    }
 
-    m_proxyQuickButton = new M3::PillButton(QStringLiteral("系统代理"), host);
-    m_proxyQuickButton->setObjectName(QStringLiteral("proxyQuickButton"));
-    m_proxyQuickButton->setButtonSize(M3::ButtonSize::Small);
-    m_proxyQuickButton->setVariant(M3::ButtonVariant::Outlined);
-    m_proxyQuickButton->setLeadingIcon(QStringLiteral(":/icons/globe.svg"), 16);
-    m_proxyQuickButton->setToolTip(QStringLiteral("立即接管 / 恢复系统代理（当前桌面环境支持时）"));
-    connect(m_proxyQuickButton, &QPushButton::clicked, this, [this] {
-        if (!m_systemProxy)
-            return;
-        if (m_systemProxy->active())
-            disableSystemProxy();
-        else
-            enableSystemProxy();
-    });
-    layout->addWidget(m_proxyQuickButton, 0, Qt::AlignVCenter);
-
-    m_routingQuickControl = new M3::SegmentedControl(host);
-    m_routingQuickControl->setObjectName(QStringLiteral("routingQuickControl"));
-    m_routingQuickControl->addOption(QStringLiteral("规则"));
-    m_routingQuickControl->addOption(QStringLiteral("全局"));
-    m_routingQuickControl->addOption(QStringLiteral("直连"));
-    m_routingQuickControl->setCurrentIndex(
-        qBound(0, Settings::instance().routingMode(), 2));
-    m_routingQuickControl->setToolTip(
-        QStringLiteral("路由模式：规则分流 / 全局代理 / 全局直连（下次连接生效）"));
-    connect(m_routingQuickControl, &M3::SegmentedControl::currentChanged, this,
-            [this](int mode) { applyRoutingMode(mode); });
-    layout->addWidget(m_routingQuickControl, 0, Qt::AlignVCenter);
-
-    auto *detailButton = new M3::PillButton(QString(), host);
-    detailButton->setObjectName(QStringLiteral("sheetDetailButton"));
-    detailButton->setButtonSize(M3::ButtonSize::Small);
-    detailButton->setVariant(M3::ButtonVariant::Tonal);
-    detailButton->setLeadingIcon(QStringLiteral(":/icons/info.svg"), 16);
-    detailButton->setIconOnly(true);
-    detailButton->setToolTip(QStringLiteral("展开连接详情 / 线路追踪"));
-    connect(detailButton, &QPushButton::clicked, this, [this] {
-        if (!m_sheet)
-            return;
-        if (m_sheet->snap() == BottomSheet::Snap::Collapsed)
-            m_sheet->setSnap(BottomSheet::Snap::Half, true);
-        m_sheet->showIpDetail();
-    });
-    layout->addWidget(detailButton, 0, Qt::AlignVCenter);
+    m_captureModeButton = m_sheet->captureModeButton();
+    connect(m_sheet, &BottomSheet::captureModeMenuRequested, this,
+            &MainWindow::popupDockCaptureMenu);
 
     refreshSystemProxyUi();
 }
@@ -2367,28 +3184,24 @@ QWidget *MainWindow::buildQuickSwitchPage()
     m_quickSwitchList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_quickSwitchList->setMinimumHeight(150);
     m_quickSwitchList->setItemDelegate(new M3::ListCardDelegate(m_quickSwitchList));
-    connect(m_quickSwitchList, &QListWidget::itemClicked, this,
-            [this](QListWidgetItem *item) {
-                if (!item || !(item->flags() & Qt::ItemIsEnabled))
-                    return;
-                const QString id = item->data(Qt::UserRole).toString();
-                if (id.isEmpty())
-                    return;
-                if (m_profilesPage)
-                    m_profilesPage->selectProfile(id);
-                onProfileSelected(id);
-                if (m_conn && m_conn->state() == ConnectionController::State::Connected
-                    && m_conn->activeProfileId() != id)
-                    onStartClicked();
-            });
-    connect(m_quickSwitchList, &QListWidget::itemActivated, this,
-            [this](QListWidgetItem *item) {
-                if (!item || !(item->flags() & Qt::ItemIsEnabled))
-                    return;
-                const QString id = item->data(Qt::UserRole).toString();
-                if (!id.isEmpty())
-                    onProfileSelected(id);
-            });
+    const auto quickSwitch = [this](QListWidgetItem *item) {
+        if (!item || !(item->flags() & Qt::ItemIsEnabled))
+            return;
+        const QString id = item->data(Qt::UserRole).toString();
+        if (id.isEmpty() || !m_store || !m_store->find(id))
+            return;
+        m_profilesPage->selectProfile(id);
+        onProfileSelected(id);
+        using State = ConnectionController::State;
+        if (m_conn && (m_conn->state() == State::Connected
+                       || m_conn->state() == State::Connecting
+                       || !m_pendingSwitchProfileId.isEmpty()))
+            requestConnection(id);
+        else
+            ++m_connectionRequest;
+    };
+    connect(m_quickSwitchList, &QListWidget::itemClicked, this, quickSwitch);
+    connect(m_quickSwitchList, &QListWidget::itemActivated, this, quickSwitch);
     layout->addWidget(m_quickSwitchList, 1);
 
     m_quickSwitchEmpty = new QLabel(
@@ -2518,53 +3331,27 @@ QWidget *MainWindow::buildProfilesPage()
             [this](const QString &text, int timeoutMs) {
                 showSnack(text, timeoutMs);
             });
-    connect(m_profilesPage, &ProfilesPage::latencyTestRequested,
-            this, &MainWindow::enqueueProfileLatency);
-    connect(m_profilesPage, &ProfilesPage::realLatencyTestRequested,
-            this, &MainWindow::enqueueRealLatency);
-    connect(m_profilesPage, &ProfilesPage::realLatencyCancelRequested, this, [this] {
-        m_realLatencyQueue.clear();
-        ++m_realLatencyRunId;
-        m_realLatencyTotal = 0;
-        m_realLatencyDone = 0;
-        if (m_profilesPage)
-            m_profilesPage->setRealLatencyProgress(0, 0);
-        appendLog(QStringLiteral("已请求停止真代理测速"));
-    });
-    connect(m_profilesPage, &ProfilesPage::latencyCancelRequested, this, [this] {
-        m_profileLatencyQueue.clear();
-        ++m_profileLatencyRunId;
-        m_profileLatencyTotal = 0;
-        m_profileLatencyDone = 0;
-        appendLog(QStringLiteral("已请求停止节点测速"));
-    });
+    connect(m_profilesPage, &ProfilesPage::latencyTestRequested, this,
+            [this](const QStringList &ids) { enqueueLatency(LatencyMode::Tcp, ids); });
+    connect(m_profilesPage, &ProfilesPage::realLatencyTestRequested, this,
+            [this](const QStringList &ids) { enqueueLatency(LatencyMode::Proxy, ids); });
+    connect(m_profilesPage, &ProfilesPage::realLatencyCancelRequested, this,
+            [this] { stopLatency(LatencyMode::Proxy); });
+    connect(m_profilesPage, &ProfilesPage::latencyCancelRequested, this,
+            [this] { stopLatency(LatencyMode::Tcp); });
     connect(m_profilesPage, &ProfilesPage::subscriptionManageRequested, this, [this] {
         auto *dialog = new SubscriptionDialog(m_store, this);
         connect(dialog, &SubscriptionDialog::fetchRequested, this,
-                &MainWindow::startSubscriptionFetch);
+                [this](const QString &url, const QString &id) {
+                    startSubscriptionFetchForTarget(url, id);
+                });
         connect(dialog, &SubscriptionDialog::updateRequested, this,
                 &MainWindow::refreshSubscriptionById);
-        connect(dialog, &SubscriptionDialog::changed, this, [this] {
-            m_profilesPage->rebuild();
-            rebuildTrayMenus();
-        });
         dialog->open();
         connect(dialog, &QDialog::finished, dialog, &QObject::deleteLater);
     });
     connect(m_profilesPage, &ProfilesPage::connectRequested, this,
-            [this](const QString &profileId) {
-                Q_UNUSED(profileId)
-                if (!m_conn)
-                    return;
-                const auto state = m_conn->state();
-                if (state == ConnectionController::State::Disconnected
-                    || state == ConnectionController::State::Failed
-                    || state == ConnectionController::State::Connected) {
-                    QMetaObject::invokeMethod(this, "onStartClicked");
-                } else {
-                    showSnack(QStringLiteral("连接正在进行中，请稍候"), 3000);
-                }
-            });
+            [this](const QString &profileId) { requestConnection(profileId); });
 
     m_profilesPage->setConnectedProfileIdProvider([this]() -> QString {
         if (!m_conn)
@@ -2578,232 +3365,191 @@ QWidget *MainWindow::buildProfilesPage()
     });
     connect(m_profilesPage, &ProfilesPage::disconnectRequested, this,
             [this](const QString &reason) {
-                appendLog(reason);
+                appendLog(QStringLiteral("Disconnect requested by the Profiles page"));
                 showSnack(reason, 6000);
-                if (m_conn)
-                    m_conn->disconnect();
+                onStopClicked();
             });
 
     return m_profilesPage;
 }
 
-void MainWindow::enqueueProfileLatency(const QStringList &profileIds)
+MainWindow::LatencyBatch &MainWindow::latencyBatch(LatencyMode mode)
 {
-    if (!m_store || !m_profilesPage || profileIds.isEmpty())
-        return;
-
-    ++m_profileLatencyRunId;
-    m_profileLatencyDone = 0;
-    m_profileLatencyTotal = 0;
-    for (const QString &id : profileIds) {
-        if (!m_store->find(id))
-            continue;
-        m_profilesPage->setLatencyResult(id, QStringLiteral("…"), 0);
-        m_profileLatencyQueue.append(id);
-        ++m_profileLatencyTotal;
-    }
-    m_profilesPage->setLatencyProgress(0, m_profileLatencyTotal);
-    startProfileLatencyWorkers();
+    return mode == LatencyMode::Proxy ? m_proxyBatch : m_tcpBatch;
 }
 
-void MainWindow::startProfileLatencyWorkers()
+void MainWindow::updateLatencyProgress(LatencyMode mode, int done, int total)
 {
-    if (!m_store || !m_profilesPage)
+    if (mode == LatencyMode::Proxy)
+        m_profilesPage->setRealLatencyProgress(done, total);
+    else
+        m_profilesPage->setLatencyProgress(done, total);
+}
+
+void MainWindow::stopLatency(LatencyMode mode)
+{
+    auto &batch = latencyBatch(mode);
+    if (!batch.run)
         return;
-
-    while (m_profileLatencyActive < kProfileLatencyConcurrency
-           && !m_profileLatencyQueue.isEmpty()) {
-        const QString id = m_profileLatencyQueue.takeFirst();
-        const Profile *profile = m_store->find(id);
-        if (!profile)
+    const auto stopped = std::exchange(batch, LatencyBatch{});
+    for (const auto &probe : stopped.active) {
+        if (!probe)
             continue;
+        probe->disconnect(this);
+        if (auto *tcp = qobject_cast<LatencyProbe *>(probe.data()))
+            tcp->cancel();
+        else if (auto *proxy = qobject_cast<RealDelayProbe *>(probe.data()))
+            proxy->abort();
+        probe->deleteLater();
+    }
+    for (auto it = m_latestLatency.begin(); it != m_latestLatency.end();) {
+        if (it.value() == stopped.run) {
+            m_profilesPage->setLatencyPending(it.key(), false);
+            it = m_latestLatency.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    updateLatencyProgress(mode, 0, 0);
+    if (stopped.dirty && !m_store->save()) {
+        appendLog(QStringLiteral("Failed to persist latency test results"));
+        showSnack(m_store->lastSaveError(), 6000);
+    }
+}
 
-        auto *probe = new LatencyProbe(this);
-        const int runId = m_profileLatencyRunId;
-        ++m_profileLatencyActive;
+void MainWindow::enqueueLatency(LatencyMode mode, const QStringList &ids)
+{
+    if (!m_store || !m_profilesPage || ids.isEmpty())
+        return;
+    stopLatency(mode);
+    auto &batch = latencyBatch(mode);
+    if (mode == LatencyMode::Proxy) {
+        QString core = m_corePath.trimmed();
+        if (core.isEmpty() || !QFileInfo(core).isExecutable()) {
+            core = CoreLocator::locate(Settings::instance().corePath(),
+                                       QSettings().value(QStringLiteral("core/path")).toString()).path;
+        }
+        if (core.isEmpty() || !QFileInfo(core).isExecutable()) {
+            showSnack(QStringLiteral("未检测到内核，无法进行真代理测速"), 6000);
+            appendLog(QStringLiteral("Real proxy latency tests require an executable Xray core"));
+            return;
+        }
+        batch.core = core;
+    }
 
-        auto finish = [this, probe, runId] {
+    batch.run = ++m_latencySequence;
+    for (const QString &id : ids) {
+        const Profile *profile = m_store->find(id);
+        if (!profile || m_latestLatency.value(id) == batch.run
+            || (mode == LatencyMode::Proxy && !isKernelSupported(profile->protocol)))
+            continue;
+        batch.queue.append(*profile);
+        m_latestLatency.insert(id, batch.run);
+        m_profilesPage->setLatencyPending(id, true);
+    }
+    batch.total = batch.queue.size();
+    advanceLatency(mode);
+}
+
+void MainWindow::advanceLatency(LatencyMode mode)
+{
+    auto &batch = latencyBatch(mode);
+    const quint64 run = batch.run;
+    if (!run)
+        return;
+    const bool real = mode == LatencyMode::Proxy;
+    const int concurrency = real ? qBound(1, Settings::instance().realDelayConcurrency(), 16) : 4;
+    // Bound work per event even if many profiles fail validation synchronously.
+    int remaining = concurrency - batch.active.size();
+    while (batch.run == run && remaining-- > 0 && !batch.queue.isEmpty()) {
+        const Profile target = batch.queue.takeFirst();
+        const Profile *current = m_store->find(target.id);
+        if (!current || m_latestLatency.value(target.id) != run
+            || ProfileStore::dedupKey(*current) != ProfileStore::dedupKey(target)) {
+            if (m_latestLatency.value(target.id) == run) {
+                m_latestLatency.remove(target.id);
+                m_profilesPage->setLatencyPending(target.id, false);
+            }
+            continue;
+        }
+
+        auto finish = [this, target, mode, run](QObject *probe, int ms, ProbeFailure failure,
+                                              const QString &detail) {
+            auto &currentBatch = latencyBatch(mode);
+            if (currentBatch.run != run || !currentBatch.active.removeOne(probe))
+                return;
             probe->deleteLater();
-            --m_profileLatencyActive;
-            if (runId == m_profileLatencyRunId) {
-                ++m_profileLatencyDone;
-                if (m_profilesPage && m_profileLatencyTotal > 0)
-                    m_profilesPage->setLatencyProgress(m_profileLatencyDone,
-                                                       m_profileLatencyTotal);
-            }
-            if (m_profileLatencyActive == 0 && m_profileLatencyQueue.isEmpty()) {
-                if (m_profileLatencyDirty) {
-                    m_profileLatencyDirty = false;
-                    if (!m_store->save())
-                        appendLog(QStringLiteral("测速结果落盘失败"));
-                }
-                if (runId == m_profileLatencyRunId) {
-                    appendLog(QStringLiteral("节点测速完成"));
-                    showSnack(QStringLiteral("节点测速完成"), 4000);
-                    if (m_profilesPage)
-                        m_profilesPage->setLatencyProgress(0, 0);
-                    m_profileLatencyTotal = 0;
-                    m_profileLatencyDone = 0;
+            // TCP and proxy tests can overlap. The newest request owns each badge.
+            if (m_latestLatency.value(target.id) == run) {
+                m_latestLatency.remove(target.id);
+                if (m_store->updateLatency(target, ms)) {
+                    currentBatch.dirty = true;
+                    m_profilesPage->setLatencyResult(target.id, ms, failure, detail);
+                } else {
+                    m_profilesPage->setLatencyPending(target.id, false);
                 }
             }
-            startProfileLatencyWorkers();
+            continueLatency(mode, run);
         };
-
-        connect(probe, &LatencyProbe::finished, this,
-                [this, id, finish, runId](int rttMs, LatencyProbe::Family) {
-                    if (runId == m_profileLatencyRunId) {
-                        const int level = rttMs < 120 ? 1 : (rttMs < 300 ? 2 : 3);
-                        m_profilesPage->setLatencyResult(
-                            id, QStringLiteral("%1 ms").arg(rttMs), level);
-                        if (const Profile *stored = m_store->find(id)) {
-                            Profile updated = *stored;
-                            updated.latencyMs = rttMs;
-                            m_store->addProfile(updated);
-                            m_profileLatencyDirty = true;
-                        }
-                    }
-                    finish();
-                });
-        connect(probe, &LatencyProbe::failed, this, [this, id, finish, runId](const QString &) {
-            if (runId == m_profileLatencyRunId) {
-                m_profilesPage->setLatencyResult(id, QStringLiteral("超时"), 3);
-                if (const Profile *stored = m_store->find(id)) {
-                    Profile updated = *stored;
-                    updated.latencyMs = QVariant();
-                    m_store->addProfile(updated);
-                    m_profileLatencyDirty = true;
-                }
-            }
-            finish();
-        });
-
-        probe->probe(profile->server, profile->port);
+        if (real) {
+            auto *probe = new RealDelayProbe(this);
+            batch.active.append(probe);
+            connect(probe, &RealDelayProbe::finished, this,
+                    [finish, probe](int ms) { finish(probe, ms, ProbeFailure::None, {}); });
+            connect(probe, &RealDelayProbe::failed, this,
+                    [finish, probe](const QString &detail) {
+                        finish(probe, -1, probe->lastFailure(), detail);
+                    });
+            probe->probe(batch.core, target, Settings::instance().realDelayUrl(),
+                         Settings::instance().realDelayTimeoutMs());
+        } else {
+            auto *probe = new LatencyProbe(this);
+            batch.active.append(probe);
+            connect(probe, &LatencyProbe::finished, this,
+                    [finish, probe](int ms) { finish(probe, ms, ProbeFailure::None, {}); });
+            connect(probe, &LatencyProbe::failed, this,
+                    [finish, probe](const QString &detail) {
+                        finish(probe, -1, probe->lastFailure(), detail);
+                    });
+            probe->probe(target.server, target.port);
+        }
     }
+    // A synchronous validation failure can finish or replace the whole run.
+    if (batch.run != run)
+        return;
+    if (batch.active.isEmpty())
+        continueLatency(mode, run);
+    if (batch.run == run)
+        updateLatencyProgress(mode, batch.total - batch.queue.size() - batch.active.size(), batch.total);
 }
 
-void MainWindow::enqueueRealLatency(const QStringList &profileIds)
+void MainWindow::continueLatency(LatencyMode mode, quint64 run)
 {
-    if (!m_store || !m_profilesPage || profileIds.isEmpty())
+    auto &batch = latencyBatch(mode);
+    if (batch.run != run)
         return;
-
-    QString core = m_corePath.trimmed();
-    if (core.isEmpty())
-        core = Settings::instance().corePath().trimmed();
-    if (core.isEmpty() || !QFileInfo(core).isExecutable()) {
-        const CoreLocator::Result located = CoreLocator::locate(
-            Settings::instance().corePath(),
-            QSettings().value(QStringLiteral("core/path")).toString());
-        core = located.path;
-    }
-    if (core.isEmpty() || !QFileInfo(core).isExecutable()) {
-        showSnack(QStringLiteral("未检测到内核，无法进行真代理测速"), 6000);
-        appendLog(QStringLiteral("真代理测速需要可执行的 Xray 内核"));
+    if (batch.queue.isEmpty() && batch.active.isEmpty()) {
+        // Commit before the last probe can be retired, even if a refill is queued.
+        const bool real = mode == LatencyMode::Proxy;
+        const int total = batch.total;
+        stopLatency(mode);
+        if (!batch.run && total > 0 && m_store->lastSaveError().isEmpty()) {
+            appendLog(real ? QStringLiteral("Real proxy latency tests completed")
+                           : QStringLiteral("Node latency tests completed"));
+            showSnack(real ? QStringLiteral("真代理测速完成") : QStringLiteral("节点测速完成"), 4000);
+        }
         return;
     }
-
-    ++m_realLatencyRunId;
-    for (const QString &id : profileIds) {
-        const Profile *profile = m_store->find(id);
-        if (!profile || !isKernelSupported(profile->protocol))
-            continue;
-        m_profilesPage->setLatencyResult(id, QStringLiteral("…"), 0);
-        m_realLatencyQueue.append(id);
-    }
-    appendLog(QStringLiteral("开始真代理测速：%1 个节点（并发 %2）")
-                  .arg(m_realLatencyQueue.size())
-                  .arg(Settings::instance().realDelayConcurrency()));
-    m_realLatencyTotal = m_realLatencyQueue.size();
-    m_realLatencyDone = 0;
-    if (m_realLatencyTotal > 0 && m_profilesPage)
-        m_profilesPage->setRealLatencyProgress(0, m_realLatencyTotal);
-    startRealLatencyWorkers();
-}
-
-void MainWindow::startRealLatencyWorkers()
-{
-    if (!m_store || !m_profilesPage)
+    if (batch.advancePending)
         return;
-
-    QString core = m_corePath.trimmed();
-    if (core.isEmpty() || !QFileInfo(core).isExecutable())
-        core = Settings::instance().corePath();
-
-    const int concurrency =
-        qBound(1, Settings::instance().realDelayConcurrency(), kMaxRealLatencyConcurrency);
-    while (m_realLatencyActive < concurrency && !m_realLatencyQueue.isEmpty()) {
-        const QString id = m_realLatencyQueue.takeFirst();
-        const Profile *profile = m_store->find(id);
-        if (!profile)
-            continue;
-        const Profile target = *profile;
-        ++m_realLatencyActive;
-
-        auto *probe = new RealDelayProbe(this);
-        const int runId = m_realLatencyRunId;
-        auto finish = [this, probe, runId] {
-            probe->deleteLater();
-            --m_realLatencyActive;
-            if (runId == m_realLatencyRunId) {
-                ++m_realLatencyDone;
-                if (m_profilesPage && m_realLatencyTotal > 0)
-                    m_profilesPage->setRealLatencyProgress(m_realLatencyDone,
-                                                           m_realLatencyTotal);
-            }
-            if (m_realLatencyActive == 0 && m_realLatencyQueue.isEmpty()) {
-                if (m_realLatencyDirty) {
-                    m_realLatencyDirty = false;
-                    if (!m_store->save())
-                        appendLog(QStringLiteral("测速结果落盘失败"));
-                }
-                if (runId == m_realLatencyRunId) {
-                    appendLog(QStringLiteral("真代理测速完成"));
-                    showSnack(QStringLiteral("真代理测速完成"), 4000);
-                    if (m_profilesPage)
-                        m_profilesPage->setRealLatencyProgress(0, 0);
-                    m_realLatencyTotal = 0;
-                    m_realLatencyDone = 0;
-                }
-            }
-            startRealLatencyWorkers();
-        };
-
-        connect(probe, &RealDelayProbe::finished, this,
-                [this, id, finish, runId](int rttMs) {
-                    if (runId == m_realLatencyRunId) {
-                        const int level = rttMs < 120 ? 1 : (rttMs < 300 ? 2 : 3);
-                        m_profilesPage->setLatencyResult(
-                            id, QStringLiteral("%1 ms").arg(rttMs), level);
-                        if (const Profile *stored = m_store->find(id)) {
-                            Profile updated = *stored;
-                            updated.latencyMs = rttMs;
-                            m_store->addProfile(updated);
-                            m_realLatencyDirty = true;
-                        }
-                    }
-                    finish();
-                });
-        connect(probe, &RealDelayProbe::failed, this,
-                [this, id, finish, runId](const QString &reason) {
-                    if (runId == m_realLatencyRunId) {
-                        m_profilesPage->setLatencyResult(id, QStringLiteral("超时"), 3);
-                        appendLog(QStringLiteral("真测速失败「%1」：%2")
-                                      .arg(m_store && m_store->find(id)
-                                               ? m_store->find(id)->name
-                                               : id,
-                                           reason));
-                        if (const Profile *stored = m_store->find(id)) {
-                            Profile updated = *stored;
-                            updated.latencyMs = QVariant();
-                            m_store->addProfile(updated);
-                            m_realLatencyDirty = true;
-                        }
-                    }
-                    finish();
-                });
-
-        probe->probe(core, target, Settings::instance().realDelayUrl(),
-                     Settings::instance().realDelayTimeoutMs());
-    }
+    batch.advancePending = true;
+    QTimer::singleShot(0, this, [this, mode, run] {
+        auto &current = latencyBatch(mode);
+        if (current.run != run)
+            return;
+        current.advancePending = false;
+        advanceLatency(mode);
+    });
 }
 
 QWidget *MainWindow::buildLogPage()
@@ -2860,7 +3606,7 @@ QWidget *MainWindow::buildLogPage()
             showSnack(QStringLiteral("日志导出失败：%1").arg(file.errorString()), 5000);
             return;
         }
-        appendLog(QStringLiteral("日志已导出：%1").arg(path));
+        appendLog(QStringLiteral("Logs exported: %1").arg(path));
         showSnack(QStringLiteral("日志已导出"), 4000);
     });
     page->header()->addAction(exportButton);
@@ -2953,6 +3699,7 @@ QWidget *MainWindow::buildLogPage()
     maxLines->setMinimumWidth(136);
     connect(maxLines, &M3::Dropdown::currentIndexChanged, this, [this](int index) {
         const int limit = index == 0 ? 1000 : (index == 2 ? 20000 : 5000);
+        m_logMaxLines = limit;
         if (m_logView)
             m_logView->setMaximumBlockCount(limit);
         if (m_logLines.size() > limit) {
@@ -2982,11 +3729,9 @@ QWidget *MainWindow::buildLogPage()
     m_logView = new QPlainTextEdit(page);
     m_logView->setObjectName(QStringLiteral("logView"));
     m_logView->setReadOnly(true);
-    m_logView->setMaximumBlockCount(kMaxLogLines);
+    m_logView->setMaximumBlockCount(m_logMaxLines);
     {
-        QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-        mono.setPixelSize(12);
-        m_logView->setFont(mono);
+        m_logView->setFont(monoDataFont(12));
     }
     m_logStage = new QStackedWidget(page);
     m_logStage->setObjectName(QStringLiteral("logStage"));
@@ -3188,22 +3933,24 @@ void MainWindow::appendLogToView(const QString &line)
     ++m_logTotalCount;
     ++m_logLevelCounts[static_cast<int>(logLevelOf(line))];
     updateLogLevelChipTexts();
-    if (!logLineMatches(line))
-        return;
-    ++m_logVisibleCount;
-    if (m_logCountLabel)
-        m_logCountLabel->setText(QStringLiteral("%1/%2").arg(m_logVisibleCount)
-                                     .arg(m_logTotalCount));
+    if (logLineMatches(line)) {
+        ++m_logVisibleCount;
+        QScrollBar *bar = m_logView->verticalScrollBar();
+        const bool atBottom = bar->value() >= bar->maximum() - 2;
+        QTextCursor cursor(m_logView->document());
+        cursor.movePosition(QTextCursor::End);
+        if (!m_logView->document()->isEmpty())
+            cursor.insertBlock();
+        writeLogLine(cursor, line, m_logFilter);
+        if (m_logAutoScroll && atBottom)
+            bar->setValue(bar->maximum());
+    }
 
-    QScrollBar *bar = m_logView->verticalScrollBar();
-    const bool atBottom = bar->value() >= bar->maximum() - 2;
-    QTextCursor cursor(m_logView->document());
-    cursor.movePosition(QTextCursor::End);
-    if (!m_logView->document()->isEmpty())
-        cursor.insertBlock();
-    writeLogLine(cursor, line, m_logFilter);
-    if (m_logAutoScroll && atBottom)
-        bar->setValue(bar->maximum());
+    if (m_logCountLabel)
+        m_logCountLabel->setText(m_logTotalCount <= 0
+                                     ? QString()
+                                     : QStringLiteral("%1/%2").arg(m_logVisibleCount)
+                                           .arg(m_logTotalCount));
     updateLogEmptyState();
 }
 
@@ -3300,9 +4047,6 @@ void MainWindow::showPage(int pageIndex)
     if (m_pane)
         m_pane->setMapVisible(onMapPage);
 
-    if (onMapPage)
-        restoreMapOpacityAfterFadeIn();
-
     if (m_nav && m_nav->currentIndex() != page)
         m_nav->setCurrentIndex(page);
 }
@@ -3357,15 +4101,6 @@ void MainWindow::fadeInPage(QWidget *page)
     anim->start();
 }
 
-void MainWindow::restoreMapOpacityAfterFadeIn()
-{
-    QTimer::singleShot(220, this, [this] {
-        if (!m_pane || !m_map || !m_pane->isMapVisible())
-            return;
-        m_map->setContentOpacity(m_mapOpacity / 100.0);
-    });
-}
-
 void MainWindow::onNavChanged(int index)
 {
     if (index < 0)
@@ -3382,8 +4117,8 @@ void MainWindow::setMapOpacity(int percent)
 {
     m_mapOpacity = qBound(0, percent, 100);
 
-    if (!m_pane || m_pane->isMapVisible())
-        m_map->setContentOpacity(m_mapOpacity / 100.0);
+    if (m_pane)
+        m_pane->setMapOpacity(m_mapOpacity / 100.0);
 
     if (m_syncingAppearance)
         return;
@@ -3433,7 +4168,7 @@ void MainWindow::updateSnackbarInsets()
     if (!m_snackbar)
         return;
     const bool onMapPage = m_pageStack && m_pageStack->currentIndex() == kOverviewPageIndex;
-    const int bottom = (onMapPage && m_sheet) ? m_sheet->height() + 12 : 16;
+    const int bottom = (onMapPage && m_sheet) ? m_sheet->bottomInset() : 16;
     m_snackbar->setAreaInsets(kSidebarWidth, bottom);
 }
 
@@ -3458,15 +4193,24 @@ void MainWindow::loadStoredAppearance()
     setWallpaper(qs.value(QStringLiteral("ui/wallpaperPath")).toString());
     m_syncingAppearance = false;
 
-    m_map->setContentOpacity(m_mapOpacity / 100.0);
-
     setAccentColor(qs.value(QStringLiteral("ui/accentColor"), Theme::defaultAccent()).toString());
 }
 
 void MainWindow::syncConnectionSettingsFromQSettings()
 {
     QSettings qs;
+    const QString migratedKey =
+        QStringLiteral("migration/connectionSettingsFromJsonAuthoritative");
+    if (qs.value(migratedKey, false).toBool())
+        return;
+
     Settings &s = Settings::instance();
+    if (QFileInfo::exists(Paths::settingsFile())) {
+        qs.setValue(migratedKey, true);
+        qs.sync();
+        return;
+    }
+
     bool changed = false;
 
     if (qs.contains(QStringLiteral("net/socksPort"))) {
@@ -3481,12 +4225,16 @@ void MainWindow::syncConnectionSettingsFromQSettings()
         switch (qs.value(QStringLiteral("geo/mode")).toInt()) {
         case 1:  s.setGeoMode(Settings::GeoMode::Offline); break;
         case 2:  s.setGeoMode(Settings::GeoMode::Online); break;
-        default: s.setGeoMode(Settings::GeoMode::Heuristic); break;
+        default: s.setGeoMode(Settings::GeoMode::Offline); break;
         }
         changed = true;
     }
-    if (changed)
-        s.save();
+    if (changed && !s.save()) {
+        appendLog(QStringLiteral("Failed to save migrated settings: %1").arg(s.lastError()));
+        showSnack(QStringLiteral("旧版设置迁移保存失败：%1").arg(s.lastError()), 6000);
+    }
+    qs.setValue(migratedKey, true);
+    qs.sync();
 }
 
 void MainWindow::setAccentColor(const QString &hex)
@@ -3523,6 +4271,11 @@ void MainWindow::setThemeMode(int mode)
                  QColor(m_accentColor));
     QSettings().setValue(QStringLiteral("ui/themeMode"), m_themeMode);
 
+    if (m_map)
+        m_map->setAccentColor(Theme::palette().primary);
+    if (m_sheet)
+        m_sheet->setSparklineAccent(Theme::palette().primary);
+
     if (m_settingsPage)
         m_settingsPage->reload();
 
@@ -3543,6 +4296,22 @@ void MainWindow::applyTheme()
     }
     if (m_logPage)
         m_logPage->header()->refreshTheme();
+    if (m_logView && !m_logView->document()->isEmpty()) {
+        // The document stores explicit colors, so palette changes alone leave
+        // earlier entries unreadable. Preserve the reader's selection direction.
+        const int anchor = m_logView->textCursor().anchor();
+        const int position = m_logView->textCursor().position();
+        const int vertical = m_logView->verticalScrollBar()->value();
+        const int horizontal = m_logView->horizontalScrollBar()->value();
+        rebuildLogView();
+        QTextCursor cursor(m_logView->document());
+        const int end = m_logView->document()->characterCount() - 1;
+        cursor.setPosition(qMin(anchor, end));
+        cursor.setPosition(qMin(position, end), QTextCursor::KeepAnchor);
+        m_logView->setTextCursor(cursor);
+        m_logView->verticalScrollBar()->setValue(vertical);
+        m_logView->horizontalScrollBar()->setValue(horizontal);
+    }
     for (M3::SearchField *field : findChildren<M3::SearchField *>())
         field->refreshTheme();
     if (m_statusPill)
@@ -3552,12 +4321,8 @@ void MainWindow::applyTheme()
 
     if (m_startButton)
         m_startButton->refreshTheme();
-    if (m_proxyQuickButton) {
-        m_proxyQuickButton->refreshTheme();
-        refreshSystemProxyUi();
-    }
-    if (m_routingQuickControl)
-        m_routingQuickControl->update();
+    if (m_captureModeButton)
+        updateDockCaptureUi();
 
     if (m_statusDot)
         setStatusDotPhase(m_dotPhase);
@@ -3601,13 +4366,7 @@ void MainWindow::updateSheetDetail(const Profile *profile)
         protocol += QStringLiteral("（内核不支持）");
 
     const QString transport = transportName(profile->transport);
-    QString security = securityName(profile->security);
-    if (security.compare(QStringLiteral("tls"), Qt::CaseInsensitive) == 0)
-        security = QStringLiteral("TLS");
-    else if (security.compare(QStringLiteral("reality"), Qt::CaseInsensitive) == 0)
-        security = QStringLiteral("Reality");
-    else
-        security = QStringLiteral("无");
+    const QString security = normalizedSecurityLabel(profile->security);
 
     const Settings &settings = Settings::instance();
     if (m_sheet) {
@@ -3627,19 +4386,14 @@ void MainWindow::updateSheetDetail(const Profile *profile)
         const QString latency = m_insightLatency.isEmpty() ? QStringLiteral("—")
                                                            : m_insightLatency;
         m_sheet->setSummaryDetail(QStringLiteral("%1 · %2 · %3")
-                                      .arg(protocol, transport, latency));
+                                      .arg(transport, security, latency));
         m_sheet->setProtocolText(protocol);
     }
 }
 
 const Profile *MainWindow::connectionProfile() const
 {
-    if (!m_store || !m_conn)
-        return nullptr;
-    const QString id = m_conn->activeProfileId();
-    if (id.isEmpty())
-        return nullptr;
-    return m_store->find(id);
+    return m_conn && !m_conn->activeProfileId().isEmpty() ? &m_conn->activeProfile() : nullptr;
 }
 
 void MainWindow::setConnectButtonBusy(const QString &text)
@@ -3800,18 +4554,38 @@ void MainWindow::showSnack(const QString &text, int timeoutMs, const QString &ac
 
 void MainWindow::appendLog(const QString &text)
 {
-    const QString line = QStringLiteral("[%1] %2")
-                             .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), text);
+    AppLog::instance().info(text);
+}
+
+void MainWindow::onAppLogLine(const QString &line)
+{
+    if (m_logLines.size() >= m_logMaxLines) {
+        const QString removed = m_logLines.takeFirst();
+        --m_logTotalCount;
+        const int removedLevel = static_cast<int>(logLevelOf(removed));
+        if (removedLevel >= 0 && removedLevel < 3 && m_logLevelCounts[removedLevel] > 0)
+            --m_logLevelCounts[removedLevel];
+
+        const bool removedVisible = logLineMatches(removed);
+        if (removedVisible) {
+            if (m_logVisibleCount > 0)
+                --m_logVisibleCount;
+            if ((!m_logFilter.isEmpty() || m_logLevelFilter >= 0) && m_logView) {
+                QTextCursor cursor(m_logView->document());
+                if (m_logView->document()->blockCount() > 1) {
+                    cursor.movePosition(QTextCursor::Start);
+                    cursor.movePosition(QTextCursor::NextBlock, QTextCursor::KeepAnchor);
+                } else {
+                    cursor.select(QTextCursor::Document);
+                }
+                cursor.removeSelectedText();
+            }
+        }
+    }
+
     m_logLines.append(line);
-    while (m_logLines.size() > kMaxLogLines)
-        m_logLines.removeFirst();
 
     appendLogToView(line);
-
-    if (m_logCountLabel && !m_logFilter.isEmpty())
-        rebuildLogView();
-    else if (m_logCountLabel)
-        m_logCountLabel->setText(QStringLiteral("%1/%1").arg(m_logLines.size()));
 }
 
 void MainWindow::onPickCoreClicked()
@@ -3822,49 +4596,64 @@ void MainWindow::onPickCoreClicked()
         return;
 
     m_corePath = path;
-    appendLog(QStringLiteral("内核路径：%1").arg(path));
+    appendLog(QStringLiteral("Core path: %1").arg(path));
     showSnack(QStringLiteral("内核：%1").arg(path), 5000);
 }
 
 void MainWindow::onStartClicked()
 {
-    const Profile *p = currentProfile();
-
-    if (m_conn) {
-        const auto state = m_conn->state();
-        if (state == ConnectionController::State::Connecting
-            || state == ConnectionController::State::Disconnecting) {
-            showSnack(QStringLiteral("连接正在进行中，请稍候"), 3000);
-            return;
-        }
-        if (state == ConnectionController::State::Connected) {
-            if (!p) {
-                showSnack(QStringLiteral("未选择节点"), 5000);
-                return;
-            }
-            if (m_conn->activeProfileId() == p->id) {
-                showSnack(QStringLiteral("已经连接到「%1」").arg(p->name), 3000);
-                return;
-            }
-            m_pendingSwitchProfileId = p->id;
-            appendLog(QStringLiteral("切换节点：%1 → %2（先断开当前连接）")
-                          .arg(connectionProfile() ? connectionProfile()->name
-                                                   : QStringLiteral("当前节点"),
-                               p->name));
-            showSnack(QStringLiteral("正在切换到「%1」…").arg(p->name), 4000);
-            onStopClicked();
-            return;
-        }
+    if (m_conn && (m_conn->state() == ConnectionController::State::Connecting
+                   || m_conn->state() == ConnectionController::State::Disconnecting)) {
+        onStopClicked();
+        return;
     }
+    requestConnection(m_selectedProfileId);
+}
 
-    if (!p) {
-        appendLog(QStringLiteral("请先在「节点」页选择一个节点。"));
+void MainWindow::requestConnection(const QString &profileId, bool modeChanged)
+{
+    using State = ConnectionController::State;
+    if (!m_conn || !m_store || m_quitting)
+        return;
+    const Profile *target = m_store->find(profileId);
+    if (!target) {
         showSnack(QStringLiteral("未选择节点"), 5000);
         return;
     }
+    ++m_connectionRequest;
+    const auto state = m_conn->state();
+    if (state == State::Disconnected || state == State::Failed) {
+        m_pendingSwitchProfileId.clear();
+        m_modeSwitchPending = false;
+        startProfile(profileId);
+        return;
+    }
+    if (state != State::Disconnecting && !modeChanged && m_conn->activeProfileId() == profileId) {
+        if (state == State::Connected)
+            showSnack(QStringLiteral("已经连接到「%1」").arg(target->name), 3000);
+        return;
+    }
+    m_modeSwitchPending |= modeChanged;
+    m_pendingSwitchProfileId = profileId;
+    if (!modeChanged)
+        showSnack(QStringLiteral("正在切换到「%1」…").arg(target->name), 4000);
+    if (state != State::Disconnecting)
+        m_conn->disconnect();
+}
 
+void MainWindow::startProfile(const QString &profileId)
+{
+    const auto *stored = m_store->find(profileId);
+    if (!stored) {
+        showSnack(QStringLiteral("目标节点已不存在"), 4000);
+        return;
+    }
+    const Profile profile = *stored;
     Settings &settings = Settings::instance();
-    settings.load();
+    if (!settings.load()) {
+        showSnack(settings.lastError(), 6000);
+        return;
+    }
 
     QString currentCore = m_corePath.trimmed();
     if (currentCore.isEmpty())
@@ -3890,15 +4679,15 @@ void MainWindow::onStartClicked()
                 qs.setValue(QStringLiteral("core/path"), located.path);
                 qs.sync();
             }
-            appendLog(QStringLiteral("内核：%1（来源：%2）")
-                          .arg(located.path, coreSourceLabel(located.source)));
+            appendLog(QStringLiteral("Core: %1 (source: %2)")
+                          .arg(located.path, coreSourceLogLabel(located.source)));
         }
     }
 
     if (!coreUsable(currentCore)) {
         m_corePath.clear();
         appendLog(QStringLiteral(
-            "未检测到 Xray 核心，无法连接。请将 xray 放到应用目录或 bin 目录，或在设置中选择。"));
+            "No Xray core detected; cannot connect. Place xray in the application/bin directory or select it in Settings."));
         M3::Dialog::warning(
             this, QStringLiteral("内核缺失"),
             QStringLiteral(
@@ -3910,27 +4699,44 @@ void MainWindow::onStartClicked()
 
     settings.setCorePath(currentCore);
 
-    appendLog(QStringLiteral("正在连接：%1").arg(p->name));
-    if (m_statusText)
-        m_statusText->setText(QStringLiteral("连接中…"));
-    setConnectButtonBusy(QStringLiteral("连接中…"));
-    m_conn->connect(*p, settings);
+    // Section 1.7 exclusivity: for TUN/TPROXY/REDIRECT, restore the system
+    // proxy and confirm success first; otherwise abort instead of starting
+    // capture with the system proxy still active.
+    const int targetMode =
+        qBound(0, settings.captureMode(), Settings::kCaptureModeCount - 1);
+    if (isPrivilegedCaptureMode(targetMode) && m_systemProxy && m_systemProxy->active()) {
+        appendLog(QStringLiteral("Privileged capture mode selected; restoring system proxy first to avoid stacking"));
+        if (!disableSystemProxy(true)) {
+            appendLog(QStringLiteral("System proxy restore failed; connection aborted to avoid stacking"));
+            showSnack(QStringLiteral("系统代理恢复失败，已中止连接"), 7000);
+            refreshCaptureStatusUi();
+            return;
+        }
+    }
+
+    appendLog(QStringLiteral("Connecting: %1").arg(profile.name));
+    // Stop any in-flight local-origin probe before capture routes change;
+    // otherwise it could complete through the proxy and cache the exit IP as
+    // the local origin.
+    if (m_userLocation)
+        m_userLocation->cancel();
+    // Connecting is signalled synchronously. A second identical validation failure
+    // may leave the controller in Failed without another stateChanged signal.
+    m_conn->connect(profile, settings);
 }
 
 void MainWindow::onStopClicked()
 {
+    ++m_connectionRequest;
+    m_pendingSwitchProfileId.clear();
+    m_modeSwitchPending = false;
     if (!m_conn)
         return;
-
+    using State = ConnectionController::State;
     const auto state = m_conn->state();
-    if (state == ConnectionController::State::Disconnected
-        || state == ConnectionController::State::Failed) {
-        setRunningState(false);
+    if (state == State::Disconnected || state == State::Disconnecting)
         return;
-    }
-
-    appendLog(QStringLiteral("正在断开…"));
-    setConnectButtonBusy(QStringLiteral("断开中…"));
+    appendLog(QStringLiteral("Disconnecting..."));
     m_conn->disconnect();
 }
 
@@ -3950,7 +4756,7 @@ void MainWindow::onImportSubscriptionClicked()
         QString decodeErrorDetail;
         auto parsed = UriParser::parseLines(text, &decodeErrorCode, &decodeErrorDetail);
         if (!decodeErrorCode.isEmpty()) {
-            appendLog(QStringLiteral("粘贴内容无法识别 [%1]：%2")
+            appendLog(QStringLiteral("Unrecognized pasted content [%1]: %2")
                           .arg(decodeErrorCode, decodeErrorDetail));
             showSnack(QStringLiteral("无法识别粘贴的内容"), 5000);
             return;
@@ -3966,13 +4772,21 @@ void MainWindow::onImportSubscriptionClicked()
             warnings.append(n.outcome.warnings);
         warnings.removeDuplicates();
         for (const QString &warning : std::as_const(warnings)) {
-            appendLog(QStringLiteral("解析提示：%1").arg(warning));
-            AppLog::instance().warn(QStringLiteral("解析提示：%1").arg(warning));
+            appendLog(QStringLiteral("[warn] Parse notice: %1").arg(warning));
+        }
+        if (drafts.isEmpty()) {
+            appendLog(QStringLiteral("Paste import contained no valid profiles"));
+            showSnack(QStringLiteral("没有识别到可用节点"), 5000);
+            return;
         }
         m_subName = QStringLiteral("手动粘贴");
         const QString manualId = applyImportedProfiles(drafts, m_subName, QString());
+        if (manualId.isEmpty()) {
+            showSnack(QStringLiteral("节点导入失败（详见日志）"), 5000);
+            return;
+        }
         const int warningCount = warnings.size();
-        appendLog(QStringLiteral("粘贴导入：%1 个节点，跳过 %2 行，%3 条提示")
+        appendLog(QStringLiteral("Paste import: %1 profiles, skipped %2 lines, %3 notices")
                       .arg(m_store->profilesOf(manualId).size())
                       .arg(parsed.skipped.size())
                       .arg(warningCount));
@@ -3994,19 +4808,37 @@ QString MainWindow::applyImportedProfiles(const QVector<Profile> &profiles,
                                           const SubscriptionMeta *userInfo,
                                           const QString &forcedSubscriptionId)
 {
+    if (!m_store || profiles.isEmpty())
+        return QString();
+
     QString subscriptionId = ProfileStore::manualSubscriptionId();
     if (!forcedSubscriptionId.isEmpty()) {
+        const Subscription *existing = m_store->findSubscription(forcedSubscriptionId);
+        if (!existing || ProfileStore::normalizeUrl(existing->url)
+                         != ProfileStore::normalizeUrl(subscriptionUrl))
+            return {};
         subscriptionId = forcedSubscriptionId;
-        if (const Subscription *existing = m_store->findSubscription(forcedSubscriptionId)) {
-            Subscription sub = *existing;
-            sub.lastRefreshAt = QDateTime::currentDateTimeUtc();
-            sub.lastRefreshError.clear();
-            if (userInfo)
-                sub.userInfo = *userInfo;
-            m_store->upsertSubscription(sub);
+        Subscription sub = *existing;
+        sub.lastRefreshAt = QDateTime::currentDateTimeUtc();
+        sub.lastRefreshError.clear();
+        if (userInfo) {
+            if (userInfo->hasUserInfo) {
+                sub.userInfo.hasUserInfo = true;
+                sub.userInfo.upload = userInfo->upload;
+                sub.userInfo.download = userInfo->download;
+                sub.userInfo.total = userInfo->total;
+                sub.userInfo.expire = userInfo->expire;
+            }
+            if (!userInfo->title.isEmpty())
+                sub.userInfo.title = userInfo->title;
         }
+        if (!m_store->upsertSubscription(sub))
+            return {};
     } else if (!subscriptionUrl.trimmed().isEmpty()) {
+        if (m_store->subscriptionUrlInUse(subscriptionUrl))
+            return {};
         Subscription sub;
+        sub.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         sub.url = subscriptionUrl.trimmed();
         sub.name = subscriptionName.trimmed().isEmpty() ? QUrl(subscriptionUrl).host()
                                                         : subscriptionName.trimmed();
@@ -4015,7 +4847,7 @@ QString MainWindow::applyImportedProfiles(const QVector<Profile> &profiles,
         if (userInfo)
             sub.userInfo = *userInfo;
         if (!m_store->upsertSubscription(sub)) {
-            appendLog(QStringLiteral("订阅数已达上限 %1，未导入：%2")
+            appendLog(QStringLiteral("Subscription limit reached (%1); not imported: %2")
                           .arg(ProfileStore::kMaxSubscriptions)
                           .arg(Redact::subscriptionUrl(subscriptionUrl)));
             showSnack(QStringLiteral("订阅数已达上限 %1").arg(ProfileStore::kMaxSubscriptions),
@@ -4023,68 +4855,120 @@ QString MainWindow::applyImportedProfiles(const QVector<Profile> &profiles,
             return QString();
         }
 
-        const QString normalized = ProfileStore::normalizeUrl(sub.url);
-        for (const Subscription &existing : m_store->subscriptions()) {
-            if (ProfileStore::normalizeUrl(existing.url) == normalized) {
-                subscriptionId = existing.id;
-                break;
-            }
-        }
+        subscriptionId = sub.id;
     }
 
-    m_store->replaceSubscription(subscriptionId, profiles);
+    if (forcedSubscriptionId.isEmpty() && subscriptionUrl.trimmed().isEmpty()) {
+        QVector<Profile> merged = m_store->profilesOf(subscriptionId);
+        merged += profiles;
+        m_store->replaceSubscription(subscriptionId, merged);
+    } else {
+        m_store->replaceSubscription(subscriptionId, profiles);
+    }
     if (!m_store->save()) {
         showSnack(QStringLiteral("节点保存失败（详见日志）"), 5000);
+        return QString();
     }
     return subscriptionId;
 }
 
 void MainWindow::startSubscriptionFetch(const QString &url)
 {
+    const QString normalized = ProfileStore::normalizeUrl(url);
+    for (const Subscription &sub : m_store->subscriptions()) {
+        if (ProfileStore::normalizeUrl(sub.url) == normalized) {
+            startSubscriptionFetchForTarget(url, sub.id);
+            return;
+        }
+    }
+    startSubscriptionFetchForTarget(url, {});
+}
+
+void MainWindow::startSubscriptionFetchForTarget(const QString &url,
+                                                  const QString &targetSubscriptionId,
+                                                  bool batchRefresh)
+{
+    const QUrl parsed(url, QUrl::StrictMode);
+    if (!parsed.isValid() || parsed.host().isEmpty()
+        || (parsed.scheme() != QLatin1String("https") && parsed.scheme() != QLatin1String("http"))) {
+        const QString reason = QStringLiteral("订阅地址必须以 http:// 或 https:// 开头。");
+        showSnack(reason, 5000);
+        finishQueuedSubscriptionRefresh(batchRefresh, false, reason);
+        return;
+    }
     const int mode = Settings::instance().subscriptionFetchMode();
     const bool connected = m_conn
                            && m_conn->state() == ConnectionController::State::Connected;
     bool useProxy = (mode == 1 && connected);
     if (mode == 1 && !connected)
-        appendLog(QStringLiteral("订阅拉取设置为「通过当前代理」，但当前未连接，改用直连"));
-    fetchSubscription(url, useProxy, mode);
+        appendLog(QStringLiteral("Subscription fetch is set to use the active proxy, but no connection is active; using direct connection"));
+    fetchSubscription(url, useProxy, mode, targetSubscriptionId, batchRefresh);
 }
 
-void MainWindow::fetchSubscription(const QString &url, bool useProxy, int fetchMode)
+void MainWindow::fetchSubscription(const QString &url, bool useProxy, int fetchMode,
+                                   const QString &targetSubscriptionId, bool batchRefresh)
 {
-    if (!m_net)
-        m_net = new QNetworkAccessManager(this);
-
+    auto *network = new QNetworkAccessManager(this);
     if (useProxy) {
-        m_net->setProxy(QNetworkProxy(QNetworkProxy::HttpProxy, QStringLiteral("127.0.0.1"),
-                                      static_cast<quint16>(m_conn->httpPort())));
+        network->setProxy(QNetworkProxy(QNetworkProxy::HttpProxy, QStringLiteral("127.0.0.1"),
+                                        static_cast<quint16>(m_conn->httpPort())));
     } else {
-        m_net->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+        network->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
     }
 
     QNetworkRequest req{QUrl(url)};
     QString userAgent = QStringLiteral("Xraya/0.1.0");
-    if (m_store) {
-        const QString normalized = ProfileStore::normalizeUrl(url);
-        for (const Subscription &sub : m_store->subscriptions()) {
-            if (ProfileStore::normalizeUrl(sub.url) == normalized
-                && !sub.userAgent.trimmed().isEmpty()) {
-                userAgent = sub.userAgent.trimmed();
-                break;
-            }
-        }
+    const QString normalized = ProfileStore::normalizeUrl(url);
+    if (const auto *sub = m_store->findSubscription(targetSubscriptionId)) {
+        const QString custom = sub->userAgent.trimmed();
+        if (!custom.isEmpty() && custom.size() <= 512
+            && std::all_of(custom.cbegin(), custom.cend(), [](QChar ch) {
+                return ch.unicode() >= 32 && ch.unicode() < 127;
+            }))
+            userAgent = custom;
     }
+    req.setMaximumRedirectsAllowed(5);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setHeader(QNetworkRequest::UserAgentHeader, userAgent);
     req.setTransferTimeout(15000);
 
-    appendLog(useProxy
-                  ? QStringLiteral("正在通过代理拉取订阅：%1").arg(QUrl(url).host())
-                  : QStringLiteral("正在拉取订阅：%1").arg(QUrl(url).host()));
-    QNetworkReply *reply = m_net->get(req);
+    appendLog(useProxy ? QStringLiteral("Fetching subscription through proxy")
+                       : QStringLiteral("Fetching subscription"));
+    QNetworkReply *reply = network->get(req);
+    m_latestSubscriptionRequests.insert(normalized, reply);
+    connect(reply, &QNetworkReply::finished, network, &QObject::deleteLater);
     reply->setProperty("subUrl", url);
     reply->setProperty("usedProxy", useProxy);
     reply->setProperty("fetchMode", fetchMode);
+    reply->setProperty("targetSubscriptionId", targetSubscriptionId);
+    reply->setProperty("batchRefresh", batchRefresh);
+    connect(reply, &QNetworkReply::readyRead, this,
+            [reply] {
+                const qint64 received = reply->bytesAvailable();
+                constexpr qint64 kMaxSubscriptionBodyBytes = 2 * 1024 * 1024;
+                if (received > kMaxSubscriptionBodyBytes
+                    && !reply->property("subTooLarge").toBool()) {
+                    reply->setProperty("subTooLarge", true);
+                    reply->abort();
+                }
+            });
     connect(reply, &QNetworkReply::finished, this, &MainWindow::onSubscriptionFetched);
+}
+
+void MainWindow::recordSubscriptionRefreshFailure(const QString &subscriptionId,
+                                                  const QString &reason)
+{
+    if (!m_store || subscriptionId.isEmpty())
+        return;
+    const Subscription *existing = m_store->findSubscription(subscriptionId);
+    if (!existing)
+        return;
+    Subscription updated = *existing;
+    updated.lastRefreshError = reason.left(240);
+    if (m_store->upsertSubscription(updated) && !m_store->save()) {
+        appendLog(QStringLiteral("Failed to persist subscription refresh failure"));
+    }
 }
 
 void MainWindow::onSubscriptionFetched()
@@ -4097,25 +4981,67 @@ void MainWindow::onSubscriptionFetched()
     const QString url = reply->property("subUrl").toString();
     const int fetchMode = reply->property("fetchMode").toInt();
     const bool usedProxy = reply->property("usedProxy").toBool();
+    const QString targetSubscriptionId =
+        reply->property("targetSubscriptionId").toString();
+    const bool batchRefresh = reply->property("batchRefresh").toBool();
+    const bool tooLarge = reply->property("subTooLarge").toBool();
+    constexpr qint64 kMaxSubscriptionBodyBytes = 2 * 1024 * 1024;
+
+    const QString key = ProfileStore::normalizeUrl(url);
+    const bool latest = m_latestSubscriptionRequests.value(key) == reply;
+    if (latest)
+        m_latestSubscriptionRequests.remove(key);
+    const auto *target = m_store->findSubscription(targetSubscriptionId);
+    const bool matches = targetSubscriptionId.isEmpty()
+        ? !m_store->subscriptionUrlInUse(url)
+        : target && ProfileStore::normalizeUrl(target->url) == key;
+    if (!latest || !matches) {
+        appendLog(QStringLiteral("Discarded a superseded subscription response"));
+        if (latest && !target && !targetSubscriptionId.isEmpty())
+            showSnack(QStringLiteral("目标订阅已删除，已忽略本次刷新结果"), 5000);
+        finishQueuedSubscriptionRefresh(batchRefresh, false, QStringLiteral("refresh superseded"));
+        return;
+    }
+
+    auto failFetch = [&](const QString &reason) {
+        const QString detail = reason.isEmpty() ? QStringLiteral("unknown error") : reason;
+        appendLog(QStringLiteral("Subscription fetch failed%1: %2")
+                      .arg(targetSubscriptionId.isEmpty()
+                               ? QString()
+                               : QStringLiteral(" (subscription %1)").arg(targetSubscriptionId),
+                           detail));
+        recordSubscriptionRefreshFailure(targetSubscriptionId, detail);
+        showSnack(QStringLiteral("订阅拉取失败：%1").arg(detail), 5000);
+        finishQueuedSubscriptionRefresh(batchRefresh, false, detail);
+    };
+
+    if (tooLarge) {
+        failFetch(QStringLiteral("订阅内容超过 2 MiB 上限"));
+        return;
+    }
     if (reply->error() != QNetworkReply::NoError) {
         const bool connectedNow = m_conn
                                   && m_conn->state() == ConnectionController::State::Connected;
+        const QString detail = QStringLiteral("HTTP %1 (network error %2)")
+            .arg(reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt())
+            .arg(static_cast<int>(reply->error()));
         if (fetchMode == 2 && !usedProxy && connectedNow) {
-            appendLog(QStringLiteral("直连拉取失败（%1），改用当前代理重试")
-                          .arg(reply->errorString()));
-            fetchSubscription(url, true, fetchMode);
+            appendLog(QStringLiteral("Direct subscription fetch failed (%1); retrying through the active proxy")
+                          .arg(detail));
+            fetchSubscription(url, true, fetchMode, targetSubscriptionId, batchRefresh);
             return;
         }
-        appendLog(QStringLiteral("订阅拉取失败：%1").arg(reply->errorString()));
-        showSnack(QStringLiteral("订阅拉取失败"), 5000);
-        finishQueuedSubscriptionRefresh();
+        failFetch(detail);
         return;
     }
 
     const QByteArray body = reply->readAll();
+    if (body.size() > kMaxSubscriptionBodyBytes) {
+        failFetch(QStringLiteral("订阅内容超过 2 MiB 上限"));
+        return;
+    }
     if (body.isEmpty()) {
-        appendLog(QStringLiteral("订阅内容为空（服务器返回 0 字节）。"));
-        finishQueuedSubscriptionRefresh();
+        failFetch(QStringLiteral("服务器返回 0 字节"));
         return;
     }
 
@@ -4124,14 +5050,11 @@ void MainWindow::onSubscriptionFetched()
     auto parsed = UriParser::parseLines(QString::fromUtf8(body), &decodeErrorCode,
                                        &decodeErrorDetail);
     if (!decodeErrorCode.isEmpty()) {
-        appendLog(QStringLiteral("订阅内容无法识别 [%1]：%2")
-                      .arg(decodeErrorCode, decodeErrorDetail));
-        showSnack(QStringLiteral("无法识别订阅内容"), 5000);
-        finishQueuedSubscriptionRefresh();
+        failFetch(QStringLiteral("%1 %2").arg(decodeErrorCode, decodeErrorDetail));
         return;
     }
     if (parsed.decodedFromBase64) {
-        appendLog(QStringLiteral("订阅正文为 base64 形态，已解码（%1 个节点）")
+        appendLog(QStringLiteral("Subscription body was base64-encoded and decoded (%1 profiles)")
                       .arg(parsed.nodes.size()));
     }
 
@@ -4146,32 +5069,31 @@ void MainWindow::onSubscriptionFetched()
         warnings.append(n.outcome.warnings);
     warnings.removeDuplicates();
     for (const QString &warning : std::as_const(warnings)) {
-        appendLog(QStringLiteral("订阅解析提示：%1").arg(warning));
-        AppLog::instance().warn(QStringLiteral("订阅解析提示：%1").arg(warning));
+        appendLog(QStringLiteral("[warn] Subscription parse notice: %1").arg(warning));
+    }
+    if (drafts.isEmpty()) {
+        failFetch(QStringLiteral("响应中没有可识别的有效节点"));
+        return;
     }
 
-    const QString refreshTarget = m_refreshTargetSubscriptionId;
-    m_refreshTargetSubscriptionId.clear();
+    const QString refreshTarget = targetSubscriptionId;
     if (refreshTarget.isEmpty())
         m_subName = QUrl(url).host();
     else if (const Subscription *existing = m_store->findSubscription(refreshTarget))
         m_subName = existing->name;
 
     SubscriptionMeta userInfo;
-    if (parsed.meta.hasUserInfo) {
-        userInfo.hasUserInfo = parsed.meta.hasUserInfo;
-        userInfo.upload = parsed.meta.upload;
-        userInfo.download = parsed.meta.download;
-        userInfo.total = parsed.meta.total;
-        userInfo.expire = parsed.meta.expire;
-        userInfo.title = parsed.meta.title;
-        userInfo.updateIntervalHours = parsed.meta.updateIntervalHours;
-    }
+    userInfo.hasUserInfo = parsed.meta.hasUserInfo;
+    userInfo.upload = parsed.meta.upload;
+    userInfo.download = parsed.meta.download;
+    userInfo.total = parsed.meta.total;
+    userInfo.expire = parsed.meta.expire;
+    userInfo.title = parsed.meta.title;
+    userInfo.updateIntervalHours = parsed.meta.updateIntervalHours;
     const QString subscriptionId = applyImportedProfiles(
-        drafts, m_subName, url, userInfo.hasUserInfo ? &userInfo : nullptr,
-        refreshTarget);
+        drafts, m_subName, url, &userInfo, refreshTarget);
     if (subscriptionId.isEmpty()) {
-        finishQueuedSubscriptionRefresh();
+        failFetch(QStringLiteral("无法保存订阅节点"));
         return;
     }
 
@@ -4186,38 +5108,47 @@ void MainWindow::onSubscriptionFetched()
         message += QStringLiteral("，已截断至 %1 条").arg(ProfileStore::kMaxProfiles);
     if (!warnings.isEmpty())
         message += QStringLiteral("，%1 条解析提示").arg(warnings.size());
-    appendLog(message);
+    appendLog(QStringLiteral("Subscription import completed: %1 profiles (%2 unsupported), skipped %3 lines%4%5")
+                  .arg(stored.size())
+                  .arg(unsupported)
+                  .arg(parsed.skipped.size())
+                  .arg(m_store->truncated()
+                           ? QStringLiteral(", truncated to %1").arg(ProfileStore::kMaxProfiles)
+                           : QString())
+                  .arg(warnings.isEmpty()
+                           ? QString()
+                           : QStringLiteral(", %1 parse notices").arg(warnings.size())));
     showSnack(warnings.isEmpty()
                   ? QStringLiteral("已导入 %1 个节点").arg(stored.size())
                   : QStringLiteral("已导入 %1 个节点，%2 条解析提示（详见日志）")
                         .arg(stored.size())
                         .arg(warnings.size()),
               5000);
-    finishQueuedSubscriptionRefresh();
+    finishQueuedSubscriptionRefresh(batchRefresh, true);
 }
 
 void MainWindow::onStoreChanged()
 {
-    if (m_selectedProfileId.isEmpty() || !m_store)
+    if (!m_store)
         return;
-
-    if (m_store->find(m_selectedProfileId))
-        return;
-
-    const QString goneId = m_selectedProfileId;
-    m_selectedProfileId.clear();
-
-    const QString activeId = m_conn ? m_conn->activeProfileId() : QString();
-    if (activeId.isEmpty() || activeId == goneId)
-        clearConnectionInsight();
-
-    onProfileSelected(QString());
-
-    if (m_conn && m_conn->activeProfileId() == goneId) {
-        appendLog(QStringLiteral("连接中的节点已被删除，断开连接"));
-        m_conn->disconnect();
+    if (!m_pendingSwitchProfileId.isEmpty() && !m_store->find(m_pendingSwitchProfileId)) {
+        ++m_connectionRequest;
+        m_pendingSwitchProfileId.clear();
+        m_modeSwitchPending = false;
+        showSnack(QStringLiteral("目标节点已不存在"), 4000);
     }
-
+    if (!m_store->find(m_selectedProfileId))
+        m_selectedProfileId.clear();
+    if (!m_insightProfileId.isEmpty() && !m_store->find(m_insightProfileId))
+        clearConnectionInsight();
+    if (const Profile *active = connectionProfile()) {
+        if (!m_store->find(active->id) && m_conn->state() != ConnectionController::State::Disconnecting) {
+            appendLog(QStringLiteral("The active profile was deleted; disconnecting"));
+            m_conn->disconnect();
+        }
+        return;
+    }
+    refreshProfileSummary();
 }
 
 void MainWindow::startConnectionInsight(const Profile *profile)
@@ -4225,6 +5156,7 @@ void MainWindow::startConnectionInsight(const Profile *profile)
     const int gen = ++m_insightGeneration;
     m_insightRequestGeneration = gen;
     m_insightConnected = true;
+    m_insightProfileId = profile ? profile->id : QString();
 
     m_insightIp.clear();
     m_insightRegion.clear();
@@ -4232,9 +5164,6 @@ void MainWindow::startConnectionInsight(const Profile *profile)
     m_insightIsp.clear();
     m_insightLatency.clear();
     m_nodeGeo = IpGeoLookup::GeoInfo{};
-    m_hasOrigin = false;
-    m_originLonLat = QPointF();
-    m_originLabel.clear();
 
     ++m_routeGeneration;
     m_routeProbeGeneration = m_routeGeneration;
@@ -4276,7 +5205,7 @@ void MainWindow::startConnectionInsight(const Profile *profile)
         m_latency->probe(profile->server, profile->port);
 
     if (!Settings::instance().exitIpLookup()) {
-        appendLog(QStringLiteral("出口 IP 查询已关闭，跳过归属地请求"));
+        appendLog(QStringLiteral("Exit IP lookup is disabled; skipping geolocation request"));
         m_insightIp = QStringLiteral("—");
         m_insightRegion = QStringLiteral("—");
         m_insightLocation = QStringLiteral("未查询");
@@ -4286,15 +5215,29 @@ void MainWindow::startConnectionInsight(const Profile *profile)
     }
 
     const Settings &settings = Settings::instance();
+    const int localSocksPort =
+        (m_conn && m_conn->socksPort() > 0) ? m_conn->socksPort() : settings.socksPort();
+    if (m_geo) {
+        m_geo->setSocksProxy(QStringLiteral("127.0.0.1"),
+                             static_cast<quint16>(localSocksPort));
+    }
     switch (settings.geoMode()) {
     case Settings::GeoMode::Online:
         if (settings.geoQueryConsented()) {
             if (m_geo)
-                m_geo->lookup(profile->server);
-            if (m_userLocation)
+                m_geo->lookupExit();
+            if (settings.captureMode() == Settings::kCaptureModeLocalOnly
+                && m_userLocation && !m_userLocation->isBusy()) {
                 m_userLocation->query();
+            }
         } else {
-            appendLog(QStringLiteral("在线定位未获授权，本次使用名称启发式"));
+            appendLog(QStringLiteral("Online geolocation is not authorized; skipping exit IP lookup"));
+            m_insightIp = QStringLiteral("—");
+            m_insightRegion = QStringLiteral("—");
+            m_insightLocation = QStringLiteral("未授权");
+            m_insightIsp = QStringLiteral("—");
+            refreshIpPresentation();
+            updateMapInsight();
         }
         break;
     case Settings::GeoMode::Offline: {
@@ -4314,20 +5257,27 @@ void MainWindow::startConnectionInsight(const Profile *profile)
                     loaded = m_offlineGeo->loadGeoipDat(datPath, &geoError);
             }
             if (!loaded)
-                appendLog(QStringLiteral("离线 GeoIP 库不可用（%1），回退名称启发式")
+                appendLog(QStringLiteral("Offline GeoIP database unavailable (%1)")
                               .arg(geoError.isEmpty()
-                                       ? QStringLiteral("未找到 CSV 或 geoip.dat")
+                                       ? QStringLiteral("CSV or geoip.dat not found")
                                        : geoError));
         }
-        if (!loaded)
+        if (!loaded) {
+            m_insightIp = QStringLiteral("—");
+            m_insightRegion = QStringLiteral("—");
+            m_insightLocation = QStringLiteral("未知");
+            m_insightIsp = QStringLiteral("—");
+            refreshIpPresentation();
+            updateMapInsight();
             break;
+        }
 
         const int gen = m_insightRequestGeneration;
         QHostInfo::lookupHost(profile->server, this, [this, gen](const QHostInfo &info) {
             if (!m_insightConnected || m_insightRequestGeneration != gen)
                 return;
             if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
-                appendLog(QStringLiteral("离线定位失败：无法解析节点域名"));
+                appendLog(QStringLiteral("Offline geolocation failed: could not resolve the node hostname"));
                 return;
             }
             QHostAddress address = info.addresses().first();
@@ -4344,22 +5294,19 @@ void MainWindow::startConnectionInsight(const Profile *profile)
                 m_insightRegion = result.regionCode;
                 m_insightLocation = result.countryName;
                 m_insightIsp = QStringLiteral("离线库");
-                appendLog(QStringLiteral("节点 IP：%1（离线库：%2 %3）")
+                appendLog(QStringLiteral("Node IP: %1 (offline database: %2 %3)")
                               .arg(m_insightIp, result.regionCode, result.countryName));
             } else {
                 m_insightRegion = QStringLiteral("—");
                 m_insightLocation = QStringLiteral("未知");
                 m_insightIsp = QStringLiteral("—");
-                appendLog(QStringLiteral("节点 IP：%1（离线库无此地址）").arg(m_insightIp));
+                appendLog(QStringLiteral("Node IP: %1 (address not in the offline database)").arg(m_insightIp));
             }
             refreshIpPresentation();
             updateMapInsight();
         });
         break;
     }
-    case Settings::GeoMode::Heuristic:
-        appendLog(QStringLiteral("定位方式：名称启发式（不发起网络请求）"));
-        break;
     }
 }
 
@@ -4368,13 +5315,12 @@ void MainWindow::clearConnectionInsight()
     ++m_insightGeneration;
     m_insightRequestGeneration = 0;
     m_insightConnected = false;
+    m_insightProfileId.clear();
 
     if (m_geo)
         m_geo->cancel();
     if (m_latency)
         m_latency->cancel();
-    if (m_userLocation)
-        m_userLocation->cancel();
 
     m_insightIp.clear();
     m_insightRegion.clear();
@@ -4382,9 +5328,6 @@ void MainWindow::clearConnectionInsight()
     m_insightIsp.clear();
     m_insightLatency.clear();
     m_nodeGeo = IpGeoLookup::GeoInfo{};
-    m_hasOrigin = false;
-    m_originLonLat = QPointF();
-    m_originLabel.clear();
 
     ++m_routeGeneration;
     m_routeProbeGeneration = m_routeGeneration;
@@ -4415,28 +5358,32 @@ void MainWindow::clearConnectionInsight()
         m_map->setRouteHops({});
         m_map->setShowHopRoute(false);
         m_map->clearRoute();
+        m_map->clearMarker();
         m_map->setMarkerActive(false);
     }
-
-    if (const Profile *selected = currentProfile()) {
-        QPointF destination;
-        QString label;
-        if (guessLocation(selected->name, &destination, &label)) {
-            const QPointF origin = (m_hasOrigin && validGeoPoint(m_originLonLat.x(),
-                                                                m_originLonLat.y()))
-                                       ? m_originLonLat
-                                       : QPointF(121.47, 31.23);
-            if (m_map) {
-                m_map->setMarker(destination, label);
-                m_map->setMarkerActive(false);
-                m_map->setRouteEndpoints(origin, QStringLiteral("本地"), destination, label);
-                m_map->setRoutePreview(true);
-            }
-        }
-    }
+    if (m_pane)
+        m_pane->setExitSummary(QStringLiteral("本地直连"));
 
     updateSheetRuntime();
     updateSheetDetail(currentProfile());
+}
+
+void MainWindow::requestLocalOrigin()
+{
+    if (m_conn) {
+        const auto state = m_conn->state();
+        if (state != ConnectionController::State::Disconnected
+            && state != ConnectionController::State::Failed) {
+            return;
+        }
+    }
+    const Settings &s = Settings::instance();
+    if (!s.exitIpLookup() || s.geoMode() != Settings::GeoMode::Online
+        || !s.geoQueryConsented()) {
+        return;
+    }
+    if (m_userLocation && !m_userLocation->isBusy())
+        m_userLocation->query();
 }
 
 void MainWindow::refreshIpPresentation()
@@ -4474,7 +5421,7 @@ void MainWindow::refreshIpPresentation()
     updateSheetDetail(currentProfile());
     updateSheetRuntime();
     if (m_pane) {
-        m_pane->setExitSummary(QStringLiteral("出口: %1%2")
+        m_pane->setExitSummary(QStringLiteral("出口：%1%2")
                                    .arg(ip)
                                    .arg(region.isEmpty() || region == QStringLiteral("—")
                                             ? QString()
@@ -4492,7 +5439,7 @@ void MainWindow::reprobeExitIp()
     const bool connected = m_conn
                            && m_conn->state() == ConnectionController::State::Connected;
     if (connected && connectionProfile()) {
-        appendLog(QStringLiteral("手动重新探测出口 IP…"));
+        appendLog(QStringLiteral("Manually re-probing the exit IP..."));
         startConnectionInsight(connectionProfile());
     } else {
         showSnack(QStringLiteral("未连接，当前为本地直连"), 3000);
@@ -4504,10 +5451,6 @@ void MainWindow::updateMapInsight()
     if (!m_insightConnected || !m_map)
         return;
 
-    const Profile *p = connectionProfile();
-    if (!p)
-        p = currentProfile();
-
     QPointF destination;
     QString destinationLabel;
     bool destinationValid = false;
@@ -4517,14 +5460,6 @@ void MainWindow::updateMapInsight()
         destinationLabel = joinNonEmpty({m_nodeGeo.city, m_nodeGeo.region, m_nodeGeo.country});
         destinationCode = m_nodeGeo.countryCode;
         destinationValid = true;
-    } else if (p != nullptr) {
-        QPointF lonLat;
-        QString label;
-        if (guessLocation(p->name, &lonLat, &label, &destinationCode)) {
-            destination = lonLat;
-            destinationLabel = label;
-            destinationValid = true;
-        }
     }
     const QString markerFlag = countryFlag(destinationCode);
     if (!markerFlag.isEmpty())
@@ -4594,9 +5529,17 @@ void MainWindow::startRouteTest()
     }
     refreshIpPresentation();
 
-    appendLog(QStringLiteral("开始线路测试：%1").arg(p->server));
-    if (m_routeProbe)
-        m_routeProbe->start(p->server);
+    appendLog(QStringLiteral("Starting route test: %1").arg(p->server));
+    const Settings &settings = Settings::instance();
+    const int localSocksPort =
+        (m_conn && m_conn->socksPort() > 0) ? m_conn->socksPort() : settings.socksPort();
+    if (m_hopGeo) {
+        m_hopGeo->setSocksProxy(QStringLiteral("127.0.0.1"),
+                                static_cast<quint16>(localSocksPort));
+    }
+    if (m_routeProbe) {
+        m_routeProbe->start(p->server, RouteProbe::defaultRouteInterface());
+    }
 }
 
 void MainWindow::resolveNextHopGeo()
@@ -4607,6 +5550,11 @@ void MainWindow::resolveNextHopGeo()
     while (m_hopGeoIndex < m_hopDisplays.size()) {
         const HopDisplay &hop = m_hopDisplays.at(m_hopGeoIndex);
         if (hop.hasReply && !hop.address.isEmpty()) {
+            if (isPrivateOrReservedAddress(hop.address)) {
+                m_hopDisplays[m_hopGeoIndex].location = QStringLiteral("本地网络");
+                ++m_hopGeoIndex;
+                continue;
+            }
             m_hopGeoGeneration = m_routeGeneration;
             m_hopGeo->lookup(hop.address);
             return;
@@ -4699,30 +5647,15 @@ void MainWindow::onProfileSelected(const QString &profileId)
 {
     m_selectedProfileId = profileId;
 
-    const bool connectedNow = m_connected && m_conn
-                              && m_conn->state() == ConnectionController::State::Connected;
-    const QString activeId = m_conn ? m_conn->activeProfileId() : QString();
-    const bool switchedWhileConnected = connectedNow && !activeId.isEmpty()
-                                        && profileId != activeId;
-    if (switchedWhileConnected) {
-        clearConnectionInsight();
-        if (m_sheet) {
-            const QString tip = QStringLiteral("节点已切换，重新连接后更新线路");
-            m_sheet->setIpBarData(QStringLiteral("—"), QStringLiteral("—"), tip,
-                                  QStringLiteral("—"));
-            m_sheet->setIpDetailData(QStringLiteral("—"), tip, QStringLiteral("—"),
-                                     QStringLiteral("—"), QStringLiteral("—"));
-        }
+    if (connectionProfile()) {
+        syncQuickSwitchSelection();
+        return;
     }
+    refreshProfileSummary();
+}
 
-    {
-        Settings &s = Settings::instance();
-        if (s.lastProfileId() != profileId) {
-            s.setLastProfileId(profileId);
-            s.save();
-        }
-    }
-
+void MainWindow::refreshProfileSummary()
+{
     const Profile *p = currentProfile();
     if (!p) {
         if (m_sheet) {
@@ -4732,7 +5665,16 @@ void MainWindow::onProfileSelected(const QString &profileId)
             m_sheet->setSummaryRegion(QString());
         }
         updateSheetDetail(nullptr);
-        m_map->clearMarker();
+        if (m_map) {
+            m_map->clearRoute();
+            m_map->setRouteHops({});
+            m_map->setShowHopRoute(false);
+            m_map->clearMarker();
+        }
+        if (m_sheet) {
+            m_sheet->setShowHopRoute(false);
+            m_sheet->clearRouteHops();
+        }
         syncQuickSwitchSelection();
         return;
     }
@@ -4740,55 +5682,39 @@ void MainWindow::onProfileSelected(const QString &profileId)
     m_sheet->setSummaryText(p->name);
     m_sheet->setProtocolText(protocolDisplayName(p->protocol));
     {
-        QString detail = QStringLiteral("%1 · %2/%3")
-                             .arg(protocolDisplayName(p->protocol))
-                             .arg(p->port)
-                             .arg(transportName(p->transport));
         QString latency;
         if (m_connected && m_conn && m_conn->activeProfileId() == p->id)
             latency = m_insightLatency;
-        else if (p->latencyMs.isValid() && p->latencyMs.toInt() > 0)
+        else if (p->latencyMs.isValid() && p->latencyMs.toInt() >= 0)
             latency = QStringLiteral("%1 ms").arg(p->latencyMs.toInt());
-        if (!latency.isEmpty() && latency != QStringLiteral("—"))
-            detail += QStringLiteral(" · %1").arg(latency);
-        m_sheet->setSummaryDetail(detail);
+        if (latency.isEmpty() || latency == QStringLiteral("—"))
+            latency = QStringLiteral("—");
+        m_sheet->setSummaryDetail(QStringLiteral("%1 · %2 · %3")
+                                      .arg(transportName(p->transport),
+                                           normalizedSecurityLabel(p->security), latency));
     }
     updateSheetDetail(p);
 
-    QPointF lonLat;
-    QString label;
-    QString regionCode;
-    const bool located = guessLocation(p->name, &lonLat, &label, &regionCode);
+    // Geolocation comes only from the real exit IP or the offline GeoIP
+    // database; node names are never used to guess a location.
+    m_sheet->setSummaryText(p->name);
+    const bool sameConnectedProfile =
+        m_connected && m_conn && m_conn->activeProfileId() == p->id && m_nodeGeo.ok;
+    m_sheet->setSummaryRegion(sameConnectedProfile ? m_nodeGeo.countryCode : QString());
 
-    // The summary always reflects the selected node, even when its name
-    // carries no recognizable region: the flag falls back to the globe badge.
-    QString displayName = p->name;
-    if (located) {
-        const QString flag = countryFlag(regionCode);
-        if (!flag.isEmpty() && displayName.startsWith(flag)) {
-            displayName = displayName.mid(flag.size()).trimmed();
-            if (displayName.isEmpty())
-                displayName = p->name;
-        }
-    }
-    m_sheet->setSummaryText(displayName);
-    m_sheet->setSummaryRegion(located ? regionCode : QString());
-
-    if (located) {
-        m_map->setMarker(lonLat, label);
-        m_map->centerOn(lonLat.x(), lonLat.y());
-        m_map->setMarkerActive(m_connected && !switchedWhileConnected);
-
-        if (!m_connected || switchedWhileConnected) {
-            const QPointF origin =
-                (m_hasOrigin && validGeoPoint(m_originLonLat.x(), m_originLonLat.y()))
-                    ? m_originLonLat
-                    : QPointF(121.47, 31.23);
-            m_map->setRouteEndpoints(origin, QStringLiteral("本地"), lonLat, label);
-            m_map->setRoutePreview(true);
-        }
+    if (sameConnectedProfile) {
+        updateMapInsight();
     } else {
-        m_map->clearMarker();
+        if (m_map) {
+            m_map->clearRoute();
+            m_map->setRouteHops({});
+            m_map->setShowHopRoute(false);
+            m_map->clearMarker();
+        }
+        if (m_sheet) {
+            m_sheet->setShowHopRoute(false);
+            m_sheet->clearRouteHops();
+        }
     }
 
     syncQuickSwitchSelection();
@@ -4796,29 +5722,47 @@ void MainWindow::onProfileSelected(const QString &profileId)
 
 void MainWindow::refreshSubscriptionById(const QString &subscriptionId)
 {
-    if (!m_store)
+    refreshSubscriptionByIdInternal(subscriptionId, false);
+}
+
+void MainWindow::refreshSubscriptionByIdInternal(const QString &subscriptionId, bool batchRefresh)
+{
+    if (!m_store) {
+        finishQueuedSubscriptionRefresh(batchRefresh, false,
+                                        QStringLiteral("profile store unavailable"));
         return;
+    }
+    if (!batchRefresh && m_subscriptionRefreshActive) {
+        appendLog(QStringLiteral("Subscription update already in progress"));
+        showSnack(QStringLiteral("订阅更新已在进行中"), 3000);
+        return;
+    }
     const Subscription *sub = m_store->findSubscription(subscriptionId);
     if (!sub) {
-        appendLog(QStringLiteral("这一组没有订阅地址，无法刷新（手动添加的节点只能删掉重加）"));
+        const QString reason =
+            QStringLiteral("This group has no subscription URL and cannot be refreshed; "
+                           "manually added profiles must be removed and re-added");
+        appendLog(reason);
         showSnack(QStringLiteral("这一组没有订阅地址，无法刷新"), 5000);
-        finishQueuedSubscriptionRefresh();
+        finishQueuedSubscriptionRefresh(batchRefresh, false, reason);
         return;
     }
     if (sub->url.trimmed().isEmpty()) {
-        appendLog(QStringLiteral("订阅「%1」没有保存地址，跳过").arg(sub->name));
-        finishQueuedSubscriptionRefresh();
+        const QString reason = QStringLiteral("Subscription \"%1\" has no saved URL; skipping")
+                                   .arg(sub->name);
+        appendLog(reason);
+        recordSubscriptionRefreshFailure(subscriptionId, reason);
+        finishQueuedSubscriptionRefresh(batchRefresh, false, reason);
         return;
     }
 
     const QString url = sub->url;
     const QString name = sub->name;
 
-    m_refreshTargetSubscriptionId = subscriptionId;
     m_subName = name;
-    appendLog(QStringLiteral("刷新订阅「%1」：%2")
+    appendLog(QStringLiteral("Refreshing subscription \"%1\": %2")
                   .arg(name, Redact::subscriptionUrl(url)));
-    startSubscriptionFetch(url);
+    startSubscriptionFetchForTarget(url, subscriptionId, batchRefresh);
 }
 
 void MainWindow::refreshAllSubscriptions()
@@ -4840,7 +5784,10 @@ void MainWindow::refreshAllSubscriptions()
     }
     m_subscriptionRefreshQueue = ids;
     m_subscriptionRefreshActive = true;
-    appendLog(QStringLiteral("开始更新全部订阅（%1 个）").arg(ids.size()));
+    m_subscriptionRefreshSuccess = 0;
+    m_subscriptionRefreshFailed = 0;
+    m_subscriptionRefreshLastError.clear();
+    appendLog(QStringLiteral("Starting update of all subscriptions (%1)").arg(ids.size()));
     startNextQueuedSubscriptionRefresh();
 }
 
@@ -4850,21 +5797,48 @@ void MainWindow::startNextQueuedSubscriptionRefresh()
         return;
     if (m_subscriptionRefreshQueue.isEmpty()) {
         m_subscriptionRefreshActive = false;
-        appendLog(QStringLiteral("全部订阅更新完成"));
-        showSnack(QStringLiteral("全部订阅更新完成"), 4000);
+        const int total = m_subscriptionRefreshSuccess + m_subscriptionRefreshFailed;
+        if (m_subscriptionRefreshFailed == 0) {
+            appendLog(QStringLiteral("All subscriptions updated (%1 succeeded)").arg(total));
+            showSnack(QStringLiteral("全部订阅更新完成（%1 个）").arg(total), 4000);
+        } else {
+            appendLog(QStringLiteral("Subscription update finished: %1 succeeded, %2 failed%3")
+                          .arg(m_subscriptionRefreshSuccess)
+                          .arg(m_subscriptionRefreshFailed)
+                          .arg(m_subscriptionRefreshLastError.isEmpty()
+                                   ? QString()
+                                   : QStringLiteral(" (last error: %1)")
+                                         .arg(m_subscriptionRefreshLastError)));
+            showSnack(QStringLiteral("订阅更新完成：成功 %1，失败 %2（详见日志）")
+                          .arg(m_subscriptionRefreshSuccess)
+                          .arg(m_subscriptionRefreshFailed),
+                      6000);
+        }
         return;
     }
     const QString id = m_subscriptionRefreshQueue.takeFirst();
     if (!m_store || !m_store->findSubscription(id)) {
+        ++m_subscriptionRefreshFailed;
+        m_subscriptionRefreshLastError = QStringLiteral("subscription was removed");
         QTimer::singleShot(0, this, &MainWindow::startNextQueuedSubscriptionRefresh);
         return;
     }
-    refreshSubscriptionById(id);
+    refreshSubscriptionByIdInternal(id, true);
 }
 
-void MainWindow::finishQueuedSubscriptionRefresh()
+void MainWindow::finishQueuedSubscriptionRefresh(bool batchRefresh, bool ok,
+                                                 const QString &error)
 {
-    if (!m_subscriptionRefreshActive)
+    if (batchRefresh) {
+        if (ok) {
+            ++m_subscriptionRefreshSuccess;
+        } else {
+            ++m_subscriptionRefreshFailed;
+            if (!error.isEmpty())
+                m_subscriptionRefreshLastError = error;
+        }
+    }
+    if (!batchRefresh || !m_subscriptionRefreshActive)
         return;
     QTimer::singleShot(0, this, &MainWindow::startNextQueuedSubscriptionRefresh);
 }
@@ -4876,7 +5850,8 @@ void MainWindow::checkSubscriptionAutoRefresh(bool startup)
     const QDateTime now = QDateTime::currentDateTimeUtc();
     QStringList due;
     for (const Subscription &sub : m_store->subscriptions()) {
-        if (!sub.enabled || sub.url.trimmed().isEmpty())
+        if (!sub.enabled || sub.url.trimmed().isEmpty()
+            || m_latestSubscriptionRequests.contains(ProfileStore::normalizeUrl(sub.url)))
             continue;
         const int hours = sub.userInfo.updateIntervalHours;
         if (hours == -1) {
@@ -4895,7 +5870,10 @@ void MainWindow::checkSubscriptionAutoRefresh(bool startup)
         return;
     m_subscriptionRefreshQueue = due;
     m_subscriptionRefreshActive = true;
-    appendLog(QStringLiteral("自动更新订阅（%1 个到期）").arg(due.size()));
+    m_subscriptionRefreshSuccess = 0;
+    m_subscriptionRefreshFailed = 0;
+    m_subscriptionRefreshLastError.clear();
+    appendLog(QStringLiteral("Auto-updating subscriptions (%1 due)").arg(due.size()));
     startNextQueuedSubscriptionRefresh();
 }
 
@@ -4904,12 +5882,9 @@ const Profile *MainWindow::currentProfile() const
     if (!m_store)
         return nullptr;
 
-    if (!m_selectedProfileId.isEmpty()) {
-        if (const Profile *p = m_store->find(m_selectedProfileId))
-            return p;
-        m_selectedProfileId.clear();
-    }
-    return nullptr;
+    if (const auto *active = connectionProfile())
+        return active;
+    return m_store->find(m_selectedProfileId);
 }
 
 void MainWindow::onConnectionStateChanged(int state)
@@ -4925,8 +5900,16 @@ void MainWindow::onConnectionStateChanged(int state)
         m_sessionUpBytes = 0;
         m_sessionTrafficKnown = false;
         updateSessionLabels();
-        setConnectButtonBusy(QStringLiteral("连接中…"));
+        if (m_startButton) {
+            m_startButton->setEnabled(true);
+            m_startButton->setText(QStringLiteral("取消连接"));
+            m_startButton->setLoading(true);
+            m_startButton->setToolTip(QStringLiteral("点击取消连接"));
+        }
+        if (m_nav)
+            m_nav->setStatusText(QStringLiteral("连接中…"));
         clearConnectionInsight();
+        refreshProfileSummary();
         setStatusDotPhase(DotPhase::Pending);
         setStatusPulse(true);
         if (m_statusDot)
@@ -4935,8 +5918,20 @@ void MainWindow::onConnectionStateChanged(int state)
     case S::Connected: {
         setRunningState(true);
         m_statusText->setText(QStringLiteral("已连接"));
-        appendLog(QStringLiteral("已连接（本地代理 127.0.0.1:%1 / :%2）")
+        appendLog(QStringLiteral("Connected (local proxy 127.0.0.1:%1 / :%2)")
                       .arg(m_conn->socksPort()).arg(m_conn->httpPort()));
+        if (const auto *active = connectionProfile()) {
+            auto &settings = Settings::instance();
+            if (settings.lastProfileId() != active->id) {
+                const QString previous = settings.lastProfileId();
+                settings.setLastProfileId(active->id);
+                if (!settings.save()) {
+                    settings.setLastProfileId(previous);
+                    showSnack(settings.lastError(), 6000);
+                }
+            }
+            refreshProfileSummary();
+        }
         const Profile *p = connectionProfile();
         if (!p)
             p = currentProfile();
@@ -4944,16 +5939,23 @@ void MainWindow::onConnectionStateChanged(int state)
         setStatusPulse(false);
         resetSessionStats();
         startSessionTimer();
-        if (Settings::instance().systemProxyAuto() && m_systemProxy
-            && !m_systemProxy->active()) {
-            appendLog(QStringLiteral("已按设置自动启用系统代理"));
-            enableSystemProxy();
+        const int connectedCaptureMode = m_conn
+            ? qBound(0, m_conn->captureMode(), Settings::kCaptureModeCount - 1)
+            : qBound(0, Settings::instance().captureMode(),
+                     Settings::kCaptureModeCount - 1);
+        if (isPrivilegedCaptureMode(connectedCaptureMode) && m_systemProxy
+            && m_systemProxy->active()) {
+            appendLog(QStringLiteral("Transparent capture is active; restoring system proxy settings immediately to avoid stacking"));
+            disableSystemProxy(false);
         }
+        refreshCaptureStatusUi();
         break;
     }
     case S::Disconnecting:
         m_statusText->setText(QStringLiteral("断开中…"));
         setConnectButtonBusy(QStringLiteral("断开中…"));
+        if (m_nav)
+            m_nav->setStatusText(QStringLiteral("断开中…"));
         if (m_sessionTimer)
             m_sessionTimer->stop();
         updateSessionLabels();
@@ -4970,21 +5972,20 @@ void MainWindow::onConnectionStateChanged(int state)
         if (m_sessionTimer)
             m_sessionTimer->stop();
         updateSessionLabels();
-        disableSystemProxy(true);
+        disableSystemProxy(false);
         clearConnectionInsight();
+        refreshProfileSummary();
         if (!m_pendingSwitchProfileId.isEmpty()) {
-            const QString target = m_pendingSwitchProfileId;
-            m_pendingSwitchProfileId.clear();
-            if (m_store && m_store->find(target)) {
-                if (m_profilesPage)
-                    m_profilesPage->selectProfile(target);
-                onProfileSelected(target);
-                appendLog(QStringLiteral("当前连接已断开，开始连接目标节点…"));
-                QTimer::singleShot(0, this, &MainWindow::onStartClicked);
-            } else {
-                appendLog(QStringLiteral("目标节点已不存在，取消切换"));
-                showSnack(QStringLiteral("目标节点已不存在"), 4000);
-            }
+            QTimer::singleShot(0, this, [this, request = m_connectionRequest] {
+                if (m_quitting || request != m_connectionRequest
+                    || m_conn->state() != ConnectionController::State::Disconnected)
+                    return;
+                const QString target = std::exchange(m_pendingSwitchProfileId, {});
+                m_modeSwitchPending = false;
+                startProfile(target);
+            });
+        } else {
+            requestLocalOrigin();
         }
         break;
     case S::Failed:
@@ -4993,16 +5994,22 @@ void MainWindow::onConnectionStateChanged(int state)
         if (m_sessionTimer)
             m_sessionTimer->stop();
         updateSessionLabels();
-        disableSystemProxy(true);
-        if (!m_pendingSwitchProfileId.isEmpty()) {
-            m_pendingSwitchProfileId.clear();
-            appendLog(QStringLiteral("切换目标节点连接失败"));
+        disableSystemProxy(false);
+        ++m_connectionRequest;
+        m_pendingSwitchProfileId.clear();
+        if (std::exchange(m_modeSwitchPending, false)) {
+            appendLog(QStringLiteral("Rollback failed; automatic mode switch cancelled"));
+            showSnack(QStringLiteral("旧接管回滚失败，未切换到新模式"), 7000);
         }
         setStatusDotPhase(DotPhase::Failed);
         setStatusPulse(false);
+        if (m_nav)
+            m_nav->setStatusText(QStringLiteral("连接失败"));
         if (m_statusDot)
             m_statusDot->setToolTip(QStringLiteral("连接失败"));
         clearConnectionInsight();
+        refreshProfileSummary();
+        requestLocalOrigin();
         break;
     }
     rebuildTrayMenus();
@@ -5011,62 +6018,45 @@ void MainWindow::onConnectionStateChanged(int state)
 
 void MainWindow::onConnectionLog(const QString &line)
 {
-    appendLog(line);
+    const QString lower = line.toLower();
+    if (line.contains(QStringLiteral("[ERROR]")) || lower.contains(QStringLiteral("error"))
+        || lower.contains(QStringLiteral("failed"))) {
+        AppLog::instance().error(line);
+    } else if (line.contains(QStringLiteral("[WARN")) || lower.contains(QStringLiteral("warn"))) {
+        AppLog::instance().warn(line);
+    } else {
+        AppLog::instance().info(line);
+    }
 }
 
 void MainWindow::onConnectionError(const QString &message, const QString &code)
 {
-    appendLog(QStringLiteral("[%1] %2").arg(code, message));
-    showSnack(message, 8000);
-}
-
-bool MainWindow::guessLocation(const QString &name, QPointF *lonLat, QString *label,
-                               QString *regionCode)
-{
-    struct Entry {
-        const char *key;
-        double lon;
-        double lat;
-        const char *city;
-        const char *code;
-    };
-    static const Entry kTable[] = {
-        {"东京", 139.69, 35.68, "Tokyo", "JP"},       {"tokyo", 139.69, 35.68, "Tokyo", "JP"},
-        {"日本", 139.69, 35.68, "Tokyo", "JP"},       {"japan", 139.69, 35.68, "Japan", "JP"},
-        {"大阪", 135.50, 34.69, "Osaka", "JP"},       {"osaka", 135.50, 34.69, "Osaka", "JP"},
-        {"香港", 114.17, 22.32, "Hong Kong", "HK"},   {"hong", 114.17, 22.32, "Hong Kong", "HK"},
-        {"台湾", 121.56, 25.03, "Taipei", "TW"},      {"台北", 121.56, 25.03, "Taipei", "TW"},
-        {"taiwan", 121.56, 25.03, "Taipei", "TW"},    {"taipei", 121.56, 25.03, "Taipei", "TW"},
-        {"新加坡", 103.82, 1.35, "Singapore", "SG"},  {"singapore", 103.82, 1.35, "Singapore", "SG"},
-        {"韩国", 126.98, 37.57, "Seoul", "KR"},       {"首尔", 126.98, 37.57, "Seoul", "KR"},
-        {"korea", 126.98, 37.57, "Seoul", "KR"},      {"seoul", 126.98, 37.57, "Seoul", "KR"},
-        {"美国", -118.24, 34.05, "Los Angeles", "US"},{"洛杉矶", -118.24, 34.05, "Los Angeles", "US"},
-        {"los angeles", -118.24, 34.05, "Los Angeles", "US"},
-        {"纽约", -74.01, 40.71, "New York", "US"},    {"new york", -74.01, 40.71, "New York", "US"},
-        {"西雅图", -122.33, 47.61, "Seattle", "US"},  {"seattle", -122.33, 47.61, "Seattle", "US"},
-        {"硅谷", -122.03, 37.35, "San Jose", "US"},   {"san jose", -122.03, 37.35, "San Jose", "US"},
-        {"英国", -0.13, 51.51, "London", "GB"},       {"伦敦", -0.13, 51.51, "London", "GB"},
-        {"london", -0.13, 51.51, "London", "GB"},
-        {"德国", 8.68, 50.11, "Frankfurt", "DE"},     {"法兰克福", 8.68, 50.11, "Frankfurt", "DE"},
-        {"frankfurt", 8.68, 50.11, "Frankfurt", "DE"},
-        {"荷兰", 4.90, 52.37, "Amsterdam", "NL"},     {"阿姆斯特丹", 4.90, 52.37, "Amsterdam", "NL"},
-        {"俄罗斯", 37.62, 55.76, "Moscow", "RU"},     {"莫斯科", 37.62, 55.76, "Moscow", "RU"},
-        {"澳大利亚", 151.21, -33.87, "Sydney", "AU"}, {"悉尼", 151.21, -33.87, "Sydney", "AU"},
-        {"sydney", 151.21, -33.87, "Sydney", "AU"},
-        {"法国", 2.35, 48.86, "Paris", "FR"},         {"巴黎", 2.35, 48.86, "Paris", "FR"},
-        {"土耳其", 28.98, 41.01, "Istanbul", "TR"},   {"istanbul", 28.98, 41.01, "Istanbul", "TR"},
-        {"印度", 72.88, 19.08, "Mumbai", "IN"},       {"mumbai", 72.88, 19.08, "Mumbai", "IN"},
-    };
-
-    const QString lower = name.toLower();
-    for (const Entry &e : kTable) {
-        if (lower.contains(QString::fromUtf8(e.key))) {
-            *lonLat = QPointF(e.lon, e.lat);
-            *label = QString::fromUtf8(e.city);
-            if (regionCode != nullptr)
-                *regionCode = QString::fromLatin1(e.code);
-            return true;
-        }
+    const QString detail = message.trimmed().isEmpty() ? code : message.trimmed();
+    if (code == QLatin1String("XE-CAPTURE-ROLLBACK-064")) {
+        appendLog(QStringLiteral(
+            "Capture rollback failed; dirty state may remain. Offering residual cleanup action"));
+        showSnack(
+            QStringLiteral("接管规则回滚失败，可能有残留规则。请点击「清理残留」重试；"
+                           "若仍失败，请检查 xraya-captured.service 与 nft/ip rule 残留。"),
+            15000, QStringLiteral("清理残留"), [this] {
+                appendLog(QStringLiteral("Retrying residual capture cleanup from user action"));
+                if (m_conn)
+                    m_conn->cleanupCaptureResidualAsync();
+            });
+        return;
     }
-    return false;
+    if (code == QLatin1String("XE-CAPTURE-HELPER-061")) {
+        showSnack(QStringLiteral("接管助手不可用：%1。请确认 xraya-captured.socket 已启用，"
+                                 "必要时重新安装或重启接管服务。")
+                      .arg(detail),
+                  10000);
+        return;
+    }
+    if (code == QLatin1String("XE-CAPTURE-APPLY-063")) {
+        showSnack(QStringLiteral("应用接管规则失败：%1（请检查 nft/iptables 与内核模块状态）")
+                      .arg(detail),
+                  10000);
+        return;
+    }
+    showSnack(detail, 10000);
 }

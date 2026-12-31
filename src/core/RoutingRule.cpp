@@ -4,12 +4,12 @@
 #include "Paths.h"
 
 #include <QAbstractSocket>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonArray>
-#include <QJsonDocument>
+#include <QSet>
 #include <QUuid>
 
-#include <algorithm>
 #include <utility>
 
 namespace {
@@ -51,6 +51,33 @@ bool ipValueValid(const QString &value)
         return ok && prefix >= 0 && prefix <= maxPrefix;
     }
     return !QHostAddress(value).isNull();
+}
+
+QJsonObject rulesToJson(const QVector<RoutingRule> &rules)
+{
+    QJsonArray array;
+    for (const RoutingRule &rule : rules)
+        array.append(rule.toJson());
+    QJsonObject root;
+    root.insert(QStringLiteral("schemaVersion"), 1);
+    root.insert(QStringLiteral("rules"), array);
+    return root;
+}
+
+bool writeRulesFile(const QString &path, const QVector<RoutingRule> &rules,
+                    bool backupExisting, QString *error)
+{
+    const QJsonDocument document(rulesToJson(rules));
+    const auto result = backupExisting ? JsonStore::saveWithBackup(path, document)
+                                       : JsonStore::save(path, document);
+    if (!result) {
+        if (error)
+            *error = result.error();
+        return false;
+    }
+    if (error)
+        error->clear();
+    return true;
 }
 
 } // namespace
@@ -156,13 +183,14 @@ RoutingRule RoutingRule::fromJson(const QJsonObject &object)
 RoutingRuleStore &RoutingRuleStore::shared()
 {
     static RoutingRuleStore store;
-    if (!store.m_loaded)
+    if (!store.m_loadAttempted)
         store.load();
     return store;
 }
 
-RoutingRuleStore::RoutingRuleStore(const QString &filePath)
-    : m_filePath(filePath.isEmpty() ? defaultPath() : filePath)
+RoutingRuleStore::RoutingRuleStore(const QString &filePath, QObject *parent)
+    : QObject(parent)
+    , m_filePath(filePath.isEmpty() ? defaultPath() : filePath)
 {
 }
 
@@ -173,13 +201,48 @@ QString RoutingRuleStore::filePath() const
 
 bool RoutingRuleStore::load()
 {
-    m_rules.clear();
-    m_loaded = true;
+    m_loadAttempted = true;
+    m_lastError.clear();
     auto result = JsonStore::readObject(m_filePath);
     if (!result) {
+        const QString primaryError = result.error();
+        const QString backupPath = m_filePath + QStringLiteral(".bak");
+        if (QFileInfo::exists(backupPath)) {
+            auto backup = JsonStore::readObject(backupPath);
+            if (backup) {
+                const QVector<RoutingRule> recovered = parseRules(*backup);
+                QString writeError;
+                if (writeRulesFile(m_filePath, recovered, false, &writeError)) {
+                    m_rules = recovered;
+                    m_loaded = true;
+                    m_lastError.clear();
+                    emit changed();
+                    return true;
+                }
+                m_lastError =
+                    QStringLiteral("%1; backup recovery failed: %2").arg(primaryError, writeError);
+            } else {
+                m_lastError =
+                    QStringLiteral("%1; backup read failed: %2").arg(primaryError, backup.error());
+            }
+        } else {
+            m_lastError = QStringLiteral("%1; backup file does not exist").arg(primaryError);
+        }
+        m_loaded = false;
         return false;
     }
-    const QJsonArray array = result->value(QStringLiteral("rules")).toArray();
+    m_rules = parseRules(*result);
+    m_loaded = true;
+    m_lastError.clear();
+    emit changed();
+    return true;
+}
+
+QVector<RoutingRule> RoutingRuleStore::parseRules(const QJsonObject &root) const
+{
+    QVector<RoutingRule> rules;
+    const QJsonArray array = root.value(QStringLiteral("rules")).toArray();
+    rules.reserve(array.size());
     for (const QJsonValue &value : array) {
         if (!value.isObject())
             continue;
@@ -187,20 +250,41 @@ bool RoutingRuleStore::load()
         if (rule.id.isEmpty())
             rule.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
         if (validate(rule).isEmpty())
-            m_rules.append(rule);
+            rules.append(rule);
     }
-    return true;
+    return rules;
 }
 
 bool RoutingRuleStore::save()
 {
-    QJsonArray array;
-    for (const RoutingRule &rule : std::as_const(m_rules))
-        array.append(rule.toJson());
-    QJsonObject root;
-    root.insert(QStringLiteral("schemaVersion"), 1);
-    root.insert(QStringLiteral("rules"), array);
-    return static_cast<bool>(JsonStore::writeObject(m_filePath, root));
+    QString error;
+    if (!writeRulesFile(m_filePath, m_rules, true, &error)) {
+        m_lastError = error;
+        return false;
+    }
+    m_loaded = true;
+    m_loadAttempted = true;
+    m_lastError.clear();
+    return true;
+}
+
+bool RoutingRuleStore::commitRules(QVector<RoutingRule> next, QString *error)
+{
+    QString writeError;
+    if (!writeRulesFile(m_filePath, next, true, &writeError)) {
+        m_lastError = writeError;
+        if (error)
+            *error = QStringLiteral("规则保存失败。");
+        return false;
+    }
+    m_rules = std::move(next);
+    m_loaded = true;
+    m_loadAttempted = true;
+    m_lastError.clear();
+    emit changed();
+    if (error)
+        error->clear();
+    return true;
 }
 
 QString RoutingRuleStore::validate(const RoutingRule &rule)
@@ -244,13 +328,9 @@ bool RoutingRuleStore::add(RoutingRule rule, QString *error)
     rule.value = rule.value.trimmed();
     if (rule.id.isEmpty())
         rule.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_rules.append(rule);
-    if (!save()) {
-        if (error)
-            *error = QStringLiteral("规则保存失败。");
-        return false;
-    }
-    return true;
+    QVector<RoutingRule> next = m_rules;
+    next.append(rule);
+    return commitRules(std::move(next), error);
 }
 
 bool RoutingRuleStore::update(const RoutingRule &rule, QString *error)
@@ -261,36 +341,32 @@ bool RoutingRuleStore::update(const RoutingRule &rule, QString *error)
             *error = problem;
         return false;
     }
-    for (RoutingRule &existing : m_rules) {
-        if (existing.id != rule.id)
+    for (int i = 0; i < m_rules.size(); ++i) {
+        if (m_rules.at(i).id != rule.id)
             continue;
-        existing = rule;
-        existing.value = existing.value.trimmed();
-        if (!save()) {
-            if (error)
-                *error = QStringLiteral("规则保存失败。");
-            return false;
-        }
-        return true;
+        QVector<RoutingRule> next = m_rules;
+        next[i] = rule;
+        next[i].value = next[i].value.trimmed();
+        return commitRules(std::move(next), error);
     }
     if (error)
         *error = QStringLiteral("规则不存在。");
     return false;
 }
 
-bool RoutingRuleStore::remove(const QString &id)
+bool RoutingRuleStore::remove(const QString &id, QString *error)
 {
-    const auto before = m_rules.size();
-    m_rules.erase(std::remove_if(m_rules.begin(), m_rules.end(),
-                                 [&id](const RoutingRule &rule) { return rule.id == id; }),
-                  m_rules.end());
-    if (m_rules.size() == before)
-        return false;
-    save();
-    return true;
+    for (int i = 0; i < m_rules.size(); ++i) {
+        if (m_rules.at(i).id != id)
+            continue;
+        QVector<RoutingRule> next = m_rules;
+        next.removeAt(i);
+        return commitRules(std::move(next), error);
+    }
+    return false;
 }
 
-bool RoutingRuleStore::move(const QString &id, int delta)
+bool RoutingRuleStore::move(const QString &id, int delta, QString *error)
 {
     if (delta == 0)
         return false;
@@ -300,15 +376,40 @@ bool RoutingRuleStore::move(const QString &id, int delta)
         const int target = i + delta;
         if (target < 0 || target >= m_rules.size())
             return false;
-        m_rules.move(i, target);
-        save();
-        return true;
+        QVector<RoutingRule> next = m_rules;
+        next.move(i, target);
+        return commitRules(std::move(next), error);
     }
     return false;
 }
 
-void RoutingRuleStore::clear()
+bool RoutingRuleStore::clear(QString *error)
 {
-    m_rules.clear();
-    save();
+    return commitRules(QVector<RoutingRule>{}, error);
+}
+
+bool RoutingRuleStore::replaceAll(const QVector<RoutingRule> &rules, QString *error)
+{
+    QVector<RoutingRule> next;
+    next.reserve(rules.size());
+    QSet<QString> ids;
+    for (RoutingRule rule : rules) {
+        const QString problem = validate(rule);
+        if (!problem.isEmpty()) {
+            if (error)
+                *error = problem;
+            return false;
+        }
+        rule.value = rule.value.trimmed();
+        if (rule.id.isEmpty())
+            rule.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        if (ids.contains(rule.id)) {
+            if (error)
+                *error = QStringLiteral("规则 ID 重复。");
+            return false;
+        }
+        ids.insert(rule.id);
+        next.append(rule);
+    }
+    return commitRules(std::move(next), error);
 }

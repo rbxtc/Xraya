@@ -9,18 +9,30 @@
 class Settings
 {
 public:
-    // Heuristic uses node names, Offline uses the bundled GeoIP database and
-    // Online performs a network lookup.
-    enum class GeoMode { Heuristic, Offline, Online };
+    // Offline uses the bundled GeoIP database and Online performs a network
+    // lookup. Legacy "heuristic" values migrate to Offline.
+    enum class GeoMode { Offline, Online };
 
     static constexpr int kDefaultSocksPort = 10808;
     static constexpr int kDefaultHttpPort = 10809;
     static constexpr int kDefaultApiPort = 10085;
 
+    // ---- Traffic capture modes (docs/capture-modes.md §1.1 / §8.3) ----
+    // Same values as CaptureMode::Mode and BuildOptions::captureMode.
+    static constexpr int kCaptureModeLocalOnly = 0;    // Off (local ports only)
+    static constexpr int kCaptureModeSystemProxy = 1;  // System proxy
+    static constexpr int kCaptureModeTun = 2;          // TUN virtual interface
+    static constexpr int kCaptureModeTproxy = 3;       // TPROXY (TCP+UDP)
+    static constexpr int kCaptureModeRedirect = 4;     // REDIRECT (TCP only)
+    static constexpr int kCaptureModeCount = 5;
+    // 0 = automatic: scan from httpPort + 1; resolves to 10810 by default.
+    static constexpr int kDefaultCapturePort = 0;
+
     static Settings &instance();
 
     bool load();
     bool save();
+    QString lastError() const { return m_lastError; }
 
     void resetToDefaults();
 
@@ -68,6 +80,25 @@ public:
     bool allowInsecure() const;
     void setAllowInsecure(bool enabled);
 
+    // ---- Capture modes (docs/capture-modes.md §8.3) ----
+    // 0..4; the setter clamps out-of-range values to 0..4 and the getter always returns a valid value.
+    int captureMode() const;
+    void setCaptureMode(int mode);
+    // 0 = automatic (scan from httpPort + 1, default 10810); 1..65535 = fixed port.
+    // The setter rejects conflicts with socks/http/api or out-of-range values and keeps the previous value (returns false).
+    int capturePort() const;
+    bool setCapturePort(int port);
+    // Effective transparent proxy port: when 0, resolves automatically per contract §3.7 (default 10810).
+    int effectiveCapturePort() const;
+    // Conflict check: 0 (automatic) or 1..65535 and not equal to socks/http/api.
+    bool isCapturePortValid(int port) const;
+    // Conflict reason (Chinese UI copy); empty string when there is no conflict.
+    QString capturePortConflict(int port) const;
+    // REDIRECT strict mode: reject all IPv4 UDP (disabled by default).
+    bool redirectRejectAllUdp() const;
+    void setRedirectRejectAllUdp(bool enabled);
+
+    // Compatibility mirror: semantics collapse to captureMode() == 1 (used by legacy call sites).
     bool systemProxyAuto() const;
     void setSystemProxyAuto(bool enabled);
     int dnsStrategy() const;
@@ -112,11 +143,12 @@ public:
     static bool isValidPort(int port);
     static int clampPort(int port);
 
-    static QString geoModeToKey(GeoMode mode);              // heuristic/offline/online
+    static QString geoModeToKey(GeoMode mode);              // offline/online
     static GeoMode geoModeFromKey(const QString &key);
 
 private:
     Settings();
+    bool migrateLegacyConnectionSettings();
 
     QString m_corePath;
     QString m_coreVersion;
@@ -141,7 +173,9 @@ private:
     bool m_muxEnabled = false;
     bool m_allowInsecure = false;
 
-    bool m_systemProxyAuto = false;
+    int m_captureMode = kCaptureModeLocalOnly;
+    int m_capturePort = kDefaultCapturePort;
+    bool m_redirectRejectAllUdp = false;
     QString m_systemProxyBypass =
         QStringLiteral("localhost,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1");
     bool m_closeToTray = false;
@@ -157,4 +191,5 @@ private:
     QString m_realDelayUrl = QStringLiteral("https://www.gstatic.com/generate_204");
     int m_realDelayTimeoutMs = 8000;
     int m_realDelayConcurrency = 8;
+    QString m_lastError;
 };

@@ -97,8 +97,17 @@ QString buildVmess(const Profile &p)
     const QString path = effectivePath(p);
     if (!path.isEmpty())
         object.insert(QStringLiteral("path"), path);
-    if (p.transport == Transport::Grpc)
+    if (p.transport == Transport::Grpc) {
         object.insert(QStringLiteral("path"), p.grpcServiceName);
+        if (p.grpcMultiMode)
+            object.insert(QStringLiteral("mode"), QStringLiteral("multi"));
+    }
+    if (p.transport == Transport::Xhttp) {
+        object.insert(QStringLiteral("mode"),
+                      p.xhttpMode.isEmpty() ? QStringLiteral("auto") : p.xhttpMode);
+        if (!p.xhttpExtra.isEmpty())
+            object.insert(QStringLiteral("extra"), p.xhttpExtra);
+    }
     if (p.security != Security::None)
         object.insert(QStringLiteral("tls"), securityKey(p.security));
     if (!p.sni.isEmpty())
@@ -130,9 +139,16 @@ void buildStreamQuery(const Profile &p, QStringList *query)
     } else {
         appendQuery(query, QStringLiteral("host"), host);
         appendQuery(query, QStringLiteral("path"), path);
-        if (p.transport == Transport::Xhttp)
+        if (p.transport == Transport::Xhttp) {
             appendQuery(query, QStringLiteral("mode"),
                         p.xhttpMode.isEmpty() ? QStringLiteral("auto") : p.xhttpMode);
+            if (!p.xhttpExtra.isEmpty()) {
+                const QByteArray extraJson =
+                    QJsonDocument(p.xhttpExtra).toJson(QJsonDocument::Compact);
+                appendQuery(query, QStringLiteral("extra"),
+                            QString::fromUtf8(extraJson));
+            }
+        }
     }
 
     if (p.security == Security::Reality) {
@@ -152,9 +168,8 @@ QString buildVless(const Profile &p)
     appendQuery(&query, QStringLiteral("flow"), p.flow);
     buildStreamQuery(p, &query);
     return QStringLiteral("vless://%1@%2:%3%4")
-        .arg(encode(p.credentialId), authorityHost(p.server))
-        .arg(p.port)
-        .arg(finishQuery(query, p.name));
+        .arg(encode(p.credentialId), authorityHost(p.server), QString::number(p.port),
+             finishQuery(query, p.name));
 }
 
 QString buildTrojan(const Profile &p)
@@ -162,21 +177,23 @@ QString buildTrojan(const Profile &p)
     QStringList query;
     buildStreamQuery(p, &query);
     return QStringLiteral("trojan://%1@%2:%3%4")
-        .arg(encode(p.credentialPw), authorityHost(p.server))
-        .arg(p.port)
-        .arg(finishQuery(query, p.name));
+        .arg(encode(p.credentialPw), authorityHost(p.server), QString::number(p.port),
+             finishQuery(query, p.name));
 }
 
 QString buildShadowsocks(const Profile &p)
 {
     const QString userInfo =
         QStringLiteral("%1:%2").arg(p.ssMethod, p.credentialPw);
-    const QString encoded =
-        QString::fromLatin1(userInfo.toUtf8().toBase64(QByteArray::Base64Encoding));
+    const QString encoded = QString::fromLatin1(
+        userInfo.toUtf8().toBase64(QByteArray::Base64UrlEncoding
+                                   | QByteArray::OmitTrailingEquals));
+    QStringList query;
+    if (p.transport != Transport::Tcp || p.security != Security::None)
+        buildStreamQuery(p, &query);
     return QStringLiteral("ss://%1@%2:%3%4")
-        .arg(encode(encoded), authorityHost(p.server))
-        .arg(p.port)
-        .arg(finishQuery({}, p.name));
+        .arg(encoded, authorityHost(p.server), QString::number(p.port),
+             finishQuery(query, p.name));
 }
 
 QString buildHysteria2(const Profile &p)
@@ -186,9 +203,8 @@ QString buildHysteria2(const Profile &p)
     if (!p.alpn.isEmpty())
         appendQuery(&query, QStringLiteral("alpn"), p.alpn.join(QLatin1Char(',')));
     return QStringLiteral("hysteria2://%1@%2:%3%4")
-        .arg(encode(p.credentialPw), authorityHost(p.server))
-        .arg(p.port)
-        .arg(finishQuery(query, p.name));
+        .arg(encode(p.credentialPw), authorityHost(p.server), QString::number(p.port),
+             finishQuery(query, p.name));
 }
 
 QString buildProxyLike(const Profile &p, const QString &scheme)
@@ -199,10 +215,12 @@ QString buildProxyLike(const Profile &p, const QString &scheme)
                                                encode(p.credentialPw));
         userInfo += QLatin1Char('@');
     }
+    QStringList query;
+    if (p.transport != Transport::Tcp || p.security != Security::None)
+        buildStreamQuery(p, &query);
     return QStringLiteral("%1://%2%3:%4%5")
-        .arg(scheme, userInfo, authorityHost(p.server))
-        .arg(p.port)
-        .arg(finishQuery({}, p.name));
+        .arg(scheme, userInfo, authorityHost(p.server), QString::number(p.port),
+             finishQuery(query, p.name));
 }
 
 } // namespace

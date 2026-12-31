@@ -108,6 +108,63 @@ QStringList splitAlpn(const QString &text)
 
 } // namespace
 
+namespace NodeEditorMapping {
+
+// Path/host mapping for the node editor. XHTTP fields take precedence when
+// the profile uses the XHTTP transport, then fall back to shared ws fields.
+void loadTransportPathHost(const Profile &profile, QString *path, QString *host)
+{
+    if (path == nullptr || host == nullptr) {
+        return;
+    }
+    switch (profile.transport) {
+    case Transport::Xhttp:
+        *path = profile.xhttpPath.isEmpty() ? profile.wsPath : profile.xhttpPath;
+        *host = profile.xhttpHost.isEmpty() ? profile.wsHost : profile.xhttpHost;
+        break;
+    case Transport::HttpUpgrade:
+        *path = profile.httpupgradePath.isEmpty() ? profile.wsPath
+                                                  : profile.httpupgradePath;
+        *host = profile.httpupgradeHost.isEmpty() ? profile.wsHost
+                                                  : profile.httpupgradeHost;
+        break;
+    default:
+        *path = profile.wsPath;
+        *host = profile.wsHost;
+        break;
+    }
+}
+
+// When saving an XHTTP node, xhttpPath/xhttpHost are authoritative. Keep the
+// shared ws fields synchronized so stale values cannot resurface through
+// Profile::effectivePath()/effectiveHost() when a field is cleared.
+void saveTransportPathHost(Profile *profile, const QString &path, const QString &host)
+{
+    if (profile == nullptr) {
+        return;
+    }
+    switch (profile->transport) {
+    case Transport::Xhttp:
+        profile->xhttpPath = path;
+        profile->xhttpHost = host;
+        profile->wsPath = path;
+        profile->wsHost = host;
+        break;
+    case Transport::HttpUpgrade:
+        profile->httpupgradePath = path;
+        profile->httpupgradeHost = host;
+        profile->wsPath = path;
+        profile->wsHost = host;
+        break;
+    default:
+        profile->wsPath = path;
+        profile->wsHost = host;
+        break;
+    }
+}
+
+} // namespace NodeEditorMapping
+
 NodeEditorDialog::NodeEditorDialog(QWidget *parent)
     : M3::Dialog(parent)
 {
@@ -436,9 +493,10 @@ void NodeEditorDialog::loadProfile(const Profile &profile)
     m_transport->setCurrentIndex(transportIndex(profile.transport));
     m_security->setCurrentIndex(securityIndex(profile.security));
 
-    const QString path = profile.wsPath.isEmpty() ? profile.xhttpPath : profile.wsPath;
+    QString path;
+    QString host;
+    NodeEditorMapping::loadTransportPathHost(profile, &path, &host);
     m_path->setText(path);
-    const QString host = profile.wsHost.isEmpty() ? profile.xhttpHost : profile.wsHost;
     m_host->setText(host);
     m_grpcService->setText(profile.grpcServiceName);
     m_grpcMulti->setChecked(profile.grpcMultiMode);
@@ -577,12 +635,7 @@ Profile NodeEditorDialog::collect() const
 
     const QString path = m_path->text().trimmed();
     const QString host = m_host->text().trimmed();
-    profile.wsPath = path;
-    profile.wsHost = host;
-    profile.xhttpPath = path;
-    profile.xhttpHost = host;
-    profile.httpupgradePath = path;
-    profile.httpupgradeHost = host;
+    NodeEditorMapping::saveTransportPathHost(&profile, path, host);
     profile.grpcServiceName = m_grpcService->text().trimmed();
     profile.grpcMultiMode = m_grpcMulti->isChecked();
     static const char *kXhttpModes[] = {"auto", "packet-up", "stream-up", "stream-one"};
@@ -606,6 +659,7 @@ Profile NodeEditorDialog::collect() const
 
     profile.rawUri.clear();
     profile.supported = isKernelSupported(profile.protocol);
+    profile.unsupportedReason.clear();
     if (profile.id.isEmpty())
         profile.subscriptionId = ProfileStore::manualSubscriptionId();
     return profile;

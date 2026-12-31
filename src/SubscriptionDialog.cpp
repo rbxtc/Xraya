@@ -11,13 +11,17 @@
 #include <QLineEdit>
 #include <QScrollArea>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 
 SubscriptionDialog::SubscriptionDialog(ProfileStore *store, QWidget *parent)
     : M3::Dialog(parent)
     , m_store(store)
 {
+    setMinimumWidth(680);
+    setMaximumWidth(960);
     setTitle(QStringLiteral("订阅管理"));
     setMessage(QStringLiteral("维护订阅地址与自动更新策略。删除订阅可选择是否连带删除其节点。"));
     setKind(M3::Dialog::Kind::Info);
@@ -25,6 +29,33 @@ SubscriptionDialog::SubscriptionDialog(ProfileStore *store, QWidget *parent)
     buildUi();
     addAction(QStringLiteral("关闭"), true, false, [this] { accept(); });
     rebuildList();
+    if (m_store)
+        connect(m_store, &ProfileStore::changed, this, &SubscriptionDialog::rebuildList,
+                Qt::QueuedConnection);
+}
+
+QSize SubscriptionDialog::sizeHint() const
+{
+    return QSize(720, M3::Dialog::sizeHint().height());
+}
+
+void SubscriptionDialog::populateIntervals(M3::Dropdown *dropdown, int hours,
+                                           const QString &offLabel)
+{
+    const QSignalBlocker blocker(dropdown);
+    dropdown->clearItems();
+    dropdown->addItem(offLabel, 0);
+    dropdown->addItem(QStringLiteral("每 6 小时"), 6);
+    dropdown->addItem(QStringLiteral("每 12 小时"), 12);
+    dropdown->addItem(QStringLiteral("每 24 小时"), 24);
+    dropdown->addItem(QStringLiteral("启动时更新"), -1);
+    const QList<int> intervals{0, 6, 12, 24, -1};
+    int index = intervals.indexOf(hours);
+    if (index < 0 && hours > 0) {
+        index = dropdown->count();
+        dropdown->addItem(QString::number(hours) + QStringLiteral(" h"), hours);
+    }
+    dropdown->setCurrentIndex(qMax(0, index));
 }
 
 void SubscriptionDialog::buildUi()
@@ -56,9 +87,7 @@ void SubscriptionDialog::buildUi()
     m_userAgent->setMinimumWidth(200);
     m_interval = new M3::Dropdown(form);
     m_interval->setObjectName(QStringLiteral("subscriptionIntervalDropdown"));
-    m_interval->addItem(QStringLiteral("不自动更新"));
-    m_interval->addItem(QStringLiteral("每 6 小时"));
-    m_interval->addItem(QStringLiteral("每 24 小时"));
+    populateIntervals(m_interval, 0, QStringLiteral("不自动更新"));
     m_interval->setMinimumWidth(130);
     m_submit = new M3::PillButton(QStringLiteral("添加订阅"), form);
     m_submit->setObjectName(QStringLiteral("subscriptionSubmit"));
@@ -83,6 +112,7 @@ void SubscriptionDialog::buildUi()
     m_error = new QLabel(form);
     m_error->setObjectName(QStringLiteral("settingsHint"));
     m_error->setProperty("level", "danger");
+    m_error->setTextFormat(Qt::PlainText);
     m_error->setWordWrap(true);
     m_error->setVisible(false);
     formLayout->addWidget(m_error);
@@ -102,6 +132,8 @@ void SubscriptionDialog::buildUi()
     m_listLayout->setContentsMargins(0, 0, 0, 0);
     m_listLayout->setSpacing(6);
     m_scroll->setWidget(m_listHost);
+    m_listHost->setAutoFillBackground(false);
+    m_scroll->viewport()->setAutoFillBackground(false);
     addContent(m_scroll);
 
     m_empty = new QLabel(QStringLiteral("还没有订阅。上面粘贴一条订阅地址即可添加。"), this);
@@ -117,7 +149,7 @@ void SubscriptionDialog::resetForm()
     m_name->clear();
     m_url->clear();
     m_userAgent->clear();
-    m_interval->setCurrentIndex(0);
+    populateIntervals(m_interval, 0, QStringLiteral("不自动更新"));
     m_submit->setText(QStringLiteral("添加订阅"));
     m_cancelEdit->setVisible(false);
     m_error->setVisible(false);
@@ -126,8 +158,9 @@ void SubscriptionDialog::resetForm()
 void SubscriptionDialog::submitForm()
 {
     const QString url = m_url->text().trimmed();
-    const QUrl parsed(url);
-    if (url.isEmpty()
+    setFeedbackLevel(true);
+    const QUrl parsed(url, QUrl::StrictMode);
+    if (url.isEmpty() || parsed.host().isEmpty()
         || (!parsed.isValid()
             || (parsed.scheme() != QLatin1String("http")
                 && parsed.scheme() != QLatin1String("https")))) {
@@ -140,21 +173,44 @@ void SubscriptionDialog::submitForm()
 
     Subscription sub;
     if (!m_editingId.isEmpty()) {
-        if (const Subscription *existing = m_store->findSubscription(m_editingId))
-            sub = *existing;
+        const auto *existing = m_store->findSubscription(m_editingId);
+        if (!existing) {
+            resetForm();
+            m_error->setText(QStringLiteral("订阅保存失败。"));
+            m_error->show();
+            return;
+        }
+        sub = *existing;
+    } else {
+        sub.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    }
+    if (m_store->subscriptionUrlInUse(url, sub.id)) {
+        m_error->setText(QStringLiteral("订阅地址已存在。"));
+        m_error->show();
+        return;
+    }
+    if (ProfileStore::normalizeUrl(sub.url) != ProfileStore::normalizeUrl(url)) {
+        sub.lastRefreshAt = {};
+        sub.lastRefreshError.clear();
+        sub.userInfo = {};
     }
     sub.url = url;
     sub.name = m_name->text().trimmed().isEmpty() ? parsed.host() : m_name->text().trimmed();
     sub.userAgent = m_userAgent->text().trimmed();
-    const int intervalIndex = m_interval->currentIndex();
-    sub.userInfo.updateIntervalHours = intervalIndex == 1 ? 6 : (intervalIndex == 2 ? 24 : 0);
-    if (sub.lastRefreshAt.isNull())
-        sub.lastRefreshAt = QDateTime::currentDateTimeUtc();
+    sub.userInfo.updateIntervalHours = m_interval->currentData().toInt();
 
     QString validationError;
-    if (!m_store->upsertSubscription(sub)) {
-        validationError = QStringLiteral("订阅数量已达上限 %1。")
-                              .arg(ProfileStore::kMaxSubscriptions);
+    QString upsertError;
+    if (!m_store->upsertSubscription(sub, &upsertError)) {
+        if (upsertError.contains(QStringLiteral("already exists"), Qt::CaseInsensitive)) {
+            validationError = QStringLiteral("订阅地址已存在。");
+        } else if (upsertError.contains(QStringLiteral("limit reached"), Qt::CaseInsensitive)) {
+            validationError = QStringLiteral("订阅数量已达上限 %1。")
+                                  .arg(ProfileStore::kMaxSubscriptions);
+        } else {
+            validationError = upsertError.isEmpty() ? QStringLiteral("订阅保存失败。")
+                                                    : upsertError;
+        }
     } else if (!m_store->save()) {
         validationError = QStringLiteral("订阅保存失败。");
     }
@@ -166,13 +222,19 @@ void SubscriptionDialog::submitForm()
 
     const bool editing = !m_editingId.isEmpty();
     resetForm();
-    rebuildList();
     emit changed();
-    emit fetchRequested(url);
+    emit fetchRequested(url, sub.id);
     m_error->setText(editing ? QStringLiteral("已保存，正在刷新节点…")
                              : QStringLiteral("已添加，正在拉取节点…"));
-    m_error->setProperty("level", QVariant());
+    setFeedbackLevel(false);
     m_error->setVisible(true);
+}
+
+void SubscriptionDialog::setFeedbackLevel(bool error)
+{
+    m_error->setProperty("level", error ? QVariant(QStringLiteral("danger")) : QVariant());
+    m_error->style()->unpolish(m_error);
+    m_error->style()->polish(m_error);
 }
 
 void SubscriptionDialog::rebuildList()
@@ -180,8 +242,10 @@ void SubscriptionDialog::rebuildList()
     if (!m_listLayout || !m_store)
         return;
     while (QLayoutItem *item = m_listLayout->takeAt(0)) {
-        if (QWidget *widget = item->widget())
+        if (QWidget *widget = item->widget()) {
+            widget->hide();
             widget->deleteLater();
+        }
         delete item;
     }
 
@@ -190,10 +254,10 @@ void SubscriptionDialog::rebuildList()
         m_empty->setVisible(subscriptions.isEmpty());
 
     for (const Subscription &sub : subscriptions) {
-        auto *row = new QWidget(m_listHost);
+        auto *row = new M3::Card(M3::CardRole::SurfaceLow, M3::Shape::Md, m_listHost);
         row->setObjectName(QStringLiteral("subscriptionRow"));
-        auto *rowLayout = new QHBoxLayout(row);
-        rowLayout->setContentsMargins(8, 6, 8, 6);
+        auto *rowLayout = new QVBoxLayout(row);
+        rowLayout->setContentsMargins(14, 10, 10, 10);
         rowLayout->setSpacing(10);
 
         auto *texts = new QWidget(row);
@@ -202,6 +266,9 @@ void SubscriptionDialog::rebuildList()
         textsLayout->setSpacing(1);
         auto *name = new QLabel(sub.name, texts);
         name->setObjectName(QStringLiteral("settingsLabel"));
+        name->setTextFormat(Qt::PlainText);
+        name->setWordWrap(true);
+        texts->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         auto *meta = new QLabel(
             QStringLiteral("%1 · %2 个节点 · %3")
                 .arg(sub.displayUrl())
@@ -213,50 +280,68 @@ void SubscriptionDialog::rebuildList()
                          : QStringLiteral("尚未更新")),
             texts);
         meta->setObjectName(QStringLiteral("settingsHint"));
+        meta->setTextFormat(Qt::PlainText);
         meta->setWordWrap(true);
         textsLayout->addWidget(name);
         textsLayout->addWidget(meta);
-        rowLayout->addWidget(texts, 1);
+        rowLayout->addWidget(texts);
+        auto *actions = new QHBoxLayout;
+        actions->setContentsMargins(0, 2, 0, 0);
+        actions->setSpacing(8);
+        actions->addStretch(1);
+        rowLayout->addLayout(actions);
 
         auto *interval = new M3::Dropdown(row);
         interval->setObjectName(QStringLiteral("subscriptionRowInterval"));
-        interval->addItem(QStringLiteral("不自动"));
-        interval->addItem(QStringLiteral("6 小时"));
-        interval->addItem(QStringLiteral("24 小时"));
-        const int hours = sub.userInfo.updateIntervalHours;
-        interval->setCurrentIndex(hours == 6 ? 1 : (hours == 24 ? 2 : 0));
-        interval->setMinimumWidth(104);
+        populateIntervals(interval, sub.userInfo.updateIntervalHours, QStringLiteral("不自动"));
+        interval->setMinimumWidth(128);
         connect(interval, &M3::Dropdown::currentIndexChanged, row,
-                [this, id = sub.id](int index) {
-                    if (!m_store)
+                [this, interval, id = sub.id](int) {
+                    const auto *existing = m_store ? m_store->findSubscription(id) : nullptr;
+                    if (!existing)
                         return;
-                    if (const Subscription *existing = m_store->findSubscription(id)) {
-                        Subscription updated = *existing;
-                        updated.userInfo.updateIntervalHours =
-                            index == 1 ? 6 : (index == 2 ? 24 : 0);
-                        m_store->upsertSubscription(updated);
-                        m_store->save();
-                        emit changed();
+                    const int before = existing->userInfo.updateIntervalHours;
+                    Subscription updated = *existing;
+                    const int hours = interval->currentData().toInt();
+                    if (before == hours)
+                        return;
+                    updated.userInfo.updateIntervalHours = hours;
+                    if (!m_store->upsertSubscription(updated) || !m_store->save()) {
+                        populateIntervals(interval, before, QStringLiteral("不自动"));
+                        setFeedbackLevel(true);
+                        m_error->setText(QStringLiteral("订阅保存失败。"));
+                        m_error->show();
+                        return;
                     }
+                    if (id == m_editingId && m_interval->currentData().toInt() == before)
+                        populateIntervals(m_interval, hours, QStringLiteral("不自动更新"));
+                    m_error->hide();
+                    emit changed();
                 });
-        rowLayout->addWidget(interval);
+        actions->addWidget(interval);
 
         auto *enabled = new M3::Switch(row);
         enabled->setObjectName(QStringLiteral("subscriptionRowEnabled"));
         enabled->setChecked(sub.enabled);
         enabled->setToolTip(QStringLiteral("关闭后不参与「更新全部」与自动更新"));
-        connect(enabled, &QAbstractButton::toggled, row, [this, id = sub.id](bool checked) {
+        connect(enabled, &QAbstractButton::toggled, row, [this, enabled, id = sub.id](bool checked) {
             if (!m_store)
                 return;
             if (const Subscription *existing = m_store->findSubscription(id)) {
                 Subscription updated = *existing;
                 updated.enabled = checked;
-                m_store->upsertSubscription(updated);
-                m_store->save();
+                if (!m_store->upsertSubscription(updated) || !m_store->save()) {
+                    const QSignalBlocker blocker(enabled);
+                    enabled->setChecked(!checked);
+                    setFeedbackLevel(true);
+                    m_error->setText(QStringLiteral("订阅保存失败。"));
+                    m_error->show();
+                    return;
+                }
                 emit changed();
             }
         });
-        rowLayout->addWidget(enabled);
+        actions->addWidget(enabled);
 
         auto *update = new M3::PillButton(QStringLiteral("立即更新"), row);
         update->setObjectName(QStringLiteral("subscriptionRowUpdate"));
@@ -266,7 +351,7 @@ void SubscriptionDialog::rebuildList()
         connect(update, &QPushButton::clicked, this, [this, id = sub.id] {
             emit updateRequested(id);
         });
-        rowLayout->addWidget(update);
+        actions->addWidget(update);
 
         auto *edit = new M3::PillButton(QString(), row);
         edit->setObjectName(QStringLiteral("subscriptionRowEdit"));
@@ -275,19 +360,22 @@ void SubscriptionDialog::rebuildList()
         edit->setIconOnly(true);
         edit->setLeadingIcon(QStringLiteral(":/icons/edit.svg"), 16);
         edit->setToolTip(QStringLiteral("编辑名称 / 地址 / User-Agent"));
-        connect(edit, &QPushButton::clicked, this, [this, sub] {
-            m_editingId = sub.id;
-            m_name->setText(sub.name);
-            m_url->setText(sub.url);
-            m_userAgent->setText(sub.userAgent);
-            const int h = sub.userInfo.updateIntervalHours;
-            m_interval->setCurrentIndex(h == 6 ? 1 : (h == 24 ? 2 : 0));
+        connect(edit, &QPushButton::clicked, this, [this, id = sub.id] {
+            const auto *current = m_store ? m_store->findSubscription(id) : nullptr;
+            if (!current)
+                return;
+            m_editingId = id;
+            m_name->setText(current->name);
+            m_url->setText(current->url);
+            m_userAgent->setText(current->userAgent);
+            const int h = current->userInfo.updateIntervalHours;
+            populateIntervals(m_interval, h, QStringLiteral("不自动更新"));
             m_submit->setText(QStringLiteral("保存修改"));
             m_cancelEdit->setVisible(true);
             m_error->setVisible(false);
             m_name->setFocus();
         });
-        rowLayout->addWidget(edit);
+        actions->addWidget(edit);
 
         auto *remove = new M3::PillButton(QString(), row);
         remove->setObjectName(QStringLiteral("subscriptionRowDelete"));
@@ -299,7 +387,7 @@ void SubscriptionDialog::rebuildList()
         connect(remove, &QPushButton::clicked, this, [this, sub] {
             deleteSubscription(sub.id, sub.name);
         });
-        rowLayout->addWidget(remove);
+        actions->addWidget(remove);
 
         m_listLayout->addWidget(row);
     }
@@ -318,26 +406,20 @@ void SubscriptionDialog::deleteSubscription(const QString &subscriptionId,
                                       "「仅删除订阅」会保留节点并归入「本地手动」。")
                            .arg(name));
     dialog->setKind(M3::Dialog::Kind::Warning);
-    dialog->addAction(QStringLiteral("删除订阅和节点"), false, true, [this, dialog, subscriptionId] {
-        m_store->removeSubscription(subscriptionId);
-        m_store->save();
-        dialog->accept();
-        rebuildList();
-        emit changed();
-    });
-    dialog->addAction(QStringLiteral("仅删除订阅"), false, false, [this, dialog, subscriptionId] {
-        const QVector<Profile> profiles = m_store->profilesOf(subscriptionId);
-        for (const Profile &profile : profiles) {
-            Profile moved = profile;
-            moved.subscriptionId = ProfileStore::manualSubscriptionId();
-            m_store->addProfile(moved);
+    const auto remove = [this, dialog, subscriptionId](bool keepNodes) {
+        const bool removed = keepNodes ? m_store->removeSubscriptionRecord(subscriptionId)
+                                       : m_store->removeSubscription(subscriptionId);
+        if (!removed || !m_store->save()) {
+            dialog->setMessage(QStringLiteral("订阅保存失败。"));
+            return;
         }
-        m_store->removeSubscriptionRecord(subscriptionId);
-        m_store->save();
+        if (m_editingId == subscriptionId)
+            resetForm();
         dialog->accept();
-        rebuildList();
         emit changed();
-    });
+    };
+    dialog->addAction(QStringLiteral("删除订阅和节点"), false, true, [remove] { remove(false); });
+    dialog->addAction(QStringLiteral("仅删除订阅"), false, false, [remove] { remove(true); });
     dialog->addCancelAction();
     dialog->open();
     connect(dialog, &QDialog::finished, dialog, &QObject::deleteLater);

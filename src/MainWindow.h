@@ -3,6 +3,7 @@
 // Application shell: navigation, pages, tray integration and connection orchestration.
 
 #include <QDateTime>
+#include <QHash>
 #include <QMainWindow>
 #include <QPointF>
 #include <QPointer>
@@ -13,6 +14,8 @@
 #include <functional>
 
 #include "IpGeoLookup.h"
+#include "Profile.h"
+#include "ProbeFailure.h"
 
 class QLabel;
 class QLineEdit;
@@ -31,6 +34,7 @@ class QActionGroup;
 class QCloseEvent;
 class QUrl;
 class SystemProxy;
+class CaptureMode;
 class OfflineGeoDb;
 class MapView;
 class BottomSheet;
@@ -39,6 +43,7 @@ class WallpaperHost;
 class ConnectionController;
 class StatsPoller;
 class LatencyProbe;
+class RealDelayProbe;
 class IpGeoLookup;
 class RouteProbe;
 class UserLocation;
@@ -97,6 +102,7 @@ private slots:
     void onConnectionStateChanged(int state);
     void onConnectionLog(const QString &line);
     void onConnectionError(const QString &message, const QString &code);
+    void onAppLogLine(const QString &line);
 
 private:
     void buildUi();
@@ -105,11 +111,24 @@ private:
     void setupTray();
     void updateTrayIcon();
     void rebuildTrayMenus();
+    // The capture mode submenu is an independent model (works without a tray); the tray only mounts it.
+    void buildCaptureModeMenu();
     void toggleWindowVisibility();
     void quitApplication();
     void enableSystemProxy();
-    void disableSystemProxy(bool quiet = false);
+    bool disableSystemProxy(bool quiet = false);
     void refreshSystemProxyUi();
+    // ---- Five capture modes (docs/capture-modes.md §1.7 / §8.2) ----
+    void rebuildTrayCaptureMenu();
+    void selectCaptureMode(int mode);
+    void requestConnection(const QString &profileId, bool modeChanged = false);
+    void startProfile(const QString &profileId);
+    void refreshProfileSummary();
+    void syncRoutingMode();
+    void refreshCaptureStatusUi();
+    void updateDockCaptureUi();
+    void popupDockCaptureMenu();
+    bool shutdownCaptureAndCore();
     void resetSessionStats();
     void updateSessionLabels();
     void startSessionTimer();
@@ -154,7 +173,6 @@ private:
     void showPage(int pageIndex);
     void fadeInPage(QWidget *page);
 
-    void restoreMapOpacityAfterFadeIn();
 
     void syncConnectionSettingsFromQSettings();
     void applyUiOpacity();
@@ -178,6 +196,7 @@ private:
     void clearConnectionInsight();
     void refreshIpPresentation();
     void updateMapInsight();
+    void requestLocalOrigin();
     void resetCardSpeed();
 
     struct HopDisplay {
@@ -212,22 +231,33 @@ private:
     void onStoreChanged();
 
     void refreshSubscriptionById(const QString &subscriptionId);
-    void fetchSubscription(const QString &url, bool useProxy, int fetchMode);
+    void refreshSubscriptionByIdInternal(const QString &subscriptionId, bool batchRefresh);
+    void startSubscriptionFetchForTarget(const QString &url,
+                                         const QString &targetSubscriptionId,
+                                         bool batchRefresh = false);
+    void fetchSubscription(const QString &url, bool useProxy, int fetchMode,
+                           const QString &targetSubscriptionId = QString(),
+                           bool batchRefresh = false);
     void refreshAllSubscriptions();
     void startNextQueuedSubscriptionRefresh();
-    void finishQueuedSubscriptionRefresh();
+    void finishQueuedSubscriptionRefresh(bool batchRefresh, bool ok,
+                                         const QString &error = QString());
+    void recordSubscriptionRefreshFailure(const QString &subscriptionId,
+                                          const QString &reason);
     void checkSubscriptionAutoRefresh(bool startup);
+    // The reply object is the generation token for each normalized feed URL.
+    QHash<QString, QPointer<QNetworkReply>> m_latestSubscriptionRequests;
     QStringList m_subscriptionRefreshQueue;
     bool m_subscriptionRefreshActive = false;
+    int m_subscriptionRefreshSuccess = 0;
+    int m_subscriptionRefreshFailed = 0;
+    QString m_subscriptionRefreshLastError;
     QTimer *m_subscriptionRefreshTimer = nullptr;
 
     QString applyImportedProfiles(const QVector<Profile> &profiles, const QString &subscriptionName,
                                   const QString &subscriptionUrl,
                                   const SubscriptionMeta *userInfo = nullptr,
                                   const QString &forcedSubscriptionId = QString());
-
-    static bool guessLocation(const QString &name, QPointF *lonLat, QString *label,
-                              QString *regionCode = nullptr);
 
     static constexpr int kSidebarWidth = 80;
     static constexpr int kSidebarMarginLeft = 0;
@@ -268,6 +298,7 @@ private:
     QListWidget *m_quickSwitchList = nullptr;
     QLabel *m_quickSwitchEmpty = nullptr;
     QLabel *m_quickSwitchCount = nullptr;
+    bool m_helperDirtyNotified = false;
     qint64 m_peakDownBps = 0;
     ProfilesPage *m_profilesPage = nullptr;
     QStringList m_logLines;
@@ -285,7 +316,8 @@ private:
     QLabel *m_logEmptyHint = nullptr;
     QLabel *m_logEmptyIcon = nullptr;
     M3::Page *m_logPage = nullptr;
-    static constexpr int kMaxLogLines = 5000;
+    static constexpr int kMaxLogLines = 20000;
+    int m_logMaxLines = 5000;
     M3::PillButton *m_startButton = nullptr;
 
     QString m_corePath;
@@ -297,39 +329,42 @@ private:
     bool m_syncingAppearance = false;
     bool m_sidebarBackdropSynced = false;
 
-    mutable QString m_selectedProfileId;
+    QString m_selectedProfileId;
 
     ProfileStore *m_store = nullptr;
-    QNetworkAccessManager *m_net = nullptr;
     ConnectionController *m_conn = nullptr;
     StatsPoller *m_stats = nullptr;
     QString m_statsLastError;
 
     LatencyProbe *m_latency = nullptr;
 
-    static constexpr int kProfileLatencyConcurrency = 4;
-    QStringList m_profileLatencyQueue;
-    int m_profileLatencyActive = 0;
-    int m_profileLatencyRunId = 0;
-    int m_profileLatencyDone = 0;
-    int m_profileLatencyTotal = 0;
-    void enqueueProfileLatency(const QStringList &profileIds);
-    void startProfileLatencyWorkers();
-    void enqueueRealLatency(const QStringList &profileIds);
-    void startRealLatencyWorkers();
-    static constexpr int kMaxRealLatencyConcurrency = 16;
-    QStringList m_realLatencyQueue;
-    int m_realLatencyActive = 0;
-    int m_realLatencyTotal = 0;
-    int m_realLatencyDone = 0;
-    int m_realLatencyRunId = 0;
-    bool m_realLatencyDirty = false;
-    bool m_profileLatencyDirty = false;
+    enum class LatencyMode { Tcp, Proxy };
+    struct LatencyBatch {
+        QList<Profile> queue;
+        QList<QPointer<QObject>> active;
+        QString core;
+        quint64 run = 0;
+        int total = 0;
+        bool dirty = false;
+        bool advancePending = false;
+    };
+    LatencyBatch m_tcpBatch;
+    LatencyBatch m_proxyBatch;
+    quint64 m_latencySequence = 0;
+    QHash<QString, quint64> m_latestLatency;
+    LatencyBatch &latencyBatch(LatencyMode mode);
+    void enqueueLatency(LatencyMode mode, const QStringList &ids);
+    void stopLatency(LatencyMode mode);
+    void advanceLatency(LatencyMode mode);
+    void continueLatency(LatencyMode mode, quint64 run);
+    void updateLatencyProgress(LatencyMode mode, int done, int total);
+
     IpGeoLookup *m_geo = nullptr;
     UserLocation *m_userLocation = nullptr;
     int m_insightGeneration = 0;
     int m_insightRequestGeneration = 0;
     bool m_insightConnected = false;
+    QString m_insightProfileId;
     QString m_insightIp;
     QString m_insightRegion;
     QString m_insightLocation;
@@ -352,8 +387,6 @@ private:
     bool m_routeTruncated = false;
     QString m_subName;
 
-    QString m_refreshTargetSubscriptionId;
-
     SystemProxy *m_systemProxy = nullptr;
     OfflineGeoDb *m_offlineGeo = nullptr;
 
@@ -361,17 +394,22 @@ private:
     QMenu *m_trayMenu = nullptr;
     QMenu *m_trayQuickMenu = nullptr;
     QMenu *m_trayRoutingMenu = nullptr;
+    QMenu *m_trayCaptureMenu = nullptr;
+    QMenu *m_dockCaptureMenu = nullptr;
     QAction *m_trayStatusAction = nullptr;
     QAction *m_trayToggleAction = nullptr;
     QActionGroup *m_trayProxyModeGroup = nullptr;
+    QActionGroup *m_dockCaptureGroup = nullptr;
     QActionGroup *m_trayRoutingGroup = nullptr;
     QAction *m_trayShowAction = nullptr;
     bool m_quitting = false;
 
+    // Only explicit actions replace the pending request. Browsing does not.
+    quint64 m_connectionRequest = 0;
     QString m_pendingSwitchProfileId;
+    bool m_modeSwitchPending = false;
 
-    M3::PillButton *m_proxyQuickButton = nullptr;
-    M3::SegmentedControl *m_routingQuickControl = nullptr;
+    M3::PillButton *m_captureModeButton = nullptr;
 
     QLabel *m_sessionDurationLabel = nullptr;
     QLabel *m_sessionTrafficLabel = nullptr;

@@ -18,14 +18,19 @@ class SubscriptionDialog : public M3::Dialog
 public:
     explicit SubscriptionDialog(ProfileStore *store, QWidget *parent = nullptr);
 
+    QSize sizeHint() const override;
+
+    static void populateIntervals(M3::Dropdown *dropdown, int hours, const QString &offLabel);
+
 signals:
-    void fetchRequested(const QString &url);
+    void fetchRequested(const QString &url, const QString &subscriptionId);
     void updateRequested(const QString &subscriptionId);
     void changed();
 
 private:
     void buildUi();
     void rebuildList();
+    void setFeedbackLevel(bool error);
     void resetForm();
     void submitForm();
     void deleteSubscription(const QString &subscriptionId, const QString &name);

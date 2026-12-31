@@ -3,7 +3,12 @@
 
 #include "parse_internal.h"
 
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
+#include <QJsonValue>
+#include <QUrl>
 
 #include <algorithm>
 
@@ -72,6 +77,75 @@ bool isSupportedSsCipher(const QString &cipher)
     return detail::isSupportedSsMethod(cipher);
 }
 
+QJsonValue yamlToJson(const YamlLite::Value &value)
+{
+    switch (value.kind()) {
+    case YamlLite::Value::Kind::Null:
+        return QJsonValue(QJsonValue::Null);
+    case YamlLite::Value::Kind::Bool:
+        return QJsonValue(value.boolean());
+    case YamlLite::Value::Kind::Number:
+        return QJsonValue(value.number());
+    case YamlLite::Value::Kind::String:
+        return QJsonValue(value.string());
+    case YamlLite::Value::Kind::Seq: {
+        QJsonArray array;
+        for (const auto &item : value.items()) {
+            array.append(yamlToJson(item));
+        }
+        return array;
+    }
+    case YamlLite::Value::Kind::Map: {
+        QJsonObject object;
+        for (const auto &entry : value.entries()) {
+            object.insert(entry.first, yamlToJson(entry.second));
+        }
+        return object;
+    }
+    }
+    return QJsonValue();
+}
+
+bool jsonObjectFromText(const QString &text, QJsonObject *out)
+{
+    QString candidate = text.trimmed();
+    if (candidate.startsWith(QLatin1String("%7B"), Qt::CaseInsensitive)) {
+        candidate = QUrl::fromPercentEncoding(candidate.toUtf8());
+    }
+    if (candidate.isEmpty()) {
+        return false;
+    }
+    QJsonParseError error{};
+    const QJsonDocument document = QJsonDocument::fromJson(candidate.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !document.isObject()) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = document.object();
+    }
+    return true;
+}
+
+bool extraFromYaml(const YamlLite::Value &value, QJsonObject *out)
+{
+    if (value.isMap()) {
+        if (out != nullptr) {
+            *out = yamlToJson(value).toObject();
+        }
+        return true;
+    }
+    if (value.isString()) {
+        return jsonObjectFromText(value.asString(), out);
+    }
+    return false;
+}
+
+QString allowInsecureWarning()
+{
+    return QStringLiteral("allowInsecure was removed from Xray and was ignored; "
+                          "use pinnedPeerCertSha256 instead");
+}
+
 QString vmessCipherOf(const YamlLite::Value &map, QStringList *warnings)
 {
     QString cipher = str(map, "cipher").toLower();
@@ -85,7 +159,8 @@ QString vmessCipherOf(const YamlLite::Value &map, QStringList *warnings)
     };
     if (!kAllowed.contains(cipher)) {
         if (warnings != nullptr) {
-            warnings->append(QStringLiteral("[降级] 未知 vmess 加密方式已按 auto 处理"));
+            warnings->append(QStringLiteral(
+                "[fallback] Unknown vmess cipher was treated as auto"));
         }
         return QStringLiteral("auto");
     }
@@ -112,7 +187,8 @@ void applyTransport(const YamlLite::Value &entry, Profile *profile, QStringList 
     }
     if (h2Migrated && warnings != nullptr) {
         warnings->append(QStringLiteral(
-            "[迁移] 该节点使用已被 Xray 移除的 HTTP 传输，已按 XHTTP 兼容模式生成"));
+            "[migrated] Node used the removed HTTP transport; generated as XHTTP "
+            "compatibility mode"));
     }
 
     const char *optsKey = "ws-opts";
@@ -126,7 +202,10 @@ void applyTransport(const YamlLite::Value &entry, Profile *profile, QStringList 
 
     QString path = QStringLiteral("/");
     QString host;
-    if (const YamlLite::Value *opts = child(entry, optsKey); opts != nullptr && opts->isMap()) {
+    QString xhttpMode;
+    QJsonObject xhttpExtra;
+    const YamlLite::Value *opts = child(entry, optsKey);
+    if (opts != nullptr && opts->isMap()) {
         const QString rawPath = str(*opts, "path");
         if (!rawPath.isEmpty()) {
             path = rawPath;
@@ -143,10 +222,21 @@ void applyTransport(const YamlLite::Value &entry, Profile *profile, QStringList 
                 hosts != nullptr && hosts->isSeq() && !hosts->items().isEmpty()) {
                 host = hosts->items().first().asString().trimmed();
                 if (hosts->items().size() > 1 && warnings != nullptr) {
-                    warnings->append(QStringLiteral("[降级] host 有多个取值，已取第一个"));
+                    warnings->append(QStringLiteral(
+                        "[fallback] host has multiple values; using the first"));
                 }
             } else if (hosts != nullptr && hosts->isString()) {
                 host = hosts->asString().trimmed();
+            }
+        }
+        if (transport == Transport::Xhttp) {
+            xhttpMode = str(*opts, "mode").toLower();
+            if (const YamlLite::Value *extra = child(*opts, "extra");
+                extra != nullptr && !extra->isNull()) {
+                if (!extraFromYaml(*extra, &xhttpExtra) && warnings != nullptr) {
+                    warnings->append(QStringLiteral(
+                        "[fallback] xhttp extra is not a valid JSON object and was ignored"));
+                }
             }
         }
     }
@@ -156,7 +246,10 @@ void applyTransport(const YamlLite::Value &entry, Profile *profile, QStringList 
     if (transport == Transport::Xhttp) {
         profile->xhttpPath = path;
         profile->xhttpHost = host;
-        QString mode = str(entry, "xhttp-mode").toLower();
+        QString mode = xhttpMode;
+        if (mode.isEmpty()) {
+            mode = str(entry, "xhttp-mode").toLower();
+        }
         static const QStringList kModes = {
             QStringLiteral("auto"), QStringLiteral("packet-up"),
             QStringLiteral("stream-up"), QStringLiteral("stream-one"),
@@ -165,6 +258,7 @@ void applyTransport(const YamlLite::Value &entry, Profile *profile, QStringList 
             mode = QStringLiteral("auto");
         }
         profile->xhttpMode = mode;
+        profile->xhttpExtra = xhttpExtra;
     }
     if (transport == Transport::HttpUpgrade) {
         profile->httpupgradePath = path;
@@ -210,7 +304,8 @@ void applySecurity(const YamlLite::Value &entry, Profile *profile, QStringList *
             if (hexOk) {
                 profile->shortId = shortId;
             } else if (warnings != nullptr) {
-                warnings->append(QStringLiteral("[降级] reality short-id 不是偶数长度十六进制，已忽略"));
+                warnings->append(QStringLiteral(
+                    "[fallback] reality short-id is not even-length hex and was ignored"));
             }
         }
         profile->spiderX = QStringLiteral("/");
@@ -246,7 +341,7 @@ void applySecurity(const YamlLite::Value &entry, Profile *profile, QStringList *
     const YamlLite::Value *skipVerify = child(entry, "skip-cert-verify");
     if (skipVerify != nullptr && !skipVerify->isEmptyLike()) {
         if (warnings != nullptr) {
-            warnings->append(detail::kAllowInsecureWarning);
+            warnings->append(allowInsecureWarning());
         }
     }
 
@@ -271,7 +366,8 @@ ParseOutcome unsupportedType(const QString &type, const QString &server, int por
     profile.port = port;
     profile.name = detail::finalizeName(name,
                                         QStringLiteral("%1-%2:%3").arg(type).arg(server).arg(port));
-    outcome.warnings.append(QStringLiteral("[不支持] 该协议无法连接，仅作展示，可删除"));
+    outcome.warnings.append(QStringLiteral(
+        "[unsupported] This protocol cannot connect and is display-only; it may be removed"));
     return outcome;
 }
 
@@ -345,7 +441,8 @@ LineResult convertOne(const YamlLite::Value &entry, int sequenceNo)
                 || flow == QLatin1String("xtls-rprx-vision-udp443")) {
                 profile.flow = flow;
             } else {
-                outcome.warnings.append(QStringLiteral("[降级] 未知 flow 取值已清空"));
+                outcome.warnings.append(QStringLiteral(
+                    "[fallback] Unknown flow value was cleared"));
             }
         }
     } else if (type == QLatin1String("vmess")) {
@@ -364,7 +461,8 @@ LineResult convertOne(const YamlLite::Value &entry, int sequenceNo)
         if (const YamlLite::Value *alter = child(entry, "alterId");
             alter != nullptr && alter->asInt(&alterId) && alterId > 0) {
             outcome.warnings.append(
-                QStringLiteral("[降级] alterId>0 的老 vmess 节点已按 AEAD(alterId=0) 生成"));
+                QStringLiteral("[downgraded] Legacy vmess node with alterId>0 was "
+                               "generated as AEAD (alterId=0)"));
         }
         profile.alterId = 0;
     } else if (type == QLatin1String("trojan")) {
@@ -398,7 +496,8 @@ LineResult convertOne(const YamlLite::Value &entry, int sequenceNo)
             profile.name = detail::finalizeName(
                 name, QStringLiteral("ss-%1:%2").arg(server).arg(port));
             outcome.warnings.append(
-                QStringLiteral("[不支持] 该节点带 plugin，无法连接，仅作展示"));
+                QStringLiteral("[unsupported] Shadowsocks node with plugin cannot "
+                               "connect and is display-only"));
             result.outcome = outcome;
             return result;
         }
@@ -427,13 +526,14 @@ LineResult convertOne(const YamlLite::Value &entry, int sequenceNo)
         }
         profile.credentialPw = password;
         if (password.isEmpty()) {
-            outcome.warnings.append(QStringLiteral("[注意] 该 hysteria2 节点无认证密码"));
+            outcome.warnings.append(QStringLiteral(
+                "[notice] This hysteria2 node has no authentication password"));
         }
         profile.transport = Transport::Hysteria;
         profile.security = Security::Tls;
         const QString obfs = str(entry, "obfs");
         if (!obfs.isEmpty() && obfs.compare(QLatin1String("none"), Qt::CaseInsensitive) != 0) {
-            outcome.warnings.append(QStringLiteral("[忽略] hy2 obfs 参数"));
+            outcome.warnings.append(QStringLiteral("[ignored] hy2 obfs parameter"));
         }
     } else if (type == QLatin1String("tuic")) {
         profile.protocol = Protocol::Tuic;
@@ -446,7 +546,8 @@ LineResult convertOne(const YamlLite::Value &entry, int sequenceNo)
         profile.security = Security::Tls;
         profile.transport = Transport::Tcp;
         outcome.warnings.append(
-            QStringLiteral("[不支持] 该协议无法连接，仅作展示，可删除"));
+            QStringLiteral("[unsupported] This protocol cannot connect and is "
+                           "display-only; it may be removed"));
         profile.name = detail::finalizeName(
             name, QStringLiteral("tuic-%1:%2").arg(server).arg(port));
         result.outcome = outcome;
@@ -494,7 +595,8 @@ Result parse(const QString &yamlText)
     if (const YamlLite::Value *providers = doc.root.find(QStringLiteral("proxy-providers"));
         providers != nullptr && providers->isMap() && !providers->entries().isEmpty()) {
         result.warnings.append(QStringLiteral(
-            "该配置含 proxy-providers（需要额外拉取的订阅列表），本版本只导入 proxies 里的静态节点"));
+            "This config contains proxy-providers (subscriptions that require "
+            "extra fetching); this version imports only static nodes from proxies"));
     }
 
     const YamlLite::Value *proxies = doc.root.find(QStringLiteral("proxies"));

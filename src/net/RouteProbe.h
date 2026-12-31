@@ -29,7 +29,10 @@ public:
 
     static constexpr int kTimeoutMs = 50000;
 
-    void start(const QString &host);
+    void start(const QString &host, const QString &interfaceName = QString());
+
+    // Linux: returns the interface that owns the IPv4 default route.
+    static QString defaultRouteInterface();
 
     void cancel();
 

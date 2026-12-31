@@ -2,6 +2,7 @@
 //
 // xray-core subprocess lifecycle, readiness detection and log capture.
 
+#include <QByteArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QProcess>
@@ -30,12 +31,15 @@ public:
     explicit XrayProcess(QObject *parent = nullptr);
     ~XrayProcess() override;
 
-    // Validates the configuration with `-test`, launches the core and waits
-    // until the SOCKS inbound is accepting connections.
+    // Validates the configuration with `-test`, launches the core asynchronously
+    // and waits until both local SOCKS and HTTP inbounds accept connections.
     void start(const QString &corePath, const QJsonObject &config);
 
-    // Port used for readiness probing before the config is parsed.
+    // Fallback SOCKS port when the configuration does not provide one.
     void setSocksPortHint(int port);
+
+    // Test-only timeout override for readiness checks.
+    void setReadyTimeoutMsForTesting(int timeoutMs);
 
     // Graceful stop with a SIGTERM timeout followed by SIGKILL.
     void stop();
@@ -49,6 +53,17 @@ public:
 
     QString lastErrorCode() const { return m_lastErrorCode; }
     QString lastErrorDetail() const { return m_lastErrorDetail; }
+
+    // Returns the first directory containing both geoip.dat and geosite.dat.
+    // Searches XRAY_LOCATION_ASSET, the application data directory, the core
+    // directory and standard system asset locations. The capture helper can
+    // reuse this result in its allowlisted child environment.
+    static QString geoAssetDirectory(const QString &corePath = QString());
+
+    // Scans every outbound so global-direct routing (which places freedom
+    // first) still selects the correct error-context translation.
+    static void detectCoreContext(const QJsonObject &config, bool *reality,
+                                  bool *hysteria);
 
     static QString translateCoreMessage(const QString &rawOutput, bool realityContext,
                                         bool hysteriaContext);
@@ -69,46 +84,82 @@ private:
     void reapOrphanCore();
     bool validateCorePath(const QString &corePath);
     bool persistConfig(const QJsonObject &config);
+
+    void parseInboundPorts(const QJsonObject &config);
     void runConfigTest();
     void launchCore();
-    void startReadyTimer();
-    void probeSocksPort();
-    void checkStartedKeyword();
+
+    void onTestFinished(QProcess *process, quint64 generation, int exitCode,
+                        QProcess::ExitStatus status);
+    void onTestTimeout(quint64 generation);
+    void onCoreStarted(QProcess *process, quint64 generation);
+    void onCoreError(QProcess *process, quint64 generation, QProcess::ProcessError error);
+    void onCoreFinished(QProcess *process, quint64 generation, int exitCode,
+                        QProcess::ExitStatus status);
+    void onReadyTimeout();
+
+    void probePorts();
+    void handleProbeSocketResult(bool socks, bool connected, quint64 cycleId);
+    void finishProbeCycle(bool success);
+    void abortProbeCycle();
+    void clearProbeSockets();
     void checkReady();
 
-    void onFinished(int exitCode, QProcess::ExitStatus status);
-    void emitOutputLines(const QString &text, const QString &prefix, bool collect);
+    void stopRuntimeTimers();
+    void stopAllTimers();
+    void emitOutputBytes(const QByteArray &bytes, const QString &prefix, bool collect);
+    void emitOutputLine(const QString &line, const QString &prefix, bool collect);
+    void flushPartialBytes(const QString &prefix, bool collect);
     void appendDiagnosticText(const QString &line, bool isTestPhase);
-    void fail(const QString &code, const QString &detail);
+    void drainOutput(QProcess *process, const QString &prefix, bool collect);
+
+    void fail(const QString &code, const QString &detail,
+              const QString &logDetail = QString());
     void setState(State s);
+    void destroyProcess(QProcess *&process, bool graceful);
+    void teardownProcessesSilently();
 
     void writePidFile(qint64 pid);
     void removePidFile();
-    int socksPortFromConfig(const QJsonObject &config) const;
-    void teardownProcessesSilently();
 
     QProcess *m_proc = nullptr;
     QProcess *m_testProc = nullptr;
     QLockFile *m_lock = nullptr;
     QTimer *m_readyTimer = nullptr;
     QTimer *m_probeTimer = nullptr;
-    QTcpSocket *m_probeSocket = nullptr;
+    QTimer *m_probeCycleTimer = nullptr;
+    QTimer *m_testTimer = nullptr;
+    QTcpSocket *m_socksProbeSocket = nullptr;
+    QTcpSocket *m_httpProbeSocket = nullptr;
 
     State m_state = State::Idle;
     QString m_corePath;
     QString m_configPath;
     QJsonObject m_config;
-    QString m_partial;
+    QByteArray m_partialBytes;
     QString m_lastCoreOutput;
-    QString m_lastLogLine;
-    int m_logLineCounter = 0;
     QString m_collectedTestOutput;
-    int m_socksPortHint = 0;
-    int m_socksPort = 0;
-    int m_lastExitCode = 0;
     QString m_lastErrorCode;
     QString m_lastErrorDetail;
+
+    int m_testTimeoutMs = kTestTimeoutMs;
+    int m_readyTimeoutMs = kReadyTimeoutMs;
+    int m_probeIntervalMs = 120;
+    int m_probeCycleTimeoutMs = 600;
+    int m_requiredProbeSuccesses = 2;
+    int m_consecutiveProbeSuccesses = 0;
+    int m_socksPortHint = 0;
+    int m_socksPort = 0;
+    int m_httpPort = 0;
+    int m_apiPort = 0;
+    int m_lastExitCode = 0;
+    quint64 m_probeCycleId = 0;
+    quint64 m_generation = 0;
+
     bool m_stopRequested = false;
+    bool m_probeCycleInFlight = false;
+    bool m_probeSocksOk = false;
+    bool m_probeHttpOk = false;
     bool m_realityContext = false;
     bool m_hysteriaContext = false;
 };

@@ -6,6 +6,8 @@
 #include "test_registry.h"
 #include "test_support.h"
 
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QtTest>
 
 #include <QString>
@@ -194,6 +196,46 @@ private slots:
         QCOMPARE(r.profile.credentialPw, QStringLiteral("pass123"));
         QCOMPARE(r.profile.transport, Transport::Tcp);
         QCOMPARE(r.profile.security, Security::None);
+    }
+
+    void acceptsPercentEncodedShadowsocksPadding()
+    {
+        const auto r = UriParser::parse(
+            QStringLiteral("ss://YWVzLTEyOC1nY206cGFzczE%3D@ss.example.com:8388#n"));
+        QVERIFY2(r.ok, qPrintable(r.error.detail));
+        QCOMPARE(r.profile.protocol, Protocol::Shadowsocks);
+        QCOMPARE(r.profile.ssMethod, QStringLiteral("aes-128-gcm"));
+        QCOMPARE(r.profile.credentialPw, QStringLiteral("pass1"));
+    }
+
+    void rejectsUnknownTransport()
+    {
+        const auto r = UriParser::parse(
+            QStringLiteral("vless://39801d26-0556-455e-bd13-e0e03e96fb4e@h.example.com:443"
+                           "?security=tls&sni=h.example.com&type=quic#n"));
+        QVERIFY2(!r.ok, "Unknown transport must be rejected instead of falling back to TCP");
+        QCOMPARE(r.error.code, QStringLiteral("XE-NODE-VALUE-012"));
+        QCOMPARE(r.error.field, QStringLiteral("transport"));
+    }
+
+    void rejectsUnknownVmessNetwork()
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("v"), QStringLiteral("2"));
+        object.insert(QStringLiteral("add"), QStringLiteral("h.example.com"));
+        object.insert(QStringLiteral("port"), QStringLiteral("443"));
+        object.insert(QStringLiteral("id"),
+                      QStringLiteral("39801d26-0556-455e-bd13-e0e03e96fb4e"));
+        object.insert(QStringLiteral("net"), QStringLiteral("quic"));
+        object.insert(QStringLiteral("tls"), QStringLiteral("tls"));
+        const QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+        const QString uri =
+            QStringLiteral("vmess://%1").arg(QString::fromLatin1(json.toBase64()));
+
+        const auto r = UriParser::parse(uri);
+        QVERIFY2(!r.ok, "Unknown VMess network must be rejected");
+        QCOMPARE(r.error.code, QStringLiteral("XE-NODE-VALUE-012"));
+        QCOMPARE(r.error.field, QStringLiteral("transport"));
     }
 
     void parsesHysteria2()

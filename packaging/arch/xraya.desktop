@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Xraya
+Comment=Xray proxy client
+Exec=xraya
+Icon=xraya
+Terminal=false
+Categories=Network;Utility;
+Keywords=proxy;xray;vless;vmess;trojan;shadowsocks;
+StartupNotify=true

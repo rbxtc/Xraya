@@ -12,7 +12,7 @@ LatencyProbe::LatencyProbe(QObject *parent)
 
 LatencyProbe::~LatencyProbe()
 {
-    teardownSocket();
+    cancel();
 }
 
 QString LatencyProbe::familyLabel(Family f)
@@ -28,8 +28,11 @@ QString LatencyProbe::familyLabel(Family f)
 void LatencyProbe::probe(const QString &host, int port)
 {
     cancel();
+    m_failure = ProbeFailure::None;
+    m_lastFamily = Family::Unknown;
 
     if (host.trimmed().isEmpty() || port < 1 || port > 65535) {
+        m_failure = ProbeFailure::Configuration;
         emit failed(QStringLiteral("节点地址或端口无效"));
         return;
     }
@@ -37,7 +40,6 @@ void LatencyProbe::probe(const QString &host, int port)
     m_host = host.trimmed();
     m_port = port;
     m_busy = true;
-    m_lastFamily = Family::Unknown;
     m_candidates.clear();
     m_attemptIndex = 0;
     m_timedOut = false;
@@ -51,14 +53,21 @@ void LatencyProbe::probe(const QString &host, int port)
         return;
     }
 
-    ++m_lookupCounter;
-    m_lookupId = m_lookupCounter;
-    const int thisId = m_lookupId;
-    QHostInfo::lookupHost(m_host, this, [this, thisId](const QHostInfo &info) {
-        if (!m_busy || thisId != m_lookupId)
+    m_lookupId = QHostInfo::lookupHost(m_host, this, [this](const QHostInfo &info) {
+        if (!m_busy || info.lookupId() != m_lookupId)
             return;
+        m_lookupId = -1;
         onResolved(info);
     });
+}
+
+void LatencyProbe::cancelLookup()
+{
+    if (m_lookupId >= 0) {
+        const int lookup = m_lookupId;
+        m_lookupId = -1;
+        QHostInfo::abortHostLookup(lookup);
+    }
 }
 
 QList<QHostAddress> LatencyProbe::preferIpv6(const QList<QHostAddress> &in)
@@ -80,14 +89,14 @@ void LatencyProbe::onResolved(const QHostInfo &info)
         return;
 
     if (info.error() != QHostInfo::NoError || info.addresses().isEmpty()) {
-        failWith(QStringLiteral("无法解析域名：%1").arg(m_host));
+        failWith(ProbeFailure::Resolution, QStringLiteral("无法解析域名：%1").arg(m_host));
         return;
     }
 
     m_candidates = preferIpv6(info.addresses());
 
     if (m_candidates.isEmpty()) {
-        failWith(QStringLiteral("域名没有可用地址"));
+        failWith(ProbeFailure::Resolution, QStringLiteral("域名没有可用地址"));
         return;
     }
 
@@ -103,12 +112,12 @@ void LatencyProbe::startBudgetTimer()
             if (!m_busy)
                 return;
             if (m_candidates.isEmpty()) {
-                failWith(QStringLiteral("超时（域名解析超过 %1 秒）")
+                failWith(ProbeFailure::Resolution, QStringLiteral("超时（域名解析超过 %1 秒）")
                              .arg(kTotalBudgetMs / 1000.0, 0, 'g', 2));
                 return;
             }
             const int tried = qMin(m_attemptIndex + 1, int(m_candidates.size()));
-            failWith(QStringLiteral("超时（已试 %1/%2 个地址）")
+            failWith(ProbeFailure::Timeout, QStringLiteral("超时（已试 %1/%2 个地址）")
                          .arg(tried)
                          .arg(m_candidates.size()));
         });
@@ -187,17 +196,21 @@ void LatencyProbe::onSocketError()
     }
 
     QString reason;
+    ProbeFailure failure = ProbeFailure::Network;
     switch (code) {
     case QAbstractSocket::HostNotFoundError:
+        failure = ProbeFailure::Resolution;
         reason = QStringLiteral("无法解析域名");
         break;
     case QAbstractSocket::ConnectionRefusedError:
+        failure = ProbeFailure::Refused;
         reason = QStringLiteral("端口拒绝连接");
         break;
     case QAbstractSocket::NetworkError:
         reason = QStringLiteral("网络不可达");
         break;
     case QAbstractSocket::SocketTimeoutError:
+        failure = ProbeFailure::Timeout;
         reason = QStringLiteral("超时（%1 秒内无应答）")
                      .arg(kTimeoutMs / 1000.0, 0, 'g', 2);
         break;
@@ -209,7 +222,7 @@ void LatencyProbe::onSocketError()
     if (m_candidates.size() > 1) {
         reason += QStringLiteral("（已试遍 IPv6 / IPv4）");
     }
-    failWith(reason);
+    failWith(failure, reason);
 }
 
 void LatencyProbe::finishWith(int rttMs)
@@ -224,7 +237,7 @@ void LatencyProbe::finishWith(int rttMs)
     emit finished(rttMs, fam);
 }
 
-void LatencyProbe::failWith(const QString &reason)
+void LatencyProbe::failWith(ProbeFailure failure, const QString &reason)
 {
     if (!m_busy)
         return;
@@ -232,6 +245,8 @@ void LatencyProbe::failWith(const QString &reason)
         m_budgetTimer->stop();
     teardownSocket();
     m_busy = false;
+    cancelLookup();
+    m_failure = failure;
     emit failed(reason);
 }
 
@@ -243,6 +258,7 @@ void LatencyProbe::cancel()
         m_budgetTimer->stop();
     teardownSocket();
     m_busy = false;
+    cancelLookup();
 }
 
 void LatencyProbe::teardownSocket()

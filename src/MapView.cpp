@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLineF>
 #include <QMouseEvent>
 #include <QLinearGradient>
 #include <QEasingCurve>
@@ -22,6 +23,13 @@
 namespace {
 
 constexpr double kMaxLatitude = 85.0;
+constexpr double kMarkerCoverEpsilon = 0.03;
+constexpr double kOriginMergeEpsilon = 0.05;
+constexpr double kAnchorVisibleSlack = 24.0;
+constexpr double kCoincidentAnchorPx = 18.0;
+constexpr double kHopBadgeSuppressPx = 18.0;
+constexpr double kHopBadgeDedupePx = 8.0;
+constexpr double kLabelCollisionMargin = 3.0;
 
 double wrapLongitude(double lon)
 {
@@ -31,6 +39,112 @@ double wrapLongitude(double lon)
         lon += 360.0;
     return lon;
 }
+
+bool nearlySameLocation(const QPointF &a, const QPointF &b, double epsilon)
+{
+    if (!std::isfinite(a.x()) || !std::isfinite(a.y())
+        || !std::isfinite(b.x()) || !std::isfinite(b.y()))
+        return false;
+    if (a.x() < -180.0 || a.x() > 180.0 || a.y() < -90.0 || a.y() > 90.0)
+        return false;
+    if (b.x() < -180.0 || b.x() > 180.0 || b.y() < -90.0 || b.y() > 90.0)
+        return false;
+    return std::abs(wrapLongitude(a.x() - b.x())) <= epsilon
+        && std::abs(a.y() - b.y()) <= epsilon;
+}
+
+class LabelLayout
+{
+public:
+    explicit LabelLayout(const QRectF &viewport) : m_viewport(viewport) {}
+
+    QRectF place(const QSizeF &size, const QPointF &anchor, qreal gap,
+                 qreal margin = kLabelCollisionMargin)
+    {
+        if (size.width() <= 0.0 || size.height() <= 0.0
+            || size.width() > m_viewport.width() || size.height() > m_viewport.height())
+            return QRectF();
+
+        const qreal w = size.width();
+        const qreal h = size.height();
+        const qreal diagonal = gap * 0.72;
+        const QPointF offsets[] = {
+            QPointF(gap, -h / 2.0),
+            QPointF(-gap - w, -h / 2.0),
+            QPointF(-w / 2.0, -gap - h),
+            QPointF(-w / 2.0, gap),
+            QPointF(diagonal, -diagonal - h),
+            QPointF(-diagonal - w, -diagonal - h),
+            QPointF(diagonal, diagonal),
+            QPointF(-diagonal - w, diagonal),
+        };
+        for (const QPointF &offset : offsets) {
+            const QRectF box = clampBox(QRectF(anchor + offset, size));
+            if (box.isNull() || collides(box, margin))
+                continue;
+            m_occupied.append(box);
+            return box;
+        }
+        return QRectF();
+    }
+
+    QRectF placeBadge(qreal radius, const QPointF &anchor, qreal margin = 2.0)
+    {
+        const qreal gap = radius + 4.0;
+        const QPointF centers[] = {
+            anchor + QPointF(gap, -gap),
+            anchor + QPointF(gap, gap),
+            anchor + QPointF(-gap, -gap),
+            anchor + QPointF(-gap, gap),
+            anchor + QPointF(gap, 0.0),
+            anchor + QPointF(-gap, 0.0),
+            anchor + QPointF(0.0, -gap),
+            anchor + QPointF(0.0, gap),
+        };
+        for (const QPointF &center : centers) {
+            const QRectF box = clampBox(QRectF(center.x() - radius, center.y() - radius,
+                                               radius * 2.0, radius * 2.0));
+            if (box.isNull() || collides(box, margin))
+                continue;
+            m_occupied.append(box);
+            return box;
+        }
+        return QRectF();
+    }
+
+    bool anchorVisible(const QPointF &anchor) const
+    {
+        return m_viewport.adjusted(-kAnchorVisibleSlack, -kAnchorVisibleSlack,
+                                   kAnchorVisibleSlack, kAnchorVisibleSlack)
+            .contains(anchor);
+    }
+
+private:
+    QRectF clampBox(const QRectF &box) const
+    {
+        const qreal w = box.width();
+        const qreal h = box.height();
+        if (w <= 0.0 || h <= 0.0
+            || w > m_viewport.width() || h > m_viewport.height())
+            return QRectF();
+        const qreal x = qBound(m_viewport.left(), box.left(), m_viewport.right() - w);
+        const qreal y = qBound(m_viewport.top(), box.top(), m_viewport.bottom() - h);
+        return QRectF(x, y, w, h);
+    }
+
+    bool collides(const QRectF &box, qreal margin) const
+    {
+        const QRectF padded = box.adjusted(-margin, -margin, margin, margin);
+        for (const QRectF &used : m_occupied) {
+            if (used.intersects(padded))
+                return true;
+        }
+        return false;
+    }
+
+    QRectF m_viewport;
+    QVector<QRectF> m_occupied;
+};
 
 } // namespace
 
@@ -118,8 +232,7 @@ bool MapView::markerCovers(const QPointF &lonLat) const
 {
     if (!m_markerActive || !validLonLat(m_marker) || !validLonLat(lonLat))
         return false;
-    const double dLon = std::abs(wrapLongitude(m_marker.x() - lonLat.x()));
-    return dLon < 0.02 && std::abs(m_marker.y() - lonLat.y()) < 0.02;
+    return nearlySameLocation(m_marker, lonLat, kMarkerCoverEpsilon);
 }
 
 void MapView::setMarker(const QPointF &lonLat, const QString &label)
@@ -163,9 +276,25 @@ void MapView::setRouteEndpoints(const QPointF &originLonLat, const QString &orig
     update();
 }
 
+void MapView::hideEvent(QHideEvent *event)
+{
+    if (m_routeAnim)
+        m_routeAnim->stop();
+    m_routeProgress = 1.0;
+    if (m_ambientAnim)
+        m_ambientAnim->stop();
+    QWidget::hideEvent(event);
+}
+
+void MapView::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    updateAmbientAnimation();
+}
+
 void MapView::startRouteAnimation()
 {
-    if (!Motion::enabled()) {
+    if (!Motion::enabled() || !isVisible() || m_contentOpacity <= 0.001) {
         if (m_routeAnim) {
             m_routeAnim->stop();
             m_routeAnim->deleteLater();
@@ -197,7 +326,8 @@ void MapView::startRouteAnimation()
 
 void MapView::updateAmbientAnimation()
 {
-    const bool wanted = Motion::enabled() && (m_markerActive || hasRoute());
+    const bool wanted = Motion::enabled() && isVisible() && m_contentOpacity > 0.001
+                        && (m_markerActive || hasRoute());
     if (!wanted) {
         if (m_ambientAnim)
             m_ambientAnim->stop();
@@ -264,13 +394,41 @@ bool MapView::hasRoute() const
     return m_routeEnabled && validLonLat(m_routeOrigin) && validLonLat(m_routeDestination);
 }
 
+void MapView::setViewportInsets(int left, int top, int right, int bottom)
+{
+    const int l = qMax(0, left);
+    const int t = qMax(0, top);
+    const int r = qMax(0, right);
+    const int b = qMax(0, bottom);
+    if (l == m_insetLeft && t == m_insetTop
+        && r == m_insetRight && b == m_insetBottom)
+        return;
+    m_insetLeft = l;
+    m_insetTop = t;
+    m_insetRight = r;
+    m_insetBottom = b;
+    update();
+}
+
 void MapView::setViewportBottomInset(int pixels)
 {
-    const int clamped = qBound(0, pixels, qMax(0, height() - 120));
-    if (clamped == m_viewportBottomInset)
-        return;
-    m_viewportBottomInset = clamped;
-    update();
+    setViewportInsets(m_insetLeft, m_insetTop, m_insetRight, pixels);
+}
+
+QRect MapView::visibleViewportRect() const
+{
+    const QRect bounds = rect();
+    if (bounds.isEmpty())
+        return bounds;
+    const int minW = qMin(120, bounds.width());
+    const int minH = qMin(120, bounds.height());
+    const int maxHorizontal = qMax(0, bounds.width() - minW);
+    const int maxVertical = qMax(0, bounds.height() - minH);
+    const int left = qBound(0, m_insetLeft, maxHorizontal);
+    const int right = qBound(0, m_insetRight, maxHorizontal - left);
+    const int top = qBound(0, m_insetTop, maxVertical);
+    const int bottom = qBound(0, m_insetBottom, maxVertical - top);
+    return bounds.adjusted(left, top, -right, -bottom);
 }
 
 void MapView::centerOn(double lon, double lat, double zoom)
@@ -281,9 +439,9 @@ void MapView::centerOn(double lon, double lat, double zoom)
     const QPointF n = project(lon, lat);
     const double w = width() * m_zoom;
     const double h = height() * m_zoom;
-    const double visibleBottom = qMax(120.0, static_cast<double>(height() - m_viewportBottomInset));
-    const double centeredOriginX = width() / 2.0 - n.x() * w;
-    const double centeredOriginY = visibleBottom / 2.0 - n.y() * h;
+    const QPointF focus = QRectF(visibleViewportRect()).center();
+    const double centeredOriginX = focus.x() - n.x() * w;
+    const double centeredOriginY = focus.y() - n.y() * h;
     m_pan = QPointF(centeredOriginX - (width() - w) / 2.0,
                     centeredOriginY - (height() - h) / 2.0);
 
@@ -358,7 +516,14 @@ void MapView::setContentOpacity(qreal opacity)
     const qreal clamped = qBound(0.0, opacity, 1.0);
     if (qFuzzyCompare(clamped, m_contentOpacity))
         return;
+    const bool wasVisible = m_contentOpacity > 0.001;
     m_contentOpacity = clamped;
+    if (wasVisible != (clamped > 0.001))
+        updateAmbientAnimation();
+    if (clamped <= 0.001) {
+        m_displayedLabelCount = 0;
+        m_displayedHopBadgeCount = 0;
+    }
     update();
 }
 
@@ -389,12 +554,13 @@ void MapView::drawRoute(QPainter &painter, const Theme::Palette &theme, bool dra
     if (!hasRoute())
         return;
 
+    const QPointF viewportCenter = QRectF(visibleViewportRect()).center();
     const QPointF origin = copyNearestTo(
-        toScreen(project(m_routeOrigin.x(), m_routeOrigin.y())), width() / 2.0);
+        toScreen(project(m_routeOrigin.x(), m_routeOrigin.y())), viewportCenter.x());
     const QPointF destination = copyNearestTo(
         toScreen(project(m_routeDestination.x(), m_routeDestination.y())), origin.x());
 
-    const QColor previewInk(0x8F, 0x96, 0xA3);
+    const QColor previewInk = theme.mapLabelTextDim;
     const QColor accent = m_routePreview ? previewInk : m_accentColor;
     const QColor lineColor(accent.red(), accent.green(), accent.blue(),
                            m_routePreview ? 150 : 200);
@@ -474,71 +640,15 @@ void MapView::drawRoute(QPainter &painter, const Theme::Palette &theme, bool dra
         painter.setPen(QPen(accent.lighter(145), 1.5));
         painter.drawEllipse(destination, 4.5, 4.5);
     }
-
-    QFont font = painter.font();
-    font.setPointSize(9);
-    painter.setFont(font);
-    const QFontMetricsF metrics(font);
-    const QRectF viewport(this->rect());
-
-    auto drawLabel = [&](const QRectF &box, const QString &text) {
-        if (text.isEmpty() || !viewport.intersects(box))
-            return;
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(theme.mapLabelBg);
-        painter.drawRoundedRect(box, 5, 5);
-        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRoundedRect(box, 5, 5);
-        painter.setPen(m_routePreview ? QColor(0x8F, 0x96, 0xA3) : theme.mapLabelText);
-        painter.drawText(box, Qt::AlignCenter, text);
-    };
-
-    QRectF destinationBox;
-    bool hasDestinationBox = false;
-    if (showDestination
-        && !(markerAtDestination && !m_markerLabel.isEmpty())
-        && !m_routeDestinationLabel.isEmpty()) {
-        const QRectF textRect = metrics.boundingRect(m_routeDestinationLabel);
-        destinationBox = QRectF(destination.x() + 12.0,
-                                destination.y() - (textRect.height() + 6.0) / 2.0,
-                                textRect.width() + 12.0, textRect.height() + 6.0);
-        if (destinationBox.right() > width() - 2.0)
-            destinationBox.moveLeft(destination.x() - 12.0 - destinationBox.width());
-        hasDestinationBox = true;
-        drawLabel(destinationBox, m_routeDestinationLabel);
-    }
-
-    const QString originText = m_routeOriginLabel.isEmpty()
-        ? QStringLiteral("本机") : m_routeOriginLabel;
-    const QRectF originTextRect = metrics.boundingRect(originText);
-    QRectF originBox(origin.x() - (originTextRect.width() + 12.0) / 2.0,
-                     origin.y() - 14.0 - (originTextRect.height() + 6.0),
-                     originTextRect.width() + 12.0, originTextRect.height() + 6.0);
-    if (hasDestinationBox && originBox.intersects(destinationBox))
-        originBox.moveBottom(destinationBox.top() - 4.0);
-    if (originBox.top() < 2.0)
-        originBox.moveTop(origin.y() + 14.0);
-    drawLabel(originBox, originText);
 }
 
-void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
+QVector<QPointF> MapView::hopScreenPoints(QVector<bool> &drawable) const
 {
-    if (!m_showHopRoute)
-        return;
-
-    int validCount = 0;
-    for (const RoutePoint &hop : m_routeHops) {
-        if (hop.valid && validLonLat(QPointF(hop.lon, hop.lat)))
-            ++validCount;
-    }
-    if (validCount < 2)
-        return;
-
     const int count = m_routeHops.size();
     QVector<QPointF> screen(count);
-    QVector<bool> drawable(count, false);
+    drawable = QVector<bool>(count, false);
 
+    const QPointF center = QRectF(visibleViewportRect()).center();
     QPointF previous;
     bool inSegment = false;
     for (int i = 0; i < count; ++i) {
@@ -551,25 +661,53 @@ void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
         const QPointF base = toScreen(project(hop.lon, hop.lat));
         const QPointF point = inSegment
             ? copyNearestTo(base, previous.x())
-            : copyNearestTo(base, width() / 2.0);
+            : copyNearestTo(base, center.x());
         screen[i] = point;
         drawable[i] = true;
         previous = point;
         inSegment = true;
     }
+    return screen;
+}
+
+void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
+{
+    Q_UNUSED(theme)
+    if (!m_showHopRoute)
+        return;
+
+    QVector<bool> drawable;
+    const QVector<QPointF> screen = hopScreenPoints(drawable);
+
+    int validCount = 0;
+    for (bool isDrawable : drawable) {
+        if (isDrawable)
+            ++validCount;
+    }
+    if (validCount < 2)
+        return;
 
     const QColor accent = m_accentColor;
     const QColor lineColor(accent.red(), accent.green(), accent.blue(), 200);
     const QColor glowColor(accent.red(), accent.green(), accent.blue(), 50);
 
     QPainterPath path;
-    for (int i = 0; i < count; ++i) {
-        if (!drawable.at(i))
+    QPointF lastPoint;
+    bool hasPoint = false;
+    for (int i = 0; i < screen.size(); ++i) {
+        if (!drawable.at(i)) {
+            hasPoint = false;
             continue;
-        if (i == 0 || !drawable.at(i - 1))
-            path.moveTo(screen.at(i));
+        }
+        const QPointF &point = screen.at(i);
+        if (hasPoint && QLineF(lastPoint, point).length() < 0.5)
+            continue;
+        if (hasPoint)
+            path.lineTo(point);
         else
-            path.lineTo(screen.at(i));
+            path.moveTo(point);
+        lastPoint = point;
+        hasPoint = true;
     }
 
     painter.setBrush(Qt::NoBrush);
@@ -578,16 +716,21 @@ void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
     painter.setPen(QPen(lineColor, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawPath(path);
 
-    QFont font = painter.font();
-    font.setPointSize(7);
-    painter.setFont(font);
-    const QFontMetricsF metrics(font);
-    const QRectF viewport(this->rect());
-
-    for (int i = 0; i < count; ++i) {
+    QVector<QPointF> drawnDots;
+    for (int i = 0; i < screen.size(); ++i) {
         if (!drawable.at(i))
             continue;
-        const QPointF point = screen.at(i);
+        const QPointF &point = screen.at(i);
+        bool duplicate = false;
+        for (const QPointF &seen : drawnDots) {
+            if (QLineF(seen, point).length() < 1.5) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        drawnDots.append(point);
 
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 70));
@@ -595,14 +738,221 @@ void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
         painter.setBrush(accent);
         painter.setPen(QPen(accent.lighter(145), 1.0));
         painter.drawEllipse(point, 3.0, 3.0);
+    }
+}
+
+void MapView::drawOverlayLabels(QPainter &painter, const Theme::Palette &theme)
+{
+    const QRectF viewport = QRectF(visibleViewportRect());
+    if (viewport.width() <= 1.0 || viewport.height() <= 1.0)
+        return;
+
+    LabelLayout layout(viewport);
+    const QPointF focus = viewport.center();
+
+    const bool routeActive = hasRoute();
+    const bool showDestination = routeActive
+        && (m_showHopRoute || m_routeProgress >= 0.999);
+
+    QPointF originScreen;
+    QPointF destinationScreen;
+    if (routeActive) {
+        originScreen = copyNearestTo(
+            toScreen(project(m_routeOrigin.x(), m_routeOrigin.y())), focus.x());
+        destinationScreen = copyNearestTo(
+            toScreen(project(m_routeDestination.x(), m_routeDestination.y())),
+            originScreen.x());
+    }
+
+    const bool localValid = m_localActive && validLonLat(m_localOrigin);
+    QPointF localScreen;
+    if (localValid) {
+        localScreen = copyNearestTo(
+            toScreen(project(m_localOrigin.x(), m_localOrigin.y())), focus.x());
+    }
+
+    const bool markerShown = m_markerActive && validLonLat(m_marker);
+    QPointF markerScreen;
+    if (markerShown) {
+        if (routeActive && markerCovers(m_routeDestination))
+            markerScreen = destinationScreen;
+        else
+            markerScreen = copyNearestTo(
+                toScreen(project(m_marker.x(), m_marker.y())), focus.x());
+    }
+
+    auto drawLabelBox = [&](const QRectF &box, const QString &text, const QColor &textColor,
+                            qreal radius) {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(theme.mapLabelBg);
+        painter.drawRoundedRect(box, radius, radius);
+        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRoundedRect(box, radius, radius);
+        painter.setPen(textColor);
+        painter.drawText(box, Qt::AlignCenter, text);
+    };
+
+    bool markerLabelDrawn = false;
+    if (markerShown && !m_markerLabel.isEmpty() && layout.anchorVisible(markerScreen)) {
+        QFont font = painter.font();
+        font.setPointSize(10);
+        painter.setFont(font);
+        const QFontMetricsF metrics(font);
+        const QRectF textRect = metrics.boundingRect(m_markerLabel).adjusted(-8, -4, 8, 4);
+        const QRectF box = layout.place(textRect.size(), markerScreen, 16.0);
+        if (!box.isNull()) {
+            drawLabelBox(box, m_markerLabel, theme.mapLabelText, 6.0);
+            ++m_displayedLabelCount;
+            markerLabelDrawn = true;
+        }
+    }
+
+    const bool markerHidesDestinationLabel = markerShown
+        && markerCovers(m_routeDestination) && !m_markerLabel.isEmpty();
+    if (showDestination && !markerHidesDestinationLabel
+        && !m_routeDestinationLabel.isEmpty() && layout.anchorVisible(destinationScreen)) {
+        QFont font = painter.font();
+        font.setPointSize(9);
+        painter.setFont(font);
+        const QFontMetricsF metrics(font);
+        const QRectF textRect = metrics.boundingRect(m_routeDestinationLabel);
+        const QSizeF size(textRect.width() + 12.0, textRect.height() + 6.0);
+        const QRectF box = layout.place(size, destinationScreen, 14.0);
+        if (!box.isNull()) {
+            drawLabelBox(box, m_routeDestinationLabel,
+                         m_routePreview ? theme.mapLabelTextDim : theme.mapLabelText, 5.0);
+            ++m_displayedLabelCount;
+        }
+    }
+
+    struct OriginLabel
+    {
+        QPointF anchor;
+        QString text;
+        bool local = false;
+        bool preview = false;
+    };
+    QVector<OriginLabel> originLabels;
+    const bool mergeOrigins = routeActive && localValid
+        && nearlySameLocation(m_routeOrigin, m_localOrigin, kOriginMergeEpsilon);
+    if (routeActive) {
+        if (mergeOrigins) {
+            OriginLabel label;
+            label.anchor = originScreen;
+            if (!m_localLabel.isEmpty())
+                label.text = m_localLabel;
+            else if (!m_routeOriginLabel.isEmpty())
+                label.text = m_routeOriginLabel;
+            else
+                label.text = QStringLiteral("本地");
+            label.preview = m_routePreview;
+            originLabels.append(label);
+        } else {
+            OriginLabel routeLabel;
+            routeLabel.anchor = originScreen;
+            routeLabel.text = m_routeOriginLabel.isEmpty()
+                ? QStringLiteral("本机") : m_routeOriginLabel;
+            routeLabel.preview = m_routePreview;
+            originLabels.append(routeLabel);
+            if (localValid) {
+                OriginLabel localLabel;
+                localLabel.anchor = localScreen;
+                localLabel.text = m_localLabel.isEmpty()
+                    ? QStringLiteral("本地") : m_localLabel;
+                localLabel.local = true;
+                originLabels.append(localLabel);
+            }
+        }
+    } else if (localValid) {
+        OriginLabel localLabel;
+        localLabel.anchor = localScreen;
+        localLabel.text = m_localLabel.isEmpty()
+            ? QStringLiteral("本地") : m_localLabel;
+        localLabel.local = true;
+        originLabels.append(localLabel);
+    }
+
+    for (const OriginLabel &label : originLabels) {
+        if (label.text.isEmpty() || !layout.anchorVisible(label.anchor))
+            continue;
+        if (markerLabelDrawn
+            && QLineF(label.anchor, markerScreen).length() <= kCoincidentAnchorPx)
+            continue;
+        QFont font = painter.font();
+        font.setPointSize(9);
+        painter.setFont(font);
+        const QFontMetricsF metrics(font);
+        const QRectF textRect = metrics.boundingRect(label.text);
+        const QSizeF size(textRect.width() + 12.0, textRect.height() + 6.0);
+        const QRectF box = layout.place(size, label.anchor, 12.0);
+        if (box.isNull())
+            continue;
+        const QColor textColor = label.local
+            ? theme.mapLabelTextDim
+            : (label.preview ? theme.mapLabelTextDim : theme.mapLabelText);
+        drawLabelBox(box, label.text, textColor, 5.0);
+        ++m_displayedLabelCount;
+    }
+
+    if (!m_showHopRoute)
+        return;
+
+    QVector<bool> drawable;
+    const QVector<QPointF> hopPoints = hopScreenPoints(drawable);
+    int validCount = 0;
+    for (bool isDrawable : drawable) {
+        if (isDrawable)
+            ++validCount;
+    }
+    if (validCount < 2)
+        return;
+
+    QVector<QPointF> suppressedAnchors;
+    if (routeActive) {
+        suppressedAnchors.append(originScreen);
+        suppressedAnchors.append(destinationScreen);
+    } else if (localValid) {
+        suppressedAnchors.append(localScreen);
+    }
+    if (markerShown)
+        suppressedAnchors.append(markerScreen);
+
+    QFont font = painter.font();
+    font.setPointSize(7);
+    painter.setFont(font);
+    const QFontMetricsF metrics(font);
+    QVector<QPointF> visitedPoints;
+    for (int i = 0; i < hopPoints.size(); ++i) {
+        if (!drawable.at(i))
+            continue;
+        const QPointF point = hopPoints.at(i);
+        bool duplicate = false;
+        for (const QPointF &seen : visitedPoints) {
+            if (QLineF(seen, point).length() <= kHopBadgeDedupePx) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+            continue;
+        visitedPoints.append(point);
+
+        bool nearAnchor = false;
+        for (const QPointF &anchor : suppressedAnchors) {
+            if (QLineF(anchor, point).length() <= kHopBadgeSuppressPx) {
+                nearAnchor = true;
+                break;
+            }
+        }
+        if (nearAnchor || !layout.anchorVisible(point))
+            continue;
 
         const QString number = QString::number(i + 1);
         const QRectF textRect = metrics.boundingRect(number);
-        const double radius = qMax(textRect.width(), textRect.height()) / 2.0 + 4.0;
-        const QPointF badge = point + QPointF(10.0, -10.0);
-        const QRectF badgeBox(badge.x() - radius, badge.y() - radius,
-                              radius * 2.0, radius * 2.0);
-        if (!viewport.intersects(badgeBox))
+        const qreal radius = qMax(textRect.width(), textRect.height()) / 2.0 + 4.0;
+        const QRectF badgeBox = layout.placeBadge(radius, point);
+        if (badgeBox.isNull())
             continue;
 
         painter.setPen(Qt::NoPen);
@@ -613,12 +963,16 @@ void MapView::drawHopRoute(QPainter &painter, const Theme::Palette &theme)
         painter.drawEllipse(badgeBox);
         painter.setPen(theme.mapLabelText);
         painter.drawText(badgeBox, Qt::AlignCenter, number);
+        ++m_displayedHopBadgeCount;
     }
 }
 
 void MapView::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event)
+
+    m_displayedLabelCount = 0;
+    m_displayedHopBadgeCount = 0;
 
     if (m_contentOpacity <= 0.001)
         return;
@@ -697,10 +1051,16 @@ void MapView::paintEvent(QPaintEvent *event)
     if (m_routeEnabled)
         drawRoute(painter, theme, !m_showHopRoute);
 
-    if (m_localActive && validLonLat(m_localOrigin)) {
+    const bool routeActive = hasRoute();
+    const QPointF viewportCenter = QRectF(visibleViewportRect()).center();
+    const bool localValid = m_localActive && validLonLat(m_localOrigin);
+    const bool localMergedWithRoute = routeActive && localValid
+        && nearlySameLocation(m_routeOrigin, m_localOrigin, kOriginMergeEpsilon);
+
+    if (localValid && !localMergedWithRoute) {
         QPointF base = toScreen(project(m_localOrigin.x(), m_localOrigin.y()));
-        base = copyNearestTo(base, width() / 2.0);
-        const QColor localInk(0x8F, 0x96, 0xA3);
+        base = copyNearestTo(base, viewportCenter.x());
+        const QColor localInk = theme.mapLabelTextDim;
         painter.setPen(Qt::NoPen);
         painter.setBrush(QColor(localInk.red(), localInk.green(), localInk.blue(), 34));
         painter.drawEllipse(base, 10.0, 10.0);
@@ -708,85 +1068,45 @@ void MapView::paintEvent(QPaintEvent *event)
         painter.setPen(QPen(QColor(localInk.red(), localInk.green(), localInk.blue(), 190),
                             1.6));
         painter.drawEllipse(base, 5.0, 5.0);
-        painter.setBrush(QColor(theme.mapLabelBg.red(), theme.mapLabelBg.green(),
-                                theme.mapLabelBg.blue(), 200));
-        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
-        const QString text = m_localLabel.isEmpty() ? QStringLiteral("本地") : m_localLabel;
-        QFont labelFont = painter.font();
-        labelFont.setPointSize(9);
-        painter.setFont(labelFont);
-        const QFontMetricsF labelMetrics(labelFont);
-        const QRectF textRect = labelMetrics.boundingRect(text);
-        QRectF box(base.x() + 10.0, base.y() - (textRect.height() + 6.0) / 2.0,
-                   textRect.width() + 12.0, textRect.height() + 6.0);
-        if (box.right() > width() - 2.0)
-            box.moveLeft(base.x() - 10.0 - box.width());
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor(theme.mapLabelBg.red(), theme.mapLabelBg.green(),
-                                theme.mapLabelBg.blue(), 210));
-        painter.drawRoundedRect(box, 5, 5);
-        painter.setPen(QPen(theme.mapLabelBorder, 1.0));
-        painter.setBrush(Qt::NoBrush);
-        painter.drawRoundedRect(box, 5, 5);
-        painter.setPen(localInk);
-        painter.drawText(box, Qt::AlignCenter, text);
     }
 
-    if (m_markerActive && m_marker.x() >= -180.0 && m_marker.y() >= -90.0) {
-        QPointF base = toScreen(project(m_marker.x(), m_marker.y()));
-        while (base.x() < 0)
-            base.rx() += worldW;
-        while (base.x() >= worldW)
-            base.rx() -= worldW;
-        const QPointF center = base;
+    if (m_markerActive && validLonLat(m_marker)) {
+        QPointF center;
+        if (routeActive && markerCovers(m_routeDestination)) {
+            const QPointF origin = copyNearestTo(
+                toScreen(project(m_routeOrigin.x(), m_routeOrigin.y())),
+                viewportCenter.x());
+            center = copyNearestTo(
+                toScreen(project(m_routeDestination.x(), m_routeDestination.y())),
+                origin.x());
+        } else {
+            center = copyNearestTo(
+                toScreen(project(m_marker.x(), m_marker.y())), viewportCenter.x());
+        }
 
         const QColor accent = m_accentColor;
         const QColor haloNear = QColor(accent.red(), accent.green(), accent.blue(), 90);
         const QColor haloFar = QColor(accent.red(), accent.green(), accent.blue(), 40);
         const QColor ringColor = accent.lighter(145);
 
-        if (m_markerActive) {
-            constexpr qreal kTwoPi = 6.28318530717958647692;
-            const qreal breath = 0.5 - 0.5 * std::cos(m_ambientPhase * kTwoPi);
-            QColor breathingFar = haloFar;
-            breathingFar.setAlpha(qRound(40 + 38 * breath));
-            QColor breathingNear = haloNear;
-            breathingNear.setAlpha(qRound(90 - 22 * breath));
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(breathingFar);
-            painter.drawEllipse(center, 14.0 + 7.0 * breath, 14.0 + 7.0 * breath);
-            painter.setBrush(breathingNear);
-            painter.drawEllipse(center, 8.0, 8.0);
-        }
+        constexpr qreal kTwoPi = 6.28318530717958647692;
+        const qreal breath = 0.5 - 0.5 * std::cos(m_ambientPhase * kTwoPi);
+        QColor breathingFar = haloFar;
+        breathingFar.setAlpha(qRound(40 + 38 * breath));
+        QColor breathingNear = haloNear;
+        breathingNear.setAlpha(qRound(90 - 22 * breath));
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(breathingFar);
+        painter.drawEllipse(center, 14.0 + 7.0 * breath, 14.0 + 7.0 * breath);
+        painter.setBrush(breathingNear);
+        painter.drawEllipse(center, 8.0, 8.0);
 
-        painter.setBrush(m_markerActive ? accent : theme.textTertiary);
-        painter.setPen(QPen(m_markerActive ? ringColor : theme.textTertiary.lighter(120),
-                            1.5));
+        painter.setBrush(accent);
+        painter.setPen(QPen(ringColor, 1.5));
         painter.drawEllipse(center, 4.5, 4.5);
-
-        QString markerText = m_markerLabel;
-        if (!m_markerActive && !markerText.isEmpty())
-            markerText += QStringLiteral(" (已断开)");
-
-        if (!markerText.isEmpty()) {
-            QFont font = painter.font();
-            font.setPointSize(10);
-            painter.setFont(font);
-            const QFontMetrics metrics(font);
-            const QRect textRect = metrics.boundingRect(markerText).adjusted(-8, -4, 8, 4);
-            QRectF box(center.x() + 12, center.y() - textRect.height() / 2.0,
-                       textRect.width(), textRect.height());
-
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(theme.mapLabelBg);
-            painter.drawRoundedRect(box, 6, 6);
-            painter.setPen(QPen(theme.mapLabelBorder, 1.0));
-            painter.setBrush(Qt::NoBrush);
-            painter.drawRoundedRect(box, 6, 6);
-            painter.setPen(m_markerActive ? theme.mapLabelText : theme.mapLabelTextDim);
-            painter.drawText(box, Qt::AlignCenter, markerText);
-        }
     }
+
+    drawOverlayLabels(painter, theme);
 }
 
 void MapView::wheelEvent(QWheelEvent *event)

@@ -1,5 +1,6 @@
 #include "RouteProbe.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
@@ -65,7 +66,59 @@ QString RouteProbe::findToolExecutable(const QStringList &candidates)
     return QString();
 }
 
-void RouteProbe::start(const QString &host)
+QString RouteProbe::defaultRouteInterface()
+{
+    const auto scan = [](bool requireGateway) {
+        QFile route(QStringLiteral("/proc/net/route"));
+        if (!route.open(QIODevice::ReadOnly | QIODevice::Text))
+            return QString();
+
+        QString best;
+        int bestMetric = 0x7fffffff;
+        while (!route.atEnd()) {
+            const QList<QByteArray> fields = route.readLine().trimmed().split('\t');
+            if (fields.size() < 8)
+                continue;
+            if (fields.at(1) != QByteArrayLiteral("00000000"))
+                continue;
+            if (requireGateway && fields.at(2) == QByteArrayLiteral("00000000"))
+                continue;
+            bool okFlags = false;
+            const uint flags = fields.at(3).toUInt(&okFlags, 16);
+            if (!okFlags || (flags & 0x1u) == 0)
+                continue;
+            bool okMetric = false;
+            const int metric = fields.at(6).toInt(&okMetric);
+            if (!okMetric)
+                continue;
+            const QString iface = QString::fromLocal8Bit(fields.at(0));
+            if (iface.isEmpty() || iface == QLatin1String("lo"))
+                continue;
+            // Never pick the capture TUN/TAP device itself as the bypass
+            // interface; TUN devices expose tun_flags in sysfs.
+            if (iface.startsWith(QLatin1String("xraya-tun"))
+                || QFileInfo::exists(QStringLiteral("/sys/class/net/%1/tun_flags").arg(iface))) {
+                continue;
+            }
+            if (metric < bestMetric) {
+                bestMetric = metric;
+                best = iface;
+            }
+        }
+        return best;
+    };
+
+    // A physical default route normally has a non-zero gateway; TUN routes
+    // are device routes with gateway 0.0.0.0. Fall back to a gateway-less
+    // route only when no gateway route exists (e.g. point-to-point links).
+    QString iface = scan(true);
+    if (iface.isEmpty()) {
+        iface = scan(false);
+    }
+    return iface;
+}
+
+void RouteProbe::start(const QString &host, const QString &interfaceName)
 {
     cancel();
 
@@ -93,6 +146,9 @@ void RouteProbe::start(const QString &host)
 
     QStringList args;
     if (m_toolName == QStringLiteral("traceroute")) {
+        const QString iface = interfaceName.trimmed();
+        if (!iface.isEmpty())
+            args << QStringLiteral("-i") << iface;
         args << QStringLiteral("-n") << QStringLiteral("-q") << QStringLiteral("1")
              << QStringLiteral("-w") << QStringLiteral("2")
              << QStringLiteral("-m") << QStringLiteral("30") << target;

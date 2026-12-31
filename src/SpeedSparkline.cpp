@@ -164,12 +164,13 @@ void SpeedSparkline::paintEvent(QPaintEvent *event)
         const qsizetype count = samples.size();
         if (count == 0)
             return QPainterPath();
-        const qreal stepX = count > 1 ? r.width() / static_cast<qreal>(count - 1) : 0.0;
         // Right-align short series inside the rolling window.
-        const qreal offset = r.width() - stepX * static_cast<qreal>(count - 1);
+        const qreal stepX = r.width() / static_cast<qreal>(qMax(1, m_capacity - 1));
+        const qreal leftEdge =
+            r.right() - stepX * static_cast<qreal>(qMax<qsizetype>(0, count - 1));
         QPainterPath path;
         for (qsizetype i = 0; i < count; ++i) {
-            const qreal x = r.left() + offset + stepX * static_cast<qreal>(i);
+            const qreal x = leftEdge + stepX * static_cast<qreal>(i);
             const qreal norm = samples[i] / peak;
             const qreal y = r.bottom() - norm * r.height();
             if (i == 0)
@@ -177,9 +178,9 @@ void SpeedSparkline::paintEvent(QPaintEvent *event)
             else
                 path.lineTo(x, y);
         }
-        if (fill) {
+        if (fill && count > 1) {
             path.lineTo(r.right(), r.bottom());
-            path.lineTo(r.left() + offset, r.bottom());
+            path.lineTo(leftEdge, r.bottom());
             path.closeSubpath();
         }
         return path;
@@ -199,6 +200,11 @@ void SpeedSparkline::paintEvent(QPaintEvent *event)
     painter.setBrush(Qt::NoBrush);
     painter.setPen(QPen(line, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     painter.drawPath(downLine);
+    if (m_downSamples.size() == 1) {
+        const qreal y = r.bottom() - (m_downSamples.first() / peak) * r.height();
+        painter.setPen(QPen(line, 2.2, Qt::SolidLine, Qt::RoundCap));
+        painter.drawPoint(QPointF(r.right(), y));
+    }
 
     if (m_dualSeries && !m_upSamples.isEmpty()) {
         const QPainterPath upPath = buildPath(m_upSamples, false);
@@ -206,5 +212,10 @@ void SpeedSparkline::paintEvent(QPaintEvent *event)
         upColor.setAlpha(m_running ? 210 : 90);
         painter.setPen(QPen(upColor, 1.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         painter.drawPath(upPath);
+        if (m_upSamples.size() == 1) {
+            const qreal y = r.bottom() - (m_upSamples.first() / peak) * r.height();
+            painter.setPen(QPen(upColor, 2.0, Qt::SolidLine, Qt::RoundCap));
+            painter.drawPoint(QPointF(r.right(), y));
+        }
     }
 }

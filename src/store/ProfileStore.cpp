@@ -6,6 +6,8 @@
 #include "Paths.h"
 
 #include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -77,30 +79,68 @@ bool ProfileStore::load()
     m_subscriptions.clear();
     m_truncated = false;
     m_legacyMigrated = false;
+    m_lastSaveError.clear();
 
     const QString path = Paths::profilesFile();
     auto doc = JsonStore::load(path);
 
+    QString primaryError;
     if (!doc) {
-        AppLog::instance().warn(
-            QStringLiteral("profiles.json 读取失败，按空数据继续：%1").arg(doc.error()));
-        m_loaded = true;
-        emit loaded();
-        return false;
+        primaryError = doc.error();
+    } else if (!doc->isNull() && !doc->isObject()) {
+        primaryError = QStringLiteral("%1 root is not a JSON object").arg(path);
+    }
+
+    if (!primaryError.isEmpty()) {
+        const QString backupPath = path + QStringLiteral(".bak");
+        auto backup = JsonStore::load(backupPath);
+        QString backupError;
+        if (!backup) {
+            backupError = backup.error();
+        } else if (backup->isNull()) {
+            backupError = QStringLiteral("backup file does not exist");
+        } else if (!backup->isObject()) {
+            backupError = QStringLiteral("backup root is not a JSON object");
+        }
+
+        if (backup && backup->isObject()) {
+            doc = backup;
+            AppLog::instance().warn(
+                QStringLiteral("Failed to load profiles.json (%1); recovered from profiles.json.bak")
+                    .arg(primaryError));
+
+            if (QFileInfo::exists(path)) {
+                const QString quarantine = path + QStringLiteral(".corrupt-")
+                    + QString::number(QDateTime::currentMSecsSinceEpoch());
+                if (!QFile::rename(path, quarantine)) {
+                    AppLog::instance().warn(
+                        QStringLiteral("Failed to quarantine invalid profiles.json before restore"));
+                }
+            }
+            if (!QFileInfo::exists(path)) {
+                if (auto restored = JsonStore::save(path, *doc); !restored) {
+                    AppLog::instance().warn(
+                        QStringLiteral("Failed to write recovered profiles.json: %1")
+                            .arg(restored.error()));
+                }
+            }
+        } else {
+            AppLog::instance().warn(
+                QStringLiteral("Failed to load profiles.json (%1); backup unavailable (%2); "
+                               "continuing with empty data")
+                    .arg(primaryError, backupError));
+            m_loaded = true;
+            rememberSavedState();
+            emit loaded();
+            return false;
+        }
     }
 
     if (doc->isNull()) {
         m_loaded = true;
+        rememberSavedState();
         emit loaded();
         return true;
-    }
-
-    if (!doc->isObject()) {
-        AppLog::instance().warn(
-            QStringLiteral("profiles.json 顶层不是对象，按空数据继续（文件：%1）").arg(path));
-        m_loaded = true;
-        emit loaded();
-        return false;
     }
 
     const QJsonObject root = doc->object();
@@ -117,7 +157,12 @@ bool ProfileStore::load()
     for (const QJsonValue &v : nodes) {
         if (!v.isObject())
             continue;
-        Profile p = Profile::fromJson(v.toObject());
+        const QJsonObject node = v.toObject();
+        Profile p = Profile::fromJson(node);
+        if (node.contains(QLatin1String("supported"))
+            && !node.value(QLatin1String("supported")).toBool(true)) {
+            p.supported = false;
+        }
         m_profiles.append(p);
     }
 
@@ -129,7 +174,7 @@ bool ProfileStore::load()
         m_subscriptions.append(Subscription::fromJson(v.toObject()));
     }
 
-    if (m_subscriptions.isEmpty() && !isLegacyV1) {
+    if (!root.contains(QLatin1String(kKeySubscriptions)) && !isLegacyV1) {
         auto subsDoc = JsonStore::load(Paths::subsFile());
         if (subsDoc && subsDoc->isObject()) {
             const QJsonArray arr =
@@ -164,53 +209,60 @@ bool ProfileStore::load()
         }
         m_legacyMigrated = true;
         AppLog::instance().info(
-            QStringLiteral("已把 version 1 旧数据迁移为订阅「%1」（%2 个节点）")
+            QStringLiteral("Migrated version 1 data to subscription \"%1\" (%2 profiles)")
                 .arg(legacy.name)
                 .arg(m_profiles.size()));
     }
 
+    QSet<QString> profileIds;
     int filled = 0;
     for (Profile &p : m_profiles) {
         if (p.subscriptionId.isEmpty()) {
             p.subscriptionId = manualSubscriptionId();
             ++filled;
         }
-        if (p.id.isEmpty()) {
+        if (p.id.isEmpty() || profileIds.contains(p.id)) {
             p.id = newUuid();
             ++filled;
         }
+        profileIds.insert(p.id);
         if (!p.createdAt.isValid())
             p.createdAt = QDateTime::currentDateTimeUtc();
         if (!p.updatedAt.isValid())
             p.updatedAt = p.createdAt;
-        p.supported = isKernelSupported(p.protocol);
+        p.supported = p.supported && isKernelSupported(p.protocol);
     }
     if (filled > 0) {
         AppLog::instance().info(
-            QStringLiteral("载入时补齐了 %1 个缺失的身份字段（id / subscriptionId）").arg(filled));
+            QStringLiteral("Repaired %1 missing or duplicate identity fields during load (id / subscriptionId)")
+                .arg(filled));
     }
 
     if (m_profiles.size() > kMaxProfiles) {
-        AppLog::instance().warn(QStringLiteral("profiles.json 超过 %1 条，已截断（原 %2 条）")
-                                    .arg(kMaxProfiles)
-                                    .arg(m_profiles.size()));
+        AppLog::instance().warn(
+            QStringLiteral("profiles.json exceeded %1 profiles; truncated from %2")
+                .arg(kMaxProfiles)
+                .arg(m_profiles.size()));
         m_profiles.resize(kMaxProfiles);
         m_truncated = true;
     }
     if (m_subscriptions.size() > kMaxSubscriptions) {
-        AppLog::instance().warn(QStringLiteral("subscriptions 超过 %1 条，已截断（原 %2 条）")
-                                    .arg(kMaxSubscriptions)
-                                    .arg(m_subscriptions.size()));
+        AppLog::instance().warn(
+            QStringLiteral("subscriptions exceeded %1 records; truncated from %2")
+                .arg(kMaxSubscriptions)
+                .arg(m_subscriptions.size()));
         m_subscriptions.resize(kMaxSubscriptions);
     }
 
     const int orphans = purgeOrphansImpl();
     if (orphans > 0) {
         AppLog::instance().warn(
-            QStringLiteral("清理了 %1 个孤儿节点（所属订阅已不存在）").arg(orphans));
+            QStringLiteral("Removed %1 orphan profiles whose subscription no longer exists")
+                .arg(orphans));
     }
 
     m_loaded = true;
+    rememberSavedState();
     emit loaded();
     return true;
 }
@@ -218,8 +270,12 @@ bool ProfileStore::load()
 QJsonObject ProfileStore::toJsonObject() const
 {
     QJsonArray profileArray;
-    for (const Profile &p : m_profiles)
-        profileArray.append(p.toJson());
+    for (const Profile &p : m_profiles) {
+        QJsonObject object = p.toJson();
+        object.insert(QStringLiteral("supported"),
+                      p.supported && isKernelSupported(p.protocol));
+        profileArray.append(object);
+    }
 
     QJsonArray subArray;
     for (const Subscription &s : m_subscriptions) {
@@ -243,17 +299,34 @@ bool ProfileStore::save()
 {
     const QString path = Paths::profilesFile();
 
-    JsonStore::backup(path);
-
-    auto saved = JsonStore::save(path, QJsonDocument(toJsonObject()));
+    auto saved = JsonStore::saveWithBackup(path, QJsonDocument(toJsonObject()));
     if (!saved) {
+        m_lastSaveError = saved.error();
         const QString msg =
-            QStringLiteral("节点保存失败（%1）：%2").arg(path, saved.error());
+            QStringLiteral("Failed to save profiles (%1): %2").arg(path, saved.error());
         AppLog::instance().error(msg);
+        restoreSavedState();
         emit saveFailed(saved.error());
+        emit changed();
         return false;
     }
+    m_lastSaveError.clear();
+    rememberSavedState();
     return true;
+}
+
+void ProfileStore::rememberSavedState()
+{
+    m_savedProfiles = m_profiles;
+    m_savedSubscriptions = m_subscriptions;
+    m_savedTruncated = m_truncated;
+}
+
+void ProfileStore::restoreSavedState()
+{
+    m_profiles = m_savedProfiles;
+    m_subscriptions = m_savedSubscriptions;
+    m_truncated = m_savedTruncated;
 }
 
 QVector<Profile> ProfileStore::profiles() const
@@ -282,6 +355,16 @@ const Profile *ProfileStore::find(const QString &profileId) const
     return nullptr;
 }
 
+bool ProfileStore::updateLatency(const Profile &target, int rttMs)
+{
+    const Profile *current = find(target.id);
+    if (!current || dedupKey(*current) != dedupKey(target))
+        return false;
+    const auto index = current - m_profiles.constData();
+    m_profiles[index].latencyMs = rttMs >= 0 ? QVariant(rttMs) : QVariant();
+    return true;
+}
+
 int ProfileStore::count() const
 {
     return static_cast<int>(m_profiles.size());
@@ -289,10 +372,39 @@ int ProfileStore::count() const
 
 QString ProfileStore::dedupKey(const Profile &p)
 {
-    return QStringLiteral("%1|%2|%3")
-        .arg(p.server.trimmed().toLower())
-        .arg(p.port)
-        .arg(static_cast<int>(p.protocol));
+    QJsonObject identity;
+    identity.insert(QStringLiteral("protocol"), static_cast<int>(p.protocol));
+    identity.insert(QStringLiteral("server"), p.server.trimmed().toLower());
+    identity.insert(QStringLiteral("port"), p.port);
+    identity.insert(QStringLiteral("credentialId"), p.credentialId);
+    identity.insert(QStringLiteral("credentialPw"), p.credentialPw);
+    identity.insert(QStringLiteral("ssMethod"), p.ssMethod);
+    identity.insert(QStringLiteral("alterId"), p.alterId);
+    identity.insert(QStringLiteral("encryption"), p.encryption);
+    identity.insert(QStringLiteral("flow"), p.flow);
+    identity.insert(QStringLiteral("transport"), static_cast<int>(p.transport));
+    identity.insert(QStringLiteral("security"), static_cast<int>(p.security));
+    identity.insert(QStringLiteral("sni"), p.sni);
+    identity.insert(QStringLiteral("alpn"), QJsonArray::fromStringList(p.alpn));
+    identity.insert(QStringLiteral("fingerprint"), p.fingerprint);
+    identity.insert(QStringLiteral("publicKey"), p.publicKey);
+    identity.insert(QStringLiteral("shortId"), p.shortId);
+    identity.insert(QStringLiteral("spiderX"), p.spiderX);
+    identity.insert(QStringLiteral("wsPath"), p.wsPath);
+    identity.insert(QStringLiteral("wsHost"), p.wsHost);
+    identity.insert(QStringLiteral("grpcServiceName"), p.grpcServiceName);
+    identity.insert(QStringLiteral("grpcMultiMode"), p.grpcMultiMode);
+    identity.insert(QStringLiteral("xhttpMode"), p.xhttpMode);
+    identity.insert(QStringLiteral("xhttpPath"), p.xhttpPath);
+    identity.insert(QStringLiteral("xhttpHost"), p.xhttpHost);
+    identity.insert(QStringLiteral("xhttpExtra"), p.xhttpExtra);
+    identity.insert(QStringLiteral("httpupgradePath"), p.httpupgradePath);
+    identity.insert(QStringLiteral("httpupgradeHost"), p.httpupgradeHost);
+    identity.insert(QStringLiteral("echConfigList"), p.echConfigList);
+    identity.insert(QStringLiteral("supported"), p.supported);
+    identity.insert(QStringLiteral("unsupportedScheme"), p.unsupportedScheme);
+    identity.insert(QStringLiteral("unsupportedReason"), p.unsupportedReason);
+    return QString::fromUtf8(QJsonDocument(identity).toJson(QJsonDocument::Compact));
 }
 
 Profile ProfileStore::materialize(const Profile &input, const QString &subscriptionId,
@@ -301,16 +413,16 @@ Profile ProfileStore::materialize(const Profile &input, const QString &subscript
     Profile p = input;
     const QDateTime now = QDateTime::currentDateTimeUtc();
 
-    if (p.subscriptionId.isEmpty())
-        p.subscriptionId = subscriptionId;
-    if (p.subscriptionId.isEmpty())
-        p.subscriptionId = manualSubscriptionId();
+    p.subscriptionId = subscriptionId.isEmpty() ? manualSubscriptionId() : subscriptionId;
 
     if (seed != nullptr) {
-        if (p.id.isEmpty())
-            p.id = seed->id;
+        p.id = seed->id;
         p.createdAt = seed->createdAt.isValid() ? seed->createdAt : now;
-        p.updatedAt = sameContent(input, *seed) ? (seed->updatedAt.isValid() ? seed->updatedAt : now)
+        if (dedupKey(p) != dedupKey(*seed))
+            p.latencyMs.clear();
+        else if (!p.latencyMs.isValid())
+            p.latencyMs = seed->latencyMs;
+        p.updatedAt = sameContent(p, *seed) ? (seed->updatedAt.isValid() ? seed->updatedAt : now)
                                                 : now;
     } else {
         if (p.id.isEmpty())
@@ -320,15 +432,19 @@ Profile ProfileStore::materialize(const Profile &input, const QString &subscript
         p.updatedAt = now;
     }
 
-    p.supported = isKernelSupported(p.protocol);
+    p.supported = p.supported && isKernelSupported(p.protocol);
     return p;
 }
 
-void ProfileStore::replaceSubscription(const QString &subscriptionId,
-                                       const QVector<Profile> &profiles)
+bool ProfileStore::replaceSubscription(const QString &subscriptionId,
+                                       const QVector<Profile> &profiles,
+                                       QString *error)
 {
-    if (subscriptionId.isEmpty())
-        return;
+    if (subscriptionId.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Subscription id is empty");
+        return false;
+    }
 
     m_truncated = false;
 
@@ -339,8 +455,10 @@ void ProfileStore::replaceSubscription(const QString &subscriptionId,
     }
 
     QVector<Profile> next;
+    QSet<QString> reservedIds;
     next.reserve(m_profiles.size());
-    for (const Profile &old : m_profiles) {
+    for (const Profile &old : std::as_const(m_profiles)) {
+        reservedIds.insert(old.id);
         if (old.subscriptionId != subscriptionId)
             next.append(old);
     }
@@ -357,39 +475,99 @@ void ProfileStore::replaceSubscription(const QString &subscriptionId,
             continue;
         }
         const Profile *seed = seeds.value(key, nullptr);
-        next.append(materialize(draft, subscriptionId, seed));
+        Profile stored = materialize(draft, subscriptionId, seed);
+        if (!seed && reservedIds.contains(stored.id))
+            stored.id = newUuid();
+        reservedIds.insert(stored.id);
+        next.append(std::move(stored));
     }
     m_profiles = std::move(next);
     emit changed();
+    if (error)
+        error->clear();
+    return true;
 }
 
-void ProfileStore::addProfile(const Profile &p)
+bool ProfileStore::addProfile(const Profile &p, QString *error)
 {
-    const Profile *seed = nullptr;
-    for (const Profile &old : m_profiles) {
-        if ((!p.id.isEmpty() && old.id == p.id)
-            || (old.subscriptionId == p.subscriptionId && dedupKey(old) == dedupKey(p))) {
-            seed = &old;
-            break;
+    const QString targetSubscription =
+        p.subscriptionId.isEmpty() ? manualSubscriptionId() : p.subscriptionId;
+    const Profile *seed = find(p.id);
+    const QString identity = dedupKey(p);
+    for (const Profile &old : std::as_const(m_profiles)) {
+        if (&old == seed || old.subscriptionId != targetSubscription
+            || old.port != p.port || old.protocol != p.protocol || dedupKey(old) != identity)
+            continue;
+        if (seed) {
+            if (error)
+                *error = QStringLiteral("A profile with these connection settings already exists in this group");
+            return false;
         }
+        seed = &old;
+        break;
     }
 
     if (seed != nullptr) {
         const auto index = static_cast<qsizetype>(seed - m_profiles.constData());
-        m_profiles[index] = materialize(p, p.subscriptionId, seed);
+        m_profiles[index] = materialize(p, targetSubscription, seed);
         emit changed();
-        return;
+        if (error)
+            error->clear();
+        return true;
     }
 
     if (m_profiles.size() >= static_cast<qsizetype>(kMaxProfiles)) {
         m_truncated = true;
-        AppLog::instance().warn(
-            QStringLiteral("节点数已达上限 %1，新节点未写入").arg(kMaxProfiles));
-        return;
+        const QString message =
+            QStringLiteral("Profile limit reached (%1); new profile was not added")
+                .arg(kMaxProfiles);
+        AppLog::instance().warn(message);
+        if (error)
+            *error = message;
+        return false;
     }
 
-    m_profiles.append(materialize(p, p.subscriptionId, nullptr));
+    m_profiles.append(materialize(p, targetSubscription, nullptr));
     emit changed();
+    if (error)
+        error->clear();
+    return true;
+}
+
+bool ProfileStore::addProfileAndSave(const Profile &p, QString *error)
+{
+    if (!addProfile(p, error))
+        return false;
+    if (!save()) {
+        if (error) {
+            *error = m_lastSaveError.isEmpty()
+                         ? QStringLiteral("Failed to save profile store")
+                         : m_lastSaveError;
+        }
+        return false;
+    }
+    if (error)
+        error->clear();
+    return true;
+}
+
+bool ProfileStore::replaceSubscriptionAndSave(const QString &subscriptionId,
+                                              const QVector<Profile> &profiles,
+                                              QString *error)
+{
+    if (!replaceSubscription(subscriptionId, profiles, error))
+        return false;
+    if (!save()) {
+        if (error) {
+            *error = m_lastSaveError.isEmpty()
+                         ? QStringLiteral("Failed to save profile store")
+                         : m_lastSaveError;
+        }
+        return false;
+    }
+    if (error)
+        error->clear();
+    return true;
 }
 
 bool ProfileStore::removeProfile(const QString &profileId)
@@ -434,10 +612,35 @@ const Subscription *ProfileStore::findSubscription(const QString &subscriptionId
     return nullptr;
 }
 
-bool ProfileStore::upsertSubscription(const Subscription &s)
+bool ProfileStore::subscriptionUrlInUse(const QString &url, const QString &exceptId) const
 {
+    const QString normalized = normalizeUrl(url);
+    if (normalized.isEmpty())
+        return false;
+    for (const Subscription &existing : m_subscriptions) {
+        if (!exceptId.isEmpty() && existing.id == exceptId)
+            continue;
+        if (normalizeUrl(existing.url) == normalized)
+            return true;
+    }
+    return false;
+}
+
+bool ProfileStore::upsertSubscription(const Subscription &s, QString *error)
+{
+    if (error)
+        error->clear();
+    const QString normalized = normalizeUrl(s.url);
+
     for (int i = 0; i < m_subscriptions.size(); ++i) {
         if (!s.id.isEmpty() && m_subscriptions.at(i).id == s.id) {
+            if (!normalized.isEmpty()
+                && normalizeUrl(m_subscriptions.at(i).url) != normalized
+                && subscriptionUrlInUse(s.url, s.id)) {
+                if (error)
+                    *error = QStringLiteral("Subscription URL already exists");
+                return false;
+            }
             Subscription copy = s;
             if (copy.name.size() > kMaxSubscriptionNameLength)
                 copy.name.truncate(kMaxSubscriptionNameLength);
@@ -447,7 +650,6 @@ bool ProfileStore::upsertSubscription(const Subscription &s)
         }
     }
 
-    const QString normalized = normalizeUrl(s.url);
     if (!normalized.isEmpty()) {
         for (int i = 0; i < m_subscriptions.size(); ++i) {
             if (normalizeUrl(m_subscriptions.at(i).url) == normalized) {
@@ -463,7 +665,12 @@ bool ProfileStore::upsertSubscription(const Subscription &s)
     }
 
     if (m_subscriptions.size() >= static_cast<qsizetype>(kMaxSubscriptions)) {
-        AppLog::instance().warn(QStringLiteral("订阅数已达上限 %1，拒绝新增").arg(kMaxSubscriptions));
+        const QString message =
+            QStringLiteral("Subscription limit reached (%1); new subscription was not added")
+                .arg(kMaxSubscriptions);
+        AppLog::instance().warn(message);
+        if (error)
+            *error = message;
         return false;
     }
 
@@ -515,6 +722,10 @@ bool ProfileStore::removeSubscriptionRecord(const QString &subscriptionId)
                           m_subscriptions.end());
     if (m_subscriptions.size() == before)
         return false;
+    for (Profile &profile : m_profiles) {
+        if (profile.subscriptionId == subscriptionId)
+            profile.subscriptionId = manualSubscriptionId();
+    }
     emit changed();
     return true;
 }
@@ -540,7 +751,8 @@ int ProfileStore::purgeOrphans()
     const int removed = purgeOrphansImpl();
     if (removed > 0) {
         AppLog::instance().warn(
-            QStringLiteral("清理了 %1 个孤儿节点（所属订阅已不存在）").arg(removed));
+            QStringLiteral("Removed %1 orphan profiles whose subscription no longer exists")
+                .arg(removed));
         emit changed();
     }
     return removed;
@@ -568,9 +780,10 @@ int ProfileStore::deduplicate(const QString &subscriptionId)
 {
     const int removed = deduplicateImpl(subscriptionId);
     if (removed > 0) {
-        AppLog::instance().info(QStringLiteral("订阅 %1 内去重，删除 %2 条重复节点")
-                                    .arg(subscriptionId)
-                                    .arg(removed));
+        AppLog::instance().info(
+            QStringLiteral("Deduplicated subscription %1; removed %2 duplicate profiles")
+                .arg(subscriptionId)
+                .arg(removed));
         emit changed();
     }
     return removed;
@@ -600,10 +813,10 @@ QString ProfileStore::normalizeUrl(const QString &url)
     parsed.setScheme(parsed.scheme().toLower());
     parsed.setHost(parsed.host().toLower());
 
-    QString path = parsed.path();
+    QString path = parsed.path(QUrl::FullyEncoded);
     while (path.endsWith(QLatin1Char('/')))
         path.chop(1);
-    parsed.setPath(path);
+    parsed.setPath(path, QUrl::StrictMode);
 
     return parsed.toString(QUrl::FullyEncoded);
 }

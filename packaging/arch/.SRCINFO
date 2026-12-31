@@ -1,0 +1,21 @@
+pkgbase = xraya
+	pkgdesc = Xray proxy client GUI with TUN/TPROXY/REDIRECT capture helper
+	pkgver = 0.1.0
+	pkgrel = 6
+	url = https://example.invalid/xraya
+	install = xraya.install
+	arch = x86_64
+	arch = aarch64
+	license = custom
+	makedepends = cmake
+	makedepends = ninja
+	makedepends = gcc
+	depends = qt6-base
+	depends = qt6-svg
+	depends = xray
+	depends = systemd
+	depends = polkit
+	optdepends = nftables: nft backend for TPROXY and REDIRECT capture
+	optdepends = iptables: iptables/ip6tables fallback for TPROXY and REDIRECT capture
+
+pkgname = xraya

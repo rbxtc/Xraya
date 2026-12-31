@@ -5,6 +5,7 @@
 #include <QColor>
 #include <QPointF>
 #include <QPolygonF>
+#include <QRect>
 #include <QString>
 #include <QVector>
 #include <QWidget>
@@ -31,8 +32,10 @@ public:
     void resetView();
     void clearMarker();
 
+    void setViewportInsets(int left, int top, int right, int bottom);
     void setViewportBottomInset(int pixels);
-    int viewportBottomInset() const { return m_viewportBottomInset; }
+    int viewportBottomInset() const { return m_insetBottom; }
+    QRect visibleViewportRect() const;
 
     void setContentOpacity(qreal opacity);
     qreal contentOpacity() const { return m_contentOpacity; }
@@ -64,7 +67,12 @@ public:
     bool hasRoute() const;
     int routeHopCount() const { return m_routeHops.size(); }
 
+    int displayedLabelCount() const { return m_displayedLabelCount; }
+    int displayedHopBadgeCount() const { return m_displayedHopBadgeCount; }
+
 protected:
+    void hideEvent(QHideEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
@@ -83,9 +91,11 @@ private:
     bool markerCovers(const QPointF &lonLat) const;
     void startRouteAnimation();
     void updateAmbientAnimation();
+    QVector<QPointF> hopScreenPoints(QVector<bool> &drawable) const;
 
     void drawRoute(QPainter &painter, const Theme::Palette &theme, bool drawCurve);
     void drawHopRoute(QPainter &painter, const Theme::Palette &theme);
+    void drawOverlayLabels(QPainter &painter, const Theme::Palette &theme);
 
     QVector<QPolygonF> m_land;
     QPointF m_marker{-1.0, -1.0};
@@ -96,7 +106,12 @@ private:
     QPointF m_pan;
     QPoint m_lastMouse;
     qreal m_contentOpacity = 1.0;
-    int m_viewportBottomInset = 0;
+    int m_insetLeft = 0;
+    int m_insetTop = 0;
+    int m_insetRight = 0;
+    int m_insetBottom = 0;
+    int m_displayedLabelCount = 0;
+    int m_displayedHopBadgeCount = 0;
 
     QPointF m_routeOrigin{-1.0, -1.0};
     QPointF m_routeDestination{-1.0, -1.0};

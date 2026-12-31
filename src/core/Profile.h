@@ -145,7 +145,7 @@ struct Profile {
     QVariant lat;
     QVariant lon;
     QVariant latencyMs;
-    QString  geoSource;        // "heuristic", "ip-api", "geoip" or empty
+    QString  geoSource;        // "ip-api", "geoip" or empty (legacy values may exist)
 
     QDateTime createdAt;
     QDateTime updatedAt;

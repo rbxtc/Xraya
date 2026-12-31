@@ -121,6 +121,8 @@ constexpr int kRailItemGap = 4;
 constexpr int kRailTopMargin = 12;
 constexpr int kRailBottomMargin = 16;
 constexpr int kRailBadge = 64;
+// Slide duration for the selected pill in milliseconds. Icons and labels do not animate.
+constexpr int kSidebarIndicatorMotionMs = 260;
 
 } // namespace
 
@@ -185,6 +187,14 @@ void Card::setSelected(bool selected)
     update();
 }
 
+void Card::setHairline(bool enabled)
+{
+    if (m_hairline == enabled)
+        return;
+    m_hairline = enabled;
+    update();
+}
+
 void Card::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
@@ -204,6 +214,14 @@ void Card::paintEvent(QPaintEvent *)
     if (background.alpha() > 0) {
         painter.setPen(Qt::NoPen);
         painter.setBrush(background);
+        painter.drawRoundedRect(box, radius, radius);
+    }
+
+    if (m_hairline) {
+        QColor border = Theme::palette().outlineVariant;
+        border.setAlpha(130);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(border, 1.0));
         painter.drawRoundedRect(box, radius, radius);
     }
 
@@ -258,6 +276,7 @@ void Card::leaveEvent(QEvent *event)
 PillButton::PillButton(const QString &text, QWidget *parent)
     : QPushButton(text, parent)
 {
+    setProperty("m3Pill", true);
     setAttribute(Qt::WA_Hover, true);
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::PointingHandCursor);
@@ -266,7 +285,7 @@ PillButton::PillButton(const QString &text, QWidget *parent)
     setFlat(true);
 
     m_morphAnim = new QPropertyAnimation(this, "morphProgress", this);
-    m_morphAnim->setDuration(Motion::duration(320));
+    m_morphAnim->setDuration(Motion::duration(240));
     m_morphAnim->setEasingCurve(QEasingCurve::OutCubic);
 
     m_spinAnim = new QVariantAnimation(this);
@@ -313,6 +332,21 @@ void PillButton::clearLeadingIcon()
     update();
 }
 
+void PillButton::setTrailingIcon(const QString &resourcePath, int pixels)
+{
+    m_trailingIconResource = resourcePath;
+    m_trailingIconPixels = std::max(8, pixels);
+    updateGeometry();
+    update();
+}
+
+void PillButton::clearTrailingIcon()
+{
+    m_trailingIconResource.clear();
+    updateGeometry();
+    update();
+}
+
 void PillButton::setIconOnly(bool iconOnly)
 {
     if (m_iconOnly == iconOnly)
@@ -348,7 +382,7 @@ void PillButton::setMorphProgress(qreal progress)
 void PillButton::morphTo(qreal target, bool animate)
 {
     const qreal clamped = qBound(0.0, target, 1.0);
-    if (!animate || !Motion::enabled()) {
+    if (!animate || !Motion::enabled() || !isVisible()) {
         if (m_morphAnim)
             m_morphAnim->stop();
         setMorphProgress(clamped);
@@ -363,17 +397,37 @@ void PillButton::morphTo(qreal target, bool animate)
 
 void PillButton::setLoading(bool loading)
 {
-    if (m_loading == loading)
-        return;
     m_loading = loading;
-    if (m_loading && Motion::enabled()) {
-        m_spinAngle = 0.0;
-        m_spinAnim->start();
+    updateLoadingAnimation();
+    update();
+}
+
+void PillButton::updateLoadingAnimation()
+{
+    if (m_loading && isVisible() && Motion::enabled()) {
+        if (m_spinAnim->state() != QAbstractAnimation::Running)
+            m_spinAnim->start();
     } else {
         m_spinAnim->stop();
         m_spinAngle = 250.0;
     }
-    update();
+}
+
+void PillButton::showEvent(QShowEvent *event)
+{
+    QPushButton::showEvent(event);
+    updateLoadingAnimation();
+}
+
+void PillButton::hideEvent(QHideEvent *event)
+{
+    m_spinAnim->stop();
+    if (m_morphAnim->state() == QAbstractAnimation::Running) {
+        const qreal target = m_morphAnim->endValue().toReal();
+        m_morphAnim->stop();
+        setMorphProgress(target);
+    }
+    QPushButton::hideEvent(event);
 }
 
 void PillButton::refreshTheme()
@@ -406,7 +460,7 @@ QColor PillButton::contentColor() const
     case ButtonVariant::Tonal:   return p.onSecondaryContainer;
     case ButtonVariant::Outlined:
     case ButtonVariant::Text:    return p.primary;
-    case ButtonVariant::Error:   return QColor(Qt::white);
+    case ButtonVariant::Error:   return p.onError;
     }
     return p.onPrimary;
 }
@@ -449,6 +503,8 @@ QSize PillButton::sizeHint() const
     int width = metrics.horizontalAdvance(text()) + horizontalPadding() * 2 + 4;
     if (!m_iconResource.isEmpty())
         width += m_iconPixels + 8;
+    if (!m_trailingIconResource.isEmpty())
+        width += m_trailingIconPixels + 6;
     return QSize(std::max(width, height), height);
 }
 
@@ -511,6 +567,10 @@ void PillButton::paintEvent(QPaintEvent *)
                            : QIcon(tintedPixmap(m_iconResource, foreground,
                                                 m_iconOnly ? (buttonHeight >= 56 ? 24 : 20)
                                                            : m_iconPixels));
+    const QIcon trailingIcon = m_trailingIconResource.isEmpty()
+                                   ? QIcon()
+                                   : QIcon(tintedPixmap(m_trailingIconResource, foreground,
+                                                        m_trailingIconPixels));
 
     auto drawSpinner = [&](const QRect &area) {
         painter.setBrush(Qt::NoBrush);
@@ -541,10 +601,16 @@ void PillButton::paintEvent(QPaintEvent *)
     const bool showIndicator = m_loading || !icon.isNull();
     const int gap = showIndicator ? 8 : 0;
     const int iconWidth = showIndicator ? m_iconPixels : 0;
-    const int available = width() - horizontalPadding() * 2 - iconWidth - gap;
+    const int trailingWidth = trailingIcon.isNull() ? 0 : m_trailingIconPixels;
+    const int trailingGap = trailingWidth > 0 ? 6 : 0;
+    const int fullTextWidth = metrics.horizontalAdvance(text());
+    const int chromeWidth = iconWidth + gap + trailingWidth + trailingGap;
+    const int maxPadding = qMax(0, (width() - chromeWidth - fullTextWidth) / 2);
+    const int padding = std::min(horizontalPadding(), maxPadding);
+    const int available = width() - padding * 2 - chromeWidth;
     const QString label = metrics.elidedText(text(), Qt::ElideRight, std::max(0, available));
     const int textWidth = metrics.horizontalAdvance(label);
-    const int totalWidth = iconWidth + gap + textWidth;
+    const int totalWidth = iconWidth + gap + textWidth + trailingGap + trailingWidth;
 
     int x = (width() - totalWidth) / 2;
     if (showIndicator) {
@@ -559,6 +625,14 @@ void PillButton::paintEvent(QPaintEvent *)
     }
     const QRect textRect(x, 0, textWidth, buttonHeight);
     painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, label);
+    x += textWidth;
+    if (trailingWidth > 0) {
+        x += trailingGap;
+        const QRect iconRect(x, (buttonHeight - m_trailingIconPixels) / 2,
+                             m_trailingIconPixels, m_trailingIconPixels);
+        trailingIcon.paint(&painter, iconRect, Qt::AlignCenter,
+                           isEnabled() ? QIcon::Normal : QIcon::Disabled);
+    }
 }
 
 void PillButton::enterEvent(QEnterEvent *event)
@@ -624,6 +698,11 @@ void Slider::animateThumbWidth(qreal target)
         return;
     }
     m_thumbAnim->stop();
+    if (!Motion::enabled()) {
+        m_thumbWidth = target;
+        update();
+        return;
+    }
     m_thumbAnim->setStartValue(m_thumbWidth);
     m_thumbAnim->setEndValue(target);
     m_thumbAnim->start();
@@ -774,6 +853,8 @@ SegmentedControl::SegmentedControl(QWidget *parent)
 void SegmentedControl::addOption(const QString &text, const QString &iconResource)
 {
     m_options.append({text, iconResource});
+    if (m_compact)
+        setMinimumWidth(compactWidthHint());
     updateGeometry();
     update();
 }
@@ -811,9 +892,45 @@ void SegmentedControl::setCurrentIndex(int index)
     update();
 }
 
+void SegmentedControl::setCompact(bool compact)
+{
+    if (m_compact == compact)
+        return;
+    m_compact = compact;
+    if (m_compact) {
+        setFixedHeight(36);
+        setMinimumWidth(compactWidthHint());
+        setMaximumWidth(QWIDGETSIZE_MAX);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    } else {
+        setFixedHeight(40);
+        setMinimumWidth(120);
+        setMaximumWidth(QWIDGETSIZE_MAX);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    }
+    updateGeometry();
+    update();
+}
+
+int SegmentedControl::compactWidthHint() const
+{
+    QFont labelFont = font();
+    labelFont.setPixelSize(12);
+    labelFont.setWeight(QFont::DemiBold);
+    const QFontMetrics metrics(labelFont);
+    int width = 8;
+    for (const Option &option : m_options) {
+        width += metrics.horizontalAdvance(option.text) + 18;
+        if (!option.icon.isEmpty())
+            width += 18;
+    }
+    return qMax(84, width);
+}
+
 QRect SegmentedControl::segmentRect(int index) const
 {
-    const QRect inner = rect().adjusted(4, 4, -4, -4);
+    const int inset = m_compact ? 3 : 4;
+    const QRect inner = rect().adjusted(inset, inset, -inset, -inset);
     if (m_options.isEmpty())
         return inner;
     const int segmentWidth = inner.width() / m_options.size();
@@ -849,6 +966,19 @@ int SegmentedControl::segmentAt(const QPoint &pos) const
 
 QSize SegmentedControl::sizeHint() const
 {
+    if (m_compact) {
+        QFont labelFont = font();
+        labelFont.setPixelSize(12);
+        labelFont.setWeight(QFont::DemiBold);
+        const QFontMetrics metrics(labelFont);
+        int width = 8;
+        for (const Option &option : m_options) {
+            width += metrics.horizontalAdvance(option.text) + 18;
+            if (!option.icon.isEmpty())
+                width += 18;
+        }
+        return QSize(qMax(84, width), 36);
+    }
     QFontMetrics metrics(font());
     int width = 8;
     for (const Option &option : m_options) {
@@ -894,7 +1024,7 @@ void SegmentedControl::paintEvent(QPaintEvent *)
         }
 
         QFont labelFont = font();
-        labelFont.setPixelSize(13);
+        labelFont.setPixelSize(m_compact ? 12 : 13);
         labelFont.setWeight(selected ? QFont::DemiBold : QFont::Medium);
         painter.setFont(labelFont);
         painter.setPen(selected ? p.onSecondaryContainer : p.onSurfaceVariant);
@@ -902,7 +1032,7 @@ void SegmentedControl::paintEvent(QPaintEvent *)
         const Option &option = m_options.at(i);
         const QFontMetrics metrics(labelFont);
         QString iconResource = selected ? QString() : option.icon;
-        if (selected) {
+        if (selected && !m_compact) {
             const bool lightContainer = p.secondaryContainer.lightness() > 150;
             iconResource = lightContainer ? QStringLiteral(":/icons/check-dark.svg")
                                           : QStringLiteral(":/icons/check-light.svg");
@@ -915,7 +1045,8 @@ void SegmentedControl::paintEvent(QPaintEvent *)
                                                 selected ? 14 : 16);
         const int iconWidth = icon.isNull() ? 0 : (selected ? 14 : 16);
         const int gap = icon.isNull() ? 0 : 8;
-        const int available = qMax(0, seg.width() - 20 - iconWidth - gap);
+        const int padding = m_compact ? 16 : 20;
+        const int available = qMax(0, seg.width() - padding - iconWidth - gap);
         const QString label = metrics.elidedText(option.text, Qt::ElideRight, available);
         const int textWidth = metrics.horizontalAdvance(label);
         const int totalWidth = iconWidth + gap + textWidth;
@@ -1573,6 +1704,11 @@ ElidedLabel::ElidedLabel(const QString &text, QWidget *parent)
     setWordWrap(false);
 }
 
+QSize ElidedLabel::minimumSizeHint() const
+{
+    return QSize(24, QLabel::sizeHint().height());
+}
+
 void ElidedLabel::paintEvent(QPaintEvent *)
 {
     QPainter painter(this);
@@ -1617,7 +1753,7 @@ void LinearProgress::setIndeterminate(bool indeterminate)
     if (m_indeterminate == indeterminate)
         return;
     m_indeterminate = indeterminate;
-    if (m_indeterminate && isVisible())
+    if (m_indeterminate && isVisible() && Motion::enabled())
         m_anim->start();
     else
         m_anim->stop();
@@ -1644,7 +1780,7 @@ QSize LinearProgress::sizeHint() const
 void LinearProgress::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
-    if (m_indeterminate)
+    if (m_indeterminate && Motion::enabled())
         m_anim->start();
 }
 
@@ -1675,7 +1811,7 @@ void LinearProgress::paintEvent(QPaintEvent *)
     if (m_indeterminate) {
         const qreal band = qMax<qreal>(48.0, width() * 0.42);
         const qreal travel = width() + band * 2.0;
-        const qreal x = -band + m_phase * travel;
+        const qreal x = Motion::enabled() ? -band + m_phase * travel : (width() - band) * 0.5;
         QLinearGradient gradient(x, 0, x + band, 0);
         gradient.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 0));
         gradient.setColorAt(0.45, QColor(accent.red(), accent.green(), accent.blue(), 210));
@@ -2511,8 +2647,19 @@ int Sidebar::addItem(const QString &iconResource, const QString &label)
     m_items.append({iconResource, label});
     if (m_items.size() == 1)
         m_current = 0;
+    // Item count changed the slot geometry: stop any running pill animation so it
+    // cannot settle at a stale position.
+    if (m_indicatorAnim)
+        m_indicatorAnim->stop();
+    if (!m_items.isEmpty())
+        m_indicatorTop = static_cast<qreal>(indicatorRect(m_current).top());
     update();
     return m_items.size() - 1;
+}
+
+bool Sidebar::animationsEnabled() const
+{
+    return Motion::enabled();
 }
 
 void Sidebar::setCurrentIndex(int index)
@@ -2525,32 +2672,62 @@ void Sidebar::setCurrentIndex(int index)
         return;
     }
 
-    const QRect oldRect = indicatorRect(m_current);
-    const QRect newRect = indicatorRect(clamped);
-    if (m_indicatorTop < 0.0)
-        m_indicatorTop = oldRect.top();
-    if (Motion::enabled() && oldRect.top() != newRect.top()) {
+    // Only the selected pill moves; icons and labels stay on their static slots
+    // and never participate in interpolation.
+    const qreal oldTop = m_indicatorTop >= 0.0
+                             ? m_indicatorTop
+                             : static_cast<qreal>(indicatorRect(m_current).top());
+    m_current = clamped;
+    const qreal targetTop = static_cast<qreal>(indicatorRect(clamped).top());
+
+    if (animationsEnabled() && isVisible() && oldTop != targetTop) {
         if (!m_indicatorAnim) {
             m_indicatorAnim = new QVariantAnimation(this);
-            m_indicatorAnim->setDuration(280);
-            m_indicatorAnim->setEasingCurve(QEasingCurve::OutBack);
+            m_indicatorAnim->setDuration(kSidebarIndicatorMotionMs);
+            m_indicatorAnim->setEasingCurve(QEasingCurve::InOutCubic);
             connect(m_indicatorAnim, &QVariantAnimation::valueChanged, this,
                     [this](const QVariant &value) {
                         m_indicatorTop = value.toReal();
                         update();
                     });
+            connect(m_indicatorAnim, &QVariantAnimation::finished, this, [this] {
+                // Snap to the current selected slot at the end to avoid subpixel drift.
+                m_indicatorTop = static_cast<qreal>(indicatorRect(m_current).top());
+                update();
+            });
         }
+        // Rapid switching: stop the old animation and retarget from the current
+        // pill position to the latest selection.
         m_indicatorAnim->stop();
-        m_indicatorAnim->setStartValue(m_indicatorTop);
-        m_indicatorAnim->setEndValue(static_cast<qreal>(newRect.top()));
+        m_indicatorTop = oldTop;
+        m_indicatorAnim->setStartValue(oldTop);
+        m_indicatorAnim->setEndValue(targetTop);
         m_indicatorAnim->start();
     } else {
-        m_indicatorTop = newRect.top();
+        if (m_indicatorAnim)
+            m_indicatorAnim->stop();
+        m_indicatorTop = targetTop;
     }
 
-    m_current = clamped;
     update();
     emit currentChanged(m_current);
+}
+
+QRect Sidebar::pillRectForItem(int index) const
+{
+    if (index < 0 || index >= m_items.size())
+        return QRect();
+    return indicatorRect(index);
+}
+
+QRect Sidebar::activePillRect() const
+{
+    if (m_items.isEmpty())
+        return QRect();
+    QRect pill = indicatorRect(m_current);
+    const qreal top = m_indicatorTop >= 0.0 ? m_indicatorTop : pill.top();
+    pill.moveTop(qRound(top));
+    return pill;
 }
 
 void Sidebar::setStatusText(const QString &text)
@@ -2629,39 +2806,60 @@ void Sidebar::syncDotGeometry()
     m_dot->move(card.center().x() - m_dot->width() / 2, card.top() + 14);
 }
 
-void Sidebar::paintItem(QPainter &painter, int index) const
+void Sidebar::paintPills(QPainter &painter) const
+{
+    if (m_items.isEmpty())
+        return;
+
+    const Theme::Palette &p = Theme::palette();
+    // Current top of the selected pill: between two slots while animating,
+    // exactly at the selected slot when idle.
+    const qreal pillTop = m_indicatorTop >= 0.0
+                              ? m_indicatorTop
+                              : static_cast<qreal>(indicatorRect(m_current).top());
+
+    // First pass paints only background pills: surfaceHigh for hovered,
+    // non-selected items and secondaryContainer for the selected pill
+    // (using the animated top).
+    for (int i = 0; i < m_items.size(); ++i) {
+        const bool selected = i == m_current;
+        const bool hovered = i == m_hover;
+        if (!selected && !hovered)
+            continue;
+
+        QRect pill = indicatorRect(i);
+        if (selected)
+            pill.moveTop(qRound(pillTop));
+
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(selected ? p.secondaryContainer : p.surfaceHigh);
+        painter.drawRoundedRect(pill, 16, 16);
+
+        // The focus ring follows the selected pill, including its animated position.
+        if (selected && hasFocus() && m_focusVisible) {
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(p.primary, 2.0));
+            painter.drawRoundedRect(pill.adjusted(-2, -2, 2, 2), 18, 18);
+        }
+    }
+}
+
+void Sidebar::paintItemContent(QPainter &painter, int index) const
 {
     const Theme::Palette &p = Theme::palette();
     const bool selected = index == m_current;
-    const bool hovered = index == m_hover;
-
-    QRect indicator = indicatorRect(index);
-    if (selected && m_indicatorTop >= 0.0)
-        indicator.moveTop(qRound(m_indicatorTop));
-    if (selected) {
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(p.secondaryContainer);
-        painter.drawRoundedRect(indicator, 16, 16);
-    } else if (hovered) {
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(p.surfaceHigh);
-        painter.drawRoundedRect(indicator, 16, 16);
-    }
-
-    if (selected && hasFocus() && m_focusVisible) {
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(p.primary, 2.0));
-        painter.drawRoundedRect(indicator.adjusted(-2, -2, 2, 2), 18, 18);
-    }
-
+    // Icons and labels always use the static slot indicatorRect(index) and
+    // never follow the animated pill.
+    const QRect slot = indicatorRect(index);
     const Item &item = m_items.at(index);
+
     const QPixmap icon = tintedPixmap(item.icon,
                                       selected ? p.onSecondaryContainer : p.onSurfaceVariant,
                                       24);
     if (!icon.isNull()) {
         const int px = 24;
-        const QRect iconRect(indicator.center().x() - px / 2,
-                             indicator.center().y() - px / 2, px, px);
+        const QRect iconRect(slot.center().x() - px / 2,
+                             slot.center().y() - px / 2, px, px);
         painter.drawPixmap(iconRect, icon);
     }
 
@@ -2670,7 +2868,7 @@ void Sidebar::paintItem(QPainter &painter, int index) const
     labelFont.setWeight(selected ? QFont::DemiBold : QFont::Medium);
     painter.setFont(labelFont);
     painter.setPen(selected ? p.onSurface : p.onSurfaceVariant);
-    const QRect labelRect(itemRect(index).left() + 2, indicator.bottom() + 5,
+    const QRect labelRect(itemRect(index).left() + 2, slot.bottom() + 5,
                           itemRect(index).width() - 4, 14);
     const QFontMetrics labelMetrics(labelFont);
     painter.drawText(labelRect, Qt::AlignHCenter | Qt::AlignVCenter,
@@ -2687,8 +2885,13 @@ void Sidebar::paintEvent(QPaintEvent *)
     background.setAlpha(m_panelAlpha);
     painter.fillRect(rect(), background);
 
+    // Two-pass painting: all background pills first (hover / selected), then
+    // all icons and labels. Pills stay below the content and never cover it
+    // while sliding.
+    paintPills(painter);
+
     for (int i = 0; i < m_items.size(); ++i)
-        paintItem(painter, i);
+        paintItemContent(painter, i);
 
     const QRect card = statusCardRect();
     painter.setPen(Qt::NoPen);
@@ -2712,6 +2915,18 @@ void Sidebar::resizeEvent(QResizeEvent *event)
     QWidget::resizeEvent(event);
     clearMask();
     syncDotGeometry();
+
+    const bool animating = m_indicatorAnim
+                           && m_indicatorAnim->state() == QAbstractAnimation::Running;
+    if (!animating && !m_items.isEmpty()) {
+        // Sync the pill top to the selected slot while idle so initial show and
+        // resize leave no offset.
+        m_indicatorTop = static_cast<qreal>(indicatorRect(m_current).top());
+    }
+    // While animating, the pill top is a pixel value and the slot top depends
+    // only on item index and fixed item height, independent of widget width or
+    // height. Progress and target remain valid across repaints at the new width.
+    update();
 }
 
 void Sidebar::mouseMoveEvent(QMouseEvent *event)
@@ -2825,7 +3040,7 @@ PageHeader::PageHeader(const QString &iconResource, const QString &title,
     m_title = new QLabel(title, this);
     m_title->setObjectName(QStringLiteral("pageTitle"));
     QFont titleFont = m_title->font();
-    titleFont.setPixelSize(30);
+    titleFont.setPixelSize(24);
     titleFont.setWeight(QFont::Bold);
     m_title->setFont(titleFont);
     m_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -2836,6 +3051,7 @@ PageHeader::PageHeader(const QString &iconResource, const QString &title,
     subtitleFont.setPixelSize(13);
     m_subtitle->setFont(subtitleFont);
     m_subtitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_subtitle->setWordWrap(true);
 
     textColumn->addWidget(m_title);
     textColumn->addWidget(m_subtitle);

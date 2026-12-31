@@ -80,6 +80,8 @@ public:
     bool isInteractive() const { return m_interactive; }
     void setSelected(bool selected);
     bool isSelected() const { return m_selected; }
+    void setHairline(bool enabled);
+    bool hairline() const { return m_hairline; }
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -96,6 +98,7 @@ private:
     int m_radius = Shape::Lg;
     bool m_interactive = false;
     bool m_selected = false;
+    bool m_hairline = false;
     bool m_hovered = false;
     bool m_pressed = false;
 };
@@ -130,6 +133,8 @@ public:
 
     void setLeadingIcon(const QString &resourcePath, int pixels = 18);
     void clearLeadingIcon();
+    void setTrailingIcon(const QString &resourcePath, int pixels = 14);
+    void clearTrailingIcon();
 
     void setIconOnly(bool iconOnly);
     bool isIconOnly() const { return m_iconOnly; }
@@ -156,6 +161,8 @@ public:
     QSize minimumSizeHint() const override;
 
 protected:
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     void enterEvent(QEnterEvent *event) override;
     void leaveEvent(QEvent *event) override;
@@ -163,6 +170,7 @@ protected:
     void focusOutEvent(QFocusEvent *event) override;
 
 private:
+    void updateLoadingAnimation();
     int heightForSize() const;
     int horizontalPadding() const;
     QFont labelFont() const;
@@ -171,6 +179,8 @@ private:
     ButtonSize m_size = ButtonSize::Medium;
     QString m_iconResource;
     int m_iconPixels = 18;
+    QString m_trailingIconResource;
+    int m_trailingIconPixels = 14;
     bool m_iconOnly = false;
     int m_cornerRadius = -1;
     bool m_selected = false;
@@ -224,6 +234,8 @@ public:
     int count() const { return m_options.size(); }
     int currentIndex() const { return m_current; }
     void setCurrentIndex(int index);
+    void setCompact(bool compact);
+    bool isCompact() const { return m_compact; }
 
     QSize sizeHint() const override;
     QSize minimumSizeHint() const override;
@@ -250,11 +262,13 @@ private:
     QRect segmentRect(int index) const;
     QRect sliderRect() const;
     int segmentAt(const QPoint &pos) const;
+    int compactWidthHint() const;
 
     QVector<Option> m_options;
     int m_current = 0;
     int m_hover = -1;
     bool m_focusVisible = false;
+    bool m_compact = false;
     qreal m_progress = 0.0;
     QVariantAnimation *m_anim = nullptr;
 };
@@ -422,6 +436,7 @@ class ElidedLabel : public QLabel
 
 public:
     explicit ElidedLabel(const QString &text = QString(), QWidget *parent = nullptr);
+    QSize minimumSizeHint() const override;
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -662,6 +677,16 @@ public:
 
     void refreshTheme();
 
+    // Geometry and animation state queries used by pixel assertions in tests:
+    // pillRectForItem() returns the static slot rect for index (no animation);
+    // activePillRect() returns the current painted selected-pill rect, including
+    // its sliding position.
+    QRect pillRectForItem(int index) const;
+    QRect activePillRect() const;
+    // Read-only current top of the selected pill in pixels; when idle it equals
+    // indicatorRect(m_current).top().
+    qreal indicatorTopForTest() const { return m_indicatorTop; }
+
 signals:
     void currentChanged(int index);
     void statusClicked();
@@ -678,6 +703,11 @@ protected:
     void focusOutEvent(QFocusEvent *event) override;
     QSize sizeHint() const override;
 
+    // Whether switching items animates the selected pill. Defaults to the
+    // system motion preference (Motion::enabled()); GUI tests can override it
+    // in a subclass to assert intermediate frames in offscreen mode.
+    virtual bool animationsEnabled() const;
+
 private:
     struct Item
     {
@@ -689,7 +719,10 @@ private:
     QRect indicatorRect(int index) const;
     QRect statusCardRect() const;
     int itemAt(const QPoint &pos) const;
-    void paintItem(QPainter &painter, int index) const;
+    // Two-pass painting: background pills (hover / selected) first, then icons
+    // and labels.
+    void paintPills(QPainter &painter) const;
+    void paintItemContent(QPainter &painter, int index) const;
     void syncDotGeometry();
 
     QVector<Item> m_items;
@@ -700,6 +733,9 @@ private:
     int m_panelAlpha = 255;
     bool m_focusVisible = false;
     StatusDot *m_dot = nullptr;
+    // Current top of the selected pill in pixels. It sits between slots while
+    // animating and equals indicatorRect(m_current).top() when idle. Icons and
+    // labels never use this value; they stay on their static slots.
     qreal m_indicatorTop = -1.0;
     QVariantAnimation *m_indicatorAnim = nullptr;
 };

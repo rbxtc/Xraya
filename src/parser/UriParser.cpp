@@ -508,9 +508,19 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
     bool transportUnsupported = false;
     QString transportDetail;
     Transport transport = Transport::Tcp;
-    mapTransport(typeValue, &transport, &h2Migrated, &transportUnsupported, &transportDetail);
+    const bool transportMapped =
+        mapTransport(typeValue, &transport, &h2Migrated, &transportUnsupported, &transportDetail);
     profile->transport = transport;
     profile->h2Migrated = h2Migrated;
+    if (!transportMapped || transportUnsupported) {
+        if (err != nullptr) {
+            *err = ParseError{codes::kNodeValue, QStringLiteral("transport"),
+                              transportDetail.isEmpty()
+                                  ? QStringLiteral("不支持的传输方式")
+                                  : transportDetail};
+        }
+        return false;
+    }
 
     const QString securityValue = queryValue(queryRaw, QStringLiteral("security")).trimmed().toLower();
     const bool isTrojan = (protocol == Protocol::Trojan);
@@ -553,7 +563,7 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
     if (hostHadExtra && warnings != nullptr) {
         warnings->append(QStringLiteral("[降级] host 有多个取值，已取第一个"));
     }
-    QString pathValue = percentDecode(queryValue(queryRaw, QStringLiteral("path"))).trimmed();
+    QString pathValue = queryValue(queryRaw, QStringLiteral("path")).trimmed();
     if (pathValue.isEmpty()) {
         pathValue = QStringLiteral("/");
     }
@@ -563,7 +573,7 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
     if (transport == Transport::Xhttp) {
         profile->xhttpHost = hostValue;
         profile->xhttpPath = pathValue;
-        QString mode = percentDecode(queryValue(queryRaw, QStringLiteral("mode"))).trimmed().toLower();
+        QString mode = queryValue(queryRaw, QStringLiteral("mode")).trimmed().toLower();
         static const QStringList kModes = {
             QStringLiteral("auto"), QStringLiteral("packet-up"),
             QStringLiteral("stream-up"), QStringLiteral("stream-one"),
@@ -588,12 +598,12 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
         profile->httpupgradePath = pathValue;
     }
     if (transport == Transport::Grpc) {
-        profile->grpcServiceName = percentDecode(queryValue(queryRaw, QStringLiteral("serviceName"))).trimmed();
+        profile->grpcServiceName = queryValue(queryRaw, QStringLiteral("serviceName")).trimmed();
         const QString grpcMode = queryValue(queryRaw, QStringLiteral("mode")).trimmed().toLower();
         profile->grpcMultiMode = (grpcMode == QLatin1String("multi"));
     }
 
-    QString sni = percentDecode(queryValue(queryRaw, QStringLiteral("sni"))).trimmed();
+    QString sni = queryValue(queryRaw, QStringLiteral("sni")).trimmed();
     if (sni.isEmpty()) {
         sni = hostValue.trimmed();
     }
@@ -618,7 +628,7 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
     }
 
     if (security == Security::Reality) {
-        const QString pbk = percentDecode(queryValue(queryRaw, QStringLiteral("pbk"))).trimmed();
+        const QString pbk = queryValue(queryRaw, QStringLiteral("pbk")).trimmed();
         if (pbk.isEmpty()) {
             if (err != nullptr) {
                 *err = ParseError{codes::kNodeField, QStringLiteral("pbk"),
@@ -628,7 +638,7 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
         }
         profile->publicKey = pbk;
 
-        const QString sid = percentDecode(queryValue(queryRaw, QStringLiteral("sid"))).trimmed();
+        const QString sid = queryValue(queryRaw, QStringLiteral("sid")).trimmed();
         if (!sid.isEmpty()) {
             bool hexOk = true;
             for (const QChar c : sid) {
@@ -649,7 +659,7 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
             profile->shortId = sid.toLower();
         }
 
-        QString spx = percentDecode(queryValue(queryRaw, QStringLiteral("spx"))).trimmed();
+        QString spx = queryValue(queryRaw, QStringLiteral("spx")).trimmed();
         if (spx.isEmpty()) {
             spx = QStringLiteral("/");
         }
@@ -660,11 +670,6 @@ bool applyStreamQuery(const QString &queryRaw, Protocol protocol, Profile *profi
     if (!validateCombination(profile->transport, profile->security, &comboReason)) {
         profile->supported = false;
         profile->unsupportedReason = comboReason;
-    }
-
-    if (transportUnsupported) {
-        profile->supported = false;
-        profile->unsupportedReason = transportDetail;
     }
 
     return true;

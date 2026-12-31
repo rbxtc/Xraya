@@ -3,6 +3,7 @@
 // Routing rule model and persistent rule list used to generate Xray routing sections.
 
 #include <QJsonObject>
+#include <QObject>
 #include <QString>
 #include <QVector>
 
@@ -30,30 +31,43 @@ struct RoutingRule
     QString summary() const;
 };
 
-class RoutingRuleStore
+class RoutingRuleStore : public QObject
 {
+    Q_OBJECT
+
 public:
     static RoutingRuleStore &shared();
 
-    explicit RoutingRuleStore(const QString &filePath = QString());
+    explicit RoutingRuleStore(const QString &filePath = QString(), QObject *parent = nullptr);
 
     bool load();
     bool save();
     bool loaded() const { return m_loaded; }
+    QString lastError() const { return m_lastError; }
     QString filePath() const;
 
     QVector<RoutingRule> rules() const { return m_rules; }
 
     bool add(RoutingRule rule, QString *error = nullptr);
     bool update(const RoutingRule &rule, QString *error = nullptr);
-    bool remove(const QString &id);
-    bool move(const QString &id, int delta);
-    void clear();
+    bool remove(const QString &id, QString *error = nullptr);
+    bool move(const QString &id, int delta, QString *error = nullptr);
+    bool clear(QString *error = nullptr);
+    // Atomically replaces the full rule list while preserving input order.
+    bool replaceAll(const QVector<RoutingRule> &rules, QString *error = nullptr);
 
     static QString validate(const RoutingRule &rule);
 
+signals:
+    void changed();
+
 private:
+    QVector<RoutingRule> parseRules(const QJsonObject &root) const;
+    bool commitRules(QVector<RoutingRule> next, QString *error = nullptr);
+
     QString m_filePath;
     QVector<RoutingRule> m_rules;
     bool m_loaded = false;
+    bool m_loadAttempted = false;
+    QString m_lastError;
 };

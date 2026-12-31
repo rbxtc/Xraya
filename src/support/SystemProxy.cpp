@@ -40,10 +40,17 @@ QJsonObject readState()
     return *result;
 }
 
-bool writeState(const QJsonObject &state)
+bool writeState(const QJsonObject &state, QString *error = nullptr)
 {
     auto result = JsonStore::writeObject(SystemProxy::stateFilePath(), state);
-    return static_cast<bool>(result);
+    if (!result) {
+        if (error)
+            *error = result.error();
+        return false;
+    }
+    if (error)
+        error->clear();
+    return true;
 }
 
 QString eventBody(const QString &raw)
@@ -91,6 +98,67 @@ bool qprocessRun(const QStringList &argv, QString *stdoutText, QString *errorTex
         return false;
     }
     return true;
+}
+
+QStringList gnomeSetCommand(const QString &schema, const QString &key, const QString &value)
+{
+    return {QStringLiteral("gsettings"), QStringLiteral("set"), schema, key, value};
+}
+
+QList<QStringList> gnomeRestoreCommands(const QJsonObject &state)
+{
+    const auto snapshot = [&state](const char *key, const QString &fallback) -> QString {
+        if (!state.contains(QLatin1String(key)))
+            return fallback;
+        const QJsonValue value = state.value(QLatin1String(key));
+        return value.isString() && !value.toString().isEmpty() ? value.toString() : fallback;
+    };
+    const QString previousMode = state.value(QLatin1String(kPreviousMode)).toString().trimmed();
+    const QString mode = previousMode.isEmpty() ? QStringLiteral("'none'") : previousMode;
+    return {
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("host"),
+                        snapshot(kSnapHttpHost, QStringLiteral("''"))),
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("port"),
+                        snapshot(kSnapHttpPort, QStringLiteral("0"))),
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("host"),
+                        snapshot(kSnapHttpsHost, QStringLiteral("''"))),
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("port"),
+                        snapshot(kSnapHttpsPort, QStringLiteral("0"))),
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("host"),
+                        snapshot(kSnapSocksHost, QStringLiteral("''"))),
+        gnomeSetCommand(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("port"),
+                        snapshot(kSnapSocksPort, QStringLiteral("0"))),
+        gnomeSetCommand(QString::fromLatin1(kGnomeSchema), QStringLiteral("ignore-hosts"),
+                        snapshot(kSnapIgnoreHosts, QStringLiteral("[]"))),
+        gnomeSetCommand(QString::fromLatin1(kGnomeSchema), QStringLiteral("mode"), mode),
+    };
+}
+
+QStringList kdeSetCommand(const QString &tool, const QString &key, const QString &value)
+{
+    return {tool, QStringLiteral("--file"), QStringLiteral("kioslaverc"), QStringLiteral("--group"),
+            QStringLiteral("Proxy Settings"), QStringLiteral("--key"), key, value};
+}
+
+QList<QStringList> kdeRestoreCommands(const QString &tool, const QJsonObject &state)
+{
+    QList<QStringList> commands;
+    const QList<QPair<const char *, const char *>> endpoints = {
+        {kSnapKdeHttp, "httpProxy"},
+        {kSnapKdeHttps, "httpsProxy"},
+        {kSnapKdeSocks, "socksProxy"},
+        {kSnapKdeNoProxy, "NoProxyFor"},
+    };
+    for (const auto &[stateKey, configKey] : endpoints) {
+        if (!state.contains(QLatin1String(stateKey)))
+            continue;
+        commands.append(kdeSetCommand(tool, QString::fromLatin1(configKey),
+                                      state.value(QLatin1String(stateKey)).toString()));
+    }
+    commands.append(kdeSetCommand(
+        tool, QStringLiteral("ProxyType"),
+        QString::number(state.value(QLatin1String(kPreviousKdeType)).toInt(0))));
+    return commands;
 }
 
 } // namespace
@@ -170,20 +238,20 @@ QList<QStringList> SystemProxy::gnomeEnableCommands(int httpPort, int socksPort,
     const QString socks = QString::number(socksPort);
     return {
         {QStringLiteral("gsettings"), QStringLiteral("set"), QString::fromLatin1(kGnomeSchema),
-         QStringLiteral("mode"), QStringLiteral("manual")},
+         QStringLiteral("mode"), QStringLiteral("'manual'")},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("host"),
-         QStringLiteral("127.0.0.1")},
+         QStringLiteral("'127.0.0.1'")},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("port"), http},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("host"),
-         QStringLiteral("127.0.0.1")},
+         QStringLiteral("'127.0.0.1'")},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("port"), http},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("host"),
-         QStringLiteral("127.0.0.1")},
+         QStringLiteral("'127.0.0.1'")},
         {QStringLiteral("gsettings"), QStringLiteral("set"),
          QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("port"), socks},
         {QStringLiteral("gsettings"), QStringLiteral("set"), QString::fromLatin1(kGnomeSchema),
@@ -208,27 +276,18 @@ QList<QStringList> SystemProxy::kdeEnableCommands(const QString &tool, int httpP
     const QString httpHost = QStringLiteral("http://127.0.0.1 %1").arg(httpPort);
     const QString socksHost = QStringLiteral("socks://127.0.0.1 %1").arg(socksPort);
     const QString noProxy = normalizeBypass(bypass).join(QLatin1Char(','));
-    auto cmd = [&tool](const QString &key, const QString &value) {
-        return QStringList{tool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
-                           QStringLiteral("--group"), QStringLiteral("Proxy Settings"),
-                           QStringLiteral("--key"), key, value};
-    };
     return {
-        cmd(QStringLiteral("ProxyType"), QStringLiteral("1")),
-        cmd(QStringLiteral("httpProxy"), httpHost),
-        cmd(QStringLiteral("httpsProxy"), httpHost),
-        cmd(QStringLiteral("socksProxy"), socksHost),
-        cmd(QStringLiteral("NoProxyFor"), noProxy),
+        kdeSetCommand(tool, QStringLiteral("ProxyType"), QStringLiteral("1")),
+        kdeSetCommand(tool, QStringLiteral("httpProxy"), httpHost),
+        kdeSetCommand(tool, QStringLiteral("httpsProxy"), httpHost),
+        kdeSetCommand(tool, QStringLiteral("socksProxy"), socksHost),
+        kdeSetCommand(tool, QStringLiteral("NoProxyFor"), noProxy),
     };
 }
 
 QList<QStringList> SystemProxy::kdeDisableCommands(const QString &tool, int previousType)
 {
-    return {
-        {tool, QStringLiteral("--file"), QStringLiteral("kioslaverc"), QStringLiteral("--group"),
-         QStringLiteral("Proxy Settings"), QStringLiteral("--key"), QStringLiteral("ProxyType"),
-         QString::number(previousType)},
-    };
+    return {kdeSetCommand(tool, QStringLiteral("ProxyType"), QString::number(previousType))};
 }
 
 QString SystemProxy::gnomeModeFromOutput(const QString &output)
@@ -268,11 +327,13 @@ void SystemProxy::setRunnerForTesting(CommandRunner runner)
     m_runner = std::move(runner);
 }
 
-void SystemProxy::setDesktopForTesting(Desktop desktop, const QString &kdeTool)
+void SystemProxy::setDesktopForTesting(Desktop desktop, const QString &kdeTool,
+                                       const QString &kdeReadTool)
 {
     m_hasDesktopOverride = true;
     m_desktopOverride = desktop;
     m_kdeToolOverride = kdeTool;
+    m_kdeReadToolOverride = kdeReadTool;
 }
 
 SystemProxy::Desktop SystemProxy::desktop() const
@@ -296,6 +357,16 @@ QString SystemProxy::kwriteTool() const
     if (!kde6.isEmpty())
         return kde6;
     return QStandardPaths::findExecutable(QStringLiteral("kwriteconfig5"));
+}
+
+QString SystemProxy::kreadTool() const
+{
+    if (!m_kdeReadToolOverride.isEmpty())
+        return m_kdeReadToolOverride;
+    const QString kde6 = QStandardPaths::findExecutable(QStringLiteral("kreadconfig6"));
+    if (!kde6.isEmpty())
+        return kde6;
+    return QStandardPaths::findExecutable(QStringLiteral("kreadconfig5"));
 }
 
 bool SystemProxy::active() const
@@ -326,6 +397,27 @@ bool SystemProxy::runAll(const QList<QStringList> &commands, QString *err) const
     return true;
 }
 
+bool SystemProxy::runAllBestEffort(const QList<QStringList> &commands, QString *err) const
+{
+    bool ok = true;
+    QString firstError;
+    for (const QStringList &command : commands) {
+        QString out;
+        QString commandError;
+        if (!run(command, &out, &commandError)) {
+            if (ok) {
+                ok = false;
+                firstError = commandError.isEmpty()
+                                 ? QStringLiteral("命令失败：%1").arg(command.join(QLatin1Char(' ')))
+                                 : commandError;
+            }
+        }
+    }
+    if (err)
+        *err = firstError;
+    return ok;
+}
+
 bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QString *error)
 {
     auto fail = [this, error](const QString &message) {
@@ -344,6 +436,11 @@ bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QSt
                         .arg(httpPort)
                         .arg(socksPort));
     }
+
+    const QString kdeTool = d == Desktop::Kde ? kwriteTool() : QString();
+    if (d == Desktop::Kde && kdeTool.isEmpty())
+        return fail(QStringLiteral("未找到 kwriteconfig6 / kwriteconfig5，无法接管 KDE 代理设置。"));
+    const QString kdeReadTool = d == Desktop::Kde ? kreadTool() : QString();
 
     const QJsonObject old = readState();
     const bool alreadyActive = old.value(QLatin1String(kActive)).toBool();
@@ -406,17 +503,11 @@ bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QSt
                     state.insert(key, old.value(key));
             }
         } else {
-            const QString tool = kwriteTool();
-            if (tool.isEmpty())
-                return fail(QStringLiteral("未找到 kwriteconfig6 / kwriteconfig5，无法接管 KDE 代理设置。"));
-            const QString kread = QStandardPaths::findExecutable(QStringLiteral("kreadconfig6"));
-            const QString kread5 = QStandardPaths::findExecutable(QStringLiteral("kreadconfig5"));
-            const QString readTool = !kread.isEmpty() ? kread : kread5;
             int previousType = 0;
-            if (!readTool.isEmpty()) {
+            if (!kdeReadTool.isEmpty()) {
                 QString value;
                 QString ignored;
-                if (run({readTool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
+                if (run({kdeReadTool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
                          QStringLiteral("--group"), QStringLiteral("Proxy Settings"),
                          QStringLiteral("--key"), QStringLiteral("ProxyType")},
                         &value, &ignored)) {
@@ -427,7 +518,7 @@ bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QSt
                 }
             }
             state.insert(QLatin1String(kPreviousKdeType), previousType);
-            if (previousType == 1 && !readTool.isEmpty()) {
+            if (!kdeReadTool.isEmpty()) {
                 const QList<QPair<QString, QString>> reads = {
                     {QStringLiteral("httpProxy"), QLatin1String(kSnapKdeHttp)},
                     {QStringLiteral("httpsProxy"), QLatin1String(kSnapKdeHttps)},
@@ -437,7 +528,7 @@ bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QSt
                 for (const auto &[key, stateKey] : reads) {
                     QString value;
                     QString ignored;
-                    if (run({readTool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
+                    if (run({kdeReadTool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
                              QStringLiteral("--group"), QStringLiteral("Proxy Settings"),
                              QStringLiteral("--key"), key},
                             &value, &ignored)) {
@@ -446,23 +537,36 @@ bool SystemProxy::enable(int httpPort, int socksPort, const QString &bypass, QSt
                 }
             }
         }
-        commands = kdeEnableCommands(kwriteTool(), httpPort, socksPort, bypass);
+        commands = kdeEnableCommands(kdeTool, httpPort, socksPort, bypass);
     }
+
+    auto rollback = [&](QString *rollbackError) {
+        const QList<QStringList> restore = d == Desktop::Gnome
+                                               ? gnomeRestoreCommands(state)
+                                               : kdeRestoreCommands(kdeTool, state);
+        return runAllBestEffort(restore, rollbackError);
+    };
 
     QString commandError;
     if (!runAll(commands, &commandError)) {
-        const QList<QStringList> rollback =
-            d == Desktop::Gnome
-                ? gnomeDisableCommands(state.value(QLatin1String(kPreviousMode)).toString())
-                : kdeDisableCommands(kwriteTool(),
-                                     state.value(QLatin1String(kPreviousKdeType)).toInt());
-        QString ignored;
-        runAll(rollback, &ignored);
-        return fail(QStringLiteral("写入系统代理失败：%1").arg(commandError));
+        QString rollbackError;
+        if (!rollback(&rollbackError)) {
+            return fail(QStringLiteral("写入系统代理失败：%1；恢复原设置也失败：%2")
+                            .arg(commandError, rollbackError));
+        }
+        return fail(QStringLiteral("写入系统代理失败，已恢复原设置：%1").arg(commandError));
     }
 
-    if (!writeState(state))
-        return fail(QStringLiteral("系统代理已写入，但状态文件保存失败（下次启动无法自动清理）。"));
+    QString stateError;
+    if (!writeState(state, &stateError)) {
+        QString rollbackError;
+        if (!rollback(&rollbackError)) {
+            return fail(QStringLiteral("系统代理已写入，但状态文件保存失败：%1；恢复原设置也失败：%2")
+                            .arg(stateError, rollbackError));
+        }
+        return fail(QStringLiteral("系统代理已写入，但状态文件保存失败，已恢复原设置：%1")
+                        .arg(stateError));
+    }
 
     m_lastError.clear();
     emit activeChanged(true);
@@ -494,63 +598,23 @@ bool SystemProxy::disable(QString *error)
 
     QList<QStringList> commands;
     if (d == Desktop::Gnome) {
-        const QString previousMode = state.value(QLatin1String(kPreviousMode)).toString();
-        if (eventBody(previousMode) == QLatin1String("manual")) {
-            auto set = [](const QString &schema, const QString &key, const QString &value) {
-                return QStringList{QStringLiteral("gsettings"), QStringLiteral("set"), schema, key,
-                                   value};
-            };
-            const auto value = [&state](const char *key, const QString &fallback) {
-                const QString v = state.value(QLatin1String(key)).toString();
-                return v.isEmpty() ? fallback : v;
-            };
-            commands = {
-                set(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("host"),
-                    value(kSnapHttpHost, QStringLiteral("''"))),
-                set(QStringLiteral("org.gnome.system.proxy.http"), QStringLiteral("port"),
-                    value(kSnapHttpPort, QStringLiteral("0"))),
-                set(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("host"),
-                    value(kSnapHttpsHost, QStringLiteral("''"))),
-                set(QStringLiteral("org.gnome.system.proxy.https"), QStringLiteral("port"),
-                    value(kSnapHttpsPort, QStringLiteral("0"))),
-                set(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("host"),
-                    value(kSnapSocksHost, QStringLiteral("''"))),
-                set(QStringLiteral("org.gnome.system.proxy.socks"), QStringLiteral("port"),
-                    value(kSnapSocksPort, QStringLiteral("0"))),
-                set(QString::fromLatin1(kGnomeSchema), QStringLiteral("ignore-hosts"),
-                    value(kSnapIgnoreHosts, QStringLiteral("[]"))),
-                set(QString::fromLatin1(kGnomeSchema), QStringLiteral("mode"), previousMode),
-            };
-        } else {
-            commands = gnomeDisableCommands(previousMode);
-        }
+        commands = gnomeRestoreCommands(state);
     } else {
         const QString tool = kwriteTool();
         if (tool.isEmpty())
             return fail(QStringLiteral("未找到 kwriteconfig6 / kwriteconfig5，无法恢复 KDE 代理设置。"));
-        const int previousType = state.value(QLatin1String(kPreviousKdeType)).toInt(0);
-        commands = kdeDisableCommands(tool, previousType);
-        if (previousType == 1) {
-            auto cmd = [&tool](const QString &key, const QString &value) {
-                return QStringList{tool, QStringLiteral("--file"), QStringLiteral("kioslaverc"),
-                                   QStringLiteral("--group"), QStringLiteral("Proxy Settings"),
-                                   QStringLiteral("--key"), key, value};
-            };
-            const auto value = [&state](const char *key) {
-                return state.value(QLatin1String(key)).toString();
-            };
-            commands.prepend(cmd(QStringLiteral("httpProxy"), value(kSnapKdeHttp)));
-            commands.prepend(cmd(QStringLiteral("httpsProxy"), value(kSnapKdeHttps)));
-            commands.prepend(cmd(QStringLiteral("socksProxy"), value(kSnapKdeSocks)));
-            commands.prepend(cmd(QStringLiteral("NoProxyFor"), value(kSnapKdeNoProxy)));
-        }
+        commands = kdeRestoreCommands(tool, state);
     }
 
     QString commandError;
     if (!runAll(commands, &commandError))
         return fail(QStringLiteral("恢复系统代理失败：%1").arg(commandError));
 
-    QFile::remove(stateFilePath());
+    QFile stateFile(stateFilePath());
+    if (stateFile.exists() && !stateFile.remove()) {
+        return fail(QStringLiteral("系统代理已恢复，但无法删除状态文件：%1")
+                        .arg(stateFile.errorString()));
+    }
     m_lastError.clear();
     if (wasActive) {
         emit activeChanged(false);

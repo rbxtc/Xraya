@@ -76,6 +76,8 @@ private slots:
     void emptyInputFails();
     void toolSourceIsIpWho();
     void serviceUrlUsesIpv4Literal();
+    void oversizedResponseFails();
+    void lookupExitAcceptsAnyReturnedIp();
 };
 
 void IpGeoLookupTest::parseIpv4Response()
@@ -273,6 +275,40 @@ void IpGeoLookupTest::serviceUrlUsesIpv4Literal()
     QCOMPARE(v6.scheme(), QStringLiteral("https"));
     QCOMPARE(v6.host(), QStringLiteral("104.21.1.2"));
     QCOMPARE(v6.path(), QStringLiteral("/2606:4700:4700::1111"));
+}
+
+void IpGeoLookupTest::oversizedResponseFails()
+{
+    IpGeoLookup lookup;
+    QSignalSpy spy(&lookup, &IpGeoLookup::finished);
+    lookup.setResponseForTest(QByteArray(256 * 1024 + 1, 'x'));
+    lookup.lookup(QStringLiteral("203.0.113.7"));
+    QVERIFY2(spy.wait(2000), "oversized response must complete promptly");
+    QCOMPARE(spy.count(), 1);
+    const IpGeoLookup::GeoInfo info = spy.at(0).at(0).value<IpGeoLookup::GeoInfo>();
+    QVERIFY(!info.ok);
+    QVERIFY2(info.error.contains(QStringLiteral("大小上限")), qPrintable(info.error));
+}
+
+void IpGeoLookupTest::lookupExitAcceptsAnyReturnedIp()
+{
+    IpGeoLookup lookup;
+    QSignalSpy spy(&lookup, &IpGeoLookup::finished);
+    lookup.setResponseForTest(ipv4Response());
+    lookup.lookupExit();
+    QVERIFY2(spy.wait(2000), "exit lookup must complete promptly");
+    QCOMPARE(spy.count(), 1);
+    const IpGeoLookup::GeoInfo info = spy.at(0).at(0).value<IpGeoLookup::GeoInfo>();
+    QVERIFY2(info.ok, qPrintable(info.error));
+    QCOMPARE(info.ip, QStringLiteral("203.0.113.7"));
+    QCOMPARE(info.countryCode, QStringLiteral("US"));
+    QCOMPARE(info.city, QStringLiteral("Los Angeles"));
+    QVERIFY(!lookup.isBusy());
+
+    lookup.setSocksProxy(QStringLiteral("127.0.0.1"), 10808);
+    QVERIFY(lookup.hasSocksProxy());
+    lookup.setSocksProxy(QString(), 0);
+    QVERIFY(!lookup.hasSocksProxy());
 }
 
 class UserLocationParseTest : public QObject

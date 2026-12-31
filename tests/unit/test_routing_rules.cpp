@@ -3,7 +3,10 @@
 
 #include "test_registry.h"
 
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -17,6 +20,11 @@ private slots:
     void validationRejectsBadValues();
     void toggleAndRemove();
     void geoKindsRoundTrip();
+    void failedSavePreservesRules();
+    void corruptPrimaryRecoversFromBackup();
+    void loadFailureKeepsExistingRules();
+    void replaceAllIsAtomic();
+    void changedSignalOnlyOnCommit();
 };
 
 void RoutingRuleStoreTest::addPersistsAndReloads()
@@ -164,6 +172,185 @@ void RoutingRuleStoreTest::geoKindsRoundTrip()
     QCOMPARE(reloaded.rules().size(), 2);
     QCOMPARE(reloaded.rules().at(0).kind, RoutingRuleKind::GeoSite);
     QCOMPARE(reloaded.rules().at(1).kind, RoutingRuleKind::GeoIp);
+}
+
+void RoutingRuleStoreTest::failedSavePreservesRules()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/rules.json");
+    RoutingRuleStore store(path);
+    QVERIFY(store.load());
+
+    RoutingRule first;
+    first.value = QStringLiteral("a.example.com");
+    RoutingRule second;
+    second.value = QStringLiteral("b.example.com");
+    QVERIFY(store.add(first));
+    QVERIFY(store.add(second));
+    const QVector<RoutingRule> before = store.rules();
+    QCOMPARE(before.size(), 2);
+
+    QVERIFY(QFile::remove(path));
+    QVERIFY(QDir().mkpath(path));
+    QSignalSpy changedSpy(&store, &RoutingRuleStore::changed);
+    QString error;
+
+    RoutingRule third;
+    third.value = QStringLiteral("c.example.com");
+    QVERIFY(!store.add(third, &error));
+    QVERIFY(!error.isEmpty());
+
+    RoutingRule updated = before.first();
+    updated.value = QStringLiteral("changed.example.com");
+    error.clear();
+    QVERIFY(!store.update(updated, &error));
+    QVERIFY(!error.isEmpty());
+
+    QVERIFY(!store.move(before.at(1).id, -1, &error));
+    QVERIFY(!store.remove(before.first().id, &error));
+    QVERIFY(!store.clear(&error));
+
+    QCOMPARE(store.rules().size(), before.size());
+    for (int i = 0; i < before.size(); ++i) {
+        QCOMPARE(store.rules().at(i).id, before.at(i).id);
+        QCOMPARE(store.rules().at(i).value, before.at(i).value);
+    }
+    QCOMPARE(changedSpy.count(), 0);
+    QVERIFY(!store.lastError().isEmpty());
+
+    QVERIFY(QDir().rmdir(path));
+    QVERIFY(store.save());
+    QVERIFY(store.lastError().isEmpty());
+}
+
+void RoutingRuleStoreTest::corruptPrimaryRecoversFromBackup()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/rules.json");
+    RoutingRuleStore store(path);
+    QVERIFY(store.load());
+
+    RoutingRule rule;
+    rule.value = QStringLiteral("backup.example.com");
+    rule.target = RoutingRuleTarget::Block;
+    QVERIFY(store.add(rule));
+    QVERIFY(store.save());
+    QVERIFY(QFileInfo::exists(path + QStringLiteral(".bak")));
+
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{ broken json");
+        file.close();
+    }
+
+    RoutingRuleStore recovered(path);
+    QVERIFY(recovered.load());
+    QVERIFY(recovered.loaded());
+    QVERIFY(recovered.lastError().isEmpty());
+    QCOMPARE(recovered.rules().size(), 1);
+    QCOMPARE(recovered.rules().first().value, QStringLiteral("backup.example.com"));
+    QVERIFY(QFileInfo::exists(path));
+}
+
+void RoutingRuleStoreTest::loadFailureKeepsExistingRules()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/rules.json");
+    RoutingRuleStore store(path);
+    QVERIFY(store.load());
+
+    RoutingRule rule;
+    rule.value = QStringLiteral("kept.example.com");
+    QVERIFY(store.add(rule));
+    QVERIFY(!QFileInfo::exists(path + QStringLiteral(".bak")));
+
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("{ broken json");
+        file.close();
+    }
+
+    QVERIFY(!store.load());
+    QVERIFY(!store.loaded());
+    QVERIFY(!store.lastError().isEmpty());
+    QCOMPARE(store.rules().size(), 1);
+    QCOMPARE(store.rules().first().value, QStringLiteral("kept.example.com"));
+}
+
+void RoutingRuleStoreTest::replaceAllIsAtomic()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.path() + QStringLiteral("/rules.json");
+    RoutingRuleStore store(path);
+    QVERIFY(store.load());
+
+    RoutingRule existing;
+    existing.value = QStringLiteral("existing.example.com");
+    QVERIFY(store.add(existing));
+    const QString originalId = store.rules().first().id;
+
+    RoutingRule invalid;
+    QString error;
+    QVERIFY(!store.replaceAll({invalid}, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(store.rules().size(), 1);
+    QCOMPARE(store.rules().first().id, originalId);
+
+    RoutingRule first;
+    first.value = QStringLiteral("first.example.com");
+    first.target = RoutingRuleTarget::Block;
+    RoutingRule second;
+    second.value = QStringLiteral("second.example.com");
+    second.target = RoutingRuleTarget::Direct;
+    QVERIFY(store.replaceAll({first, second}, &error));
+    QCOMPARE(store.rules().size(), 2);
+    QCOMPARE(store.rules().at(0).value, QStringLiteral("first.example.com"));
+    QCOMPARE(store.rules().at(1).value, QStringLiteral("second.example.com"));
+    QVERIFY(!store.rules().at(0).id.isEmpty());
+    QVERIFY(!store.rules().at(1).id.isEmpty());
+
+    RoutingRuleStore reloaded(path);
+    QVERIFY(reloaded.load());
+    QCOMPARE(reloaded.rules().size(), 2);
+    QCOMPARE(reloaded.rules().at(0).target, RoutingRuleTarget::Block);
+    QCOMPARE(reloaded.rules().at(1).target, RoutingRuleTarget::Direct);
+}
+
+void RoutingRuleStoreTest::changedSignalOnlyOnCommit()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RoutingRuleStore store(dir.path() + QStringLiteral("/rules.json"));
+    QVERIFY(store.load());
+    QSignalSpy changedSpy(&store, &RoutingRuleStore::changed);
+
+    RoutingRule rule;
+    rule.value = QStringLiteral("signal.example.com");
+    QVERIFY(store.add(rule));
+    QCOMPARE(changedSpy.count(), 1);
+
+    RoutingRule invalid;
+    invalid.value = QStringLiteral("bad domain");
+    QVERIFY(!store.add(invalid));
+    QCOMPARE(changedSpy.count(), 1);
+
+    RoutingRule updated = store.rules().first();
+    updated.enabled = false;
+    QVERIFY(store.update(updated));
+    QCOMPARE(changedSpy.count(), 2);
+    QVERIFY(!store.move(updated.id, -1));
+    QCOMPARE(changedSpy.count(), 2);
+
+    QVERIFY(store.remove(updated.id));
+    QCOMPARE(changedSpy.count(), 3);
+    QVERIFY(store.clear());
+    QCOMPARE(changedSpy.count(), 4);
 }
 
 XRAYA_REGISTER_TEST(RoutingRuleStoreTest)

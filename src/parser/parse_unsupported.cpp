@@ -180,30 +180,38 @@ ParseOutcome parseProxyLike(const QString &uri, Protocol protocol, const QString
         }
     }
 
+    if (isSelfLoop(host, port))
+        return failure(codes::kNodeValue, QStringLiteral("server"),
+                       QStringLiteral("Proxy points to its own local listener"));
+
     ParseOutcome outcome;
     outcome.ok = true;
     Profile &profile = outcome.profile;
     profile.protocol = protocol;
     profile.server = host;
     profile.port = port;
-    profile.transport = Transport::Tcp;
-    profile.security = Security::None;
 
     if (hasUserInfo) {
-        const QString raw = QUrl::fromPercentEncoding(userinfo.toUtf8());
-        QString credential = raw;
-        QByteArray decoded;
-        if (Base64::decode(raw, &decoded) && QString::fromUtf8(decoded).contains(QLatin1Char(':'))) {
-            credential = QString::fromUtf8(decoded);
-        }
-        const qsizetype colon = credential.indexOf(QLatin1Char(':'));
-        if (colon >= 0) {
-            profile.credentialId = credential.left(colon);
-            profile.credentialPw = credential.mid(colon + 1);
+        // Split on the literal separator before decoding escaped colons in the user name.
+        const auto separator = userinfo.indexOf(QLatin1Char(':'));
+        if (separator >= 0) {
+            profile.credentialId = QUrl::fromPercentEncoding(userinfo.left(separator).toUtf8());
+            profile.credentialPw = QUrl::fromPercentEncoding(userinfo.mid(separator + 1).toUtf8());
         } else {
-            profile.credentialId = credential;
+            QString credential = QUrl::fromPercentEncoding(userinfo.toUtf8());
+            QByteArray decoded;
+            if (Base64::decode(credential, &decoded) && decoded.contains(':'))
+                credential = QString::fromUtf8(decoded);
+            const auto colon = credential.indexOf(QLatin1Char(':'));
+            profile.credentialId = credential.left(colon);
+            if (colon >= 0)
+                profile.credentialPw = credential.mid(colon + 1);
         }
     }
+
+    ParseError streamError;
+    if (!applyStreamQuery(parts.queryRaw, protocol, &profile, &outcome.warnings, &streamError))
+        return failure(streamError.code, streamError.field, streamError.detail);
 
     profile.name = UriParser::detail::finalizeName(
         QUrl::fromPercentEncoding(parts.fragmentRaw.toUtf8()),

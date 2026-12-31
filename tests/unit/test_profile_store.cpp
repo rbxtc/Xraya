@@ -10,6 +10,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -113,6 +114,51 @@ private slots:
         QCOMPARE(root.value(QStringLiteral("version")).toInt(), 2);
         QVERIFY(root.value(QStringLiteral("profiles")).isArray());
         QVERIFY(root.value(QStringLiteral("subscriptions")).isArray());
+    }
+
+    void editConflictPreservesBothProfileIds()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        const QString group = ProfileStore::manualSubscriptionId();
+        QVERIFY(store.replaceSubscription(group, {
+            makeProfile(QStringLiteral("A"), QStringLiteral("127.0.0.1"), 8001),
+            makeProfile(QStringLiteral("B"), QStringLiteral("127.0.0.1"), 8002)}));
+        const auto originals = store.profiles();
+        QSignalSpy changes(&store, &ProfileStore::changed);
+        for (int i : {1, 0}) {
+            Profile edit = originals.at(i);
+            edit.port = originals.at(1 - i).port;
+            QString error;
+            QVERIFY(!store.addProfile(edit, &error));
+            QVERIFY(!error.isEmpty());
+            QCOMPARE(changes.count(), 0);
+            QCOMPARE(store.count(), 2);
+            for (const auto &original : originals) {
+                QVERIFY(store.find(original.id));
+                QCOMPARE(store.find(original.id)->toJson(), original.toJson());
+            }
+        }
+    }
+
+    void replacementOwnsGroupAndNeverReusesForeignIds()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        Profile a = makeProfile(QStringLiteral("A"), QStringLiteral("127.0.0.1"), 80);
+        a.id = QStringLiteral("local");
+        a.subscriptionId = ProfileStore::manualSubscriptionId();
+        QVERIFY(store.addProfile(a));
+        Profile b = a;
+        b.port++;
+        const QString group = QStringLiteral("feed");
+        QVERIFY(store.replaceSubscription(group, {a, b}));
+        QCOMPARE(store.profilesOf(group).size(), 2);
+        QSet<QString> ids;
+        for (const auto &profile : store.profiles())
+            ids.insert(profile.id);
+        QCOMPARE(ids.size(), 3);
+        QCOMPARE(store.find(a.id)->subscriptionId, a.subscriptionId);
     }
 
     void replaceSubscriptionIsIdempotent()
@@ -416,9 +462,9 @@ private slots:
         const QStringList lines = AppLog::instance().recentLines();
         const bool found = std::any_of(lines.cbegin(), lines.cend(), [](const QString &line) {
             return line.contains(QLatin1String("WARN"))
-                   && line.contains(QStringLiteral("孤儿"));
+                   && line.contains(QStringLiteral("orphan"), Qt::CaseInsensitive);
         });
-        QVERIFY2(found, qPrintable(QStringLiteral("孤儿清理必须留 WARN 日志，实际日志：\n%1")
+        QVERIFY2(found, qPrintable(QStringLiteral("Orphan purge must log a WARN line; actual log:\n%1")
                                        .arg(lines.join(QLatin1Char('\n')))));
     }
 
@@ -559,6 +605,220 @@ private slots:
         QVERIFY(store.removeSubscription(QStringLiteral("sub-a")));
         QCOMPARE(changedSpy.count(), 3);
     }
+
+    void unsupportedMarkerSurvivesMaterializeAndReload()
+    {
+        ScopedDataRoot scoped;
+        QVERIFY(scoped.isValid());
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+
+        Profile unsupported =
+            makeProfile(QStringLiteral("Unsupported transport"),
+                        QStringLiteral("unsupported.example.com"), 443, Protocol::Vless);
+        unsupported.subscriptionId = QStringLiteral("sub-a");
+        unsupported.supported = false;
+        unsupported.unsupportedReason = QStringLiteral("Transport quic is not supported");
+        QVERIFY(store.addProfile(unsupported));
+        QCOMPARE(store.count(), 1);
+        QVERIFY(!store.profiles().first().supported);
+
+        QVERIFY(store.save());
+        ProfileStore reloaded;
+        QVERIFY(reloaded.load());
+        QCOMPARE(reloaded.count(), 1);
+        QVERIFY(!reloaded.profiles().first().supported);
+
+        Profile replacement = unsupported;
+        replacement.id.clear();
+        replacement.name = QStringLiteral("Replacement");
+        QVERIFY(store.replaceSubscription(QStringLiteral("sub-a"), {replacement}));
+        QCOMPARE(store.count(), 1);
+        QVERIFY(!store.profiles().first().supported);
+    }
+
+    void dedupKeyIncludesCredentialsAndConnectionIdentity()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+
+        Profile first =
+            makeProfile(QStringLiteral("First"), QStringLiteral("same.example.com"), 443,
+                        Protocol::Vless);
+        first.credentialId = QStringLiteral("11111111-1111-1111-1111-111111111111");
+        Profile second = first;
+        second.name = QStringLiteral("Second");
+        second.credentialId = QStringLiteral("22222222-2222-2222-2222-222222222222");
+        QVERIFY(ProfileStore::dedupKey(first) != ProfileStore::dedupKey(second));
+
+        Profile renamed = first;
+        renamed.name = QStringLiteral("Renamed");
+        QCOMPARE(ProfileStore::dedupKey(first), ProfileStore::dedupKey(renamed));
+
+        Profile websocket = first;
+        websocket.transport = Transport::Ws;
+        websocket.wsPath = QStringLiteral("/ws");
+        QVERIFY(ProfileStore::dedupKey(first) != ProfileStore::dedupKey(websocket));
+
+        store.replaceSubscription(QStringLiteral("sub-a"), {first, second, websocket});
+        QCOMPARE(store.count(), 3);
+        QCOMPARE(store.deduplicate(QStringLiteral("sub-a")), 0);
+    }
+
+    void addProfileReturnsFalseAtLimit()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+
+        QVector<Profile> batch;
+        batch.reserve(ProfileStore::kMaxProfiles);
+        for (int i = 0; i < ProfileStore::kMaxProfiles; ++i) {
+            Profile profile = makeProfile(QStringLiteral("Node %1").arg(i),
+                                          QStringLiteral("n%1.example.com").arg(i), 443);
+            profile.subscriptionId = QStringLiteral("sub-a");
+            batch.append(profile);
+        }
+        QVERIFY(store.replaceSubscription(QStringLiteral("sub-a"), batch));
+        QCOMPARE(store.count(), ProfileStore::kMaxProfiles);
+
+        QString error;
+        Profile extra = makeProfile(QStringLiteral("Overflow"),
+                                    QStringLiteral("overflow.example.com"), 443);
+        QVERIFY(!store.addProfile(extra, &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(store.count(), ProfileStore::kMaxProfiles);
+    }
+
+    void saveFailureRollsBackMemoryAndReportsError()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+        Profile first = makeProfile(QStringLiteral("First"), QStringLiteral("first.example.com"), 443);
+        first.subscriptionId = QStringLiteral("sub-a");
+        QVERIFY(store.addProfile(first));
+        QVERIFY(store.save());
+
+        const QString profilesPath = Paths::profilesFile();
+        QVERIFY(QFile::remove(profilesPath));
+        QVERIFY(QDir().mkpath(profilesPath));
+
+        QSignalSpy failedSpy(&store, &ProfileStore::saveFailed);
+        QString error;
+        QVERIFY(!store.addProfileAndSave(
+            makeProfile(QStringLiteral("Second"), QStringLiteral("second.example.com"), 443),
+            &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(store.count(), 1);
+        QCOMPARE(store.profiles().first().name, QStringLiteral("First"));
+        QCOMPARE(failedSpy.count(), 1);
+
+        QVector<Profile> replacement{
+            makeProfile(QStringLiteral("Replacement"), QStringLiteral("replacement.example.com"), 443),
+        };
+        QVERIFY(!store.replaceSubscriptionAndSave(QStringLiteral("sub-a"), replacement, &error));
+        QCOMPARE(store.count(), 1);
+        QCOMPARE(store.profiles().first().name, QStringLiteral("First"));
+
+        QVERIFY(QDir().rmdir(profilesPath));
+        QVERIFY(store.save());
+        QVERIFY(store.lastSaveError().isEmpty());
+    }
+
+    void backupFailureRollsBackMemoryAndPreservesDisk()
+    {
+        ScopedDataRoot scoped;
+        QVERIFY(scoped.isValid());
+        ProfileStore store;
+        QVERIFY(store.addProfileAndSave(makeProfile(QStringLiteral("First"),
+                                                    QStringLiteral("127.0.0.1"), 41001)));
+        const QString path = Paths::profilesFile();
+        const auto original = JsonStore::load(path);
+        QVERIFY(original && original->isObject());
+        QVERIFY(QDir().mkdir(path + QStringLiteral(".bak")));
+        QSignalSpy failed(&store, &ProfileStore::saveFailed);
+        QString error;
+        QVERIFY(!store.addProfileAndSave(makeProfile(QStringLiteral("Second"),
+                                                     QStringLiteral("127.0.0.1"), 41002), &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(store.count(), 1);
+        QCOMPARE(store.profiles().first().name, QStringLiteral("First"));
+        const auto disk = JsonStore::load(path);
+        QVERIFY(disk.has_value());
+        QCOMPARE(*disk, *original);
+    }
+
+    void loadRecoversFromBackupAndRestoresPrimary()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+        Profile profile =
+            makeProfile(QStringLiteral("Recovered"), QStringLiteral("recover.example.com"), 443,
+                        Protocol::Vless);
+        profile.subscriptionId = QStringLiteral("sub-a");
+        profile.supported = false;
+        profile.unsupportedReason = QStringLiteral("Unsupported combination");
+        QVERIFY(store.addProfile(profile));
+        QVERIFY(store.save());
+        QVERIFY(store.save());
+        QVERIFY(QFileInfo::exists(Paths::profilesFile() + QStringLiteral(".bak")));
+
+        const QString path = Paths::profilesFile();
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            file.write("{ broken json");
+            file.close();
+        }
+
+        ProfileStore recovered;
+        QVERIFY(recovered.load());
+        QCOMPARE(recovered.count(), 1);
+        QCOMPARE(recovered.profiles().first().name, QStringLiteral("Recovered"));
+        QVERIFY(!recovered.profiles().first().supported);
+        auto restored = JsonStore::load(path);
+        QVERIFY(restored.has_value());
+        QVERIFY(restored->isObject());
+    }
+
+    void subscriptionUrlConflictRejectsDuplicateEdit()
+    {
+        ScopedDataRoot scoped;
+        ProfileStore store;
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-a"), QStringLiteral("Airport A"),
+            QStringLiteral("https://a.example.com/sub"))));
+        QVERIFY(store.upsertSubscription(makeSubscription(
+            QStringLiteral("sub-b"), QStringLiteral("Airport B"),
+            QStringLiteral("https://b.example.com/sub"))));
+
+        Subscription edited = *store.findSubscription(QStringLiteral("sub-b"));
+        edited.url = QStringLiteral("https://a.example.com/sub/");
+        QString error;
+        QVERIFY(!store.upsertSubscription(edited, &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(store.findSubscription(QStringLiteral("sub-b"))->url,
+                 QStringLiteral("https://b.example.com/sub"));
+
+        edited.url = QStringLiteral("HTTPS://B.EXAMPLE.COM/sub/");
+        QVERIFY(store.upsertSubscription(edited, &error));
+        QCOMPARE(store.findSubscription(QStringLiteral("sub-b"))->url,
+                 QStringLiteral("HTTPS://B.EXAMPLE.COM/sub/"));
+    }
 };
 
 class SubscriptionRecordRemovalTest : public QObject
@@ -581,12 +841,9 @@ private slots:
              makeProfile(QStringLiteral("A2"), QStringLiteral("a2.example.com"), 443)});
         QCOMPARE(store.profilesOf(QStringLiteral("sub-a")).size(), 2);
 
-        for (const Profile &profile : store.profilesOf(QStringLiteral("sub-a"))) {
-            Profile moved = profile;
-            moved.subscriptionId = ProfileStore::manualSubscriptionId();
-            store.addProfile(moved);
-        }
+        QSignalSpy changes(&store, &ProfileStore::changed);
         QVERIFY(store.removeSubscriptionRecord(QStringLiteral("sub-a")));
+        QCOMPARE(changes.size(), 1);
         QCOMPARE(store.subscriptions().size(), 0);
         QCOMPARE(store.count(), 2);
         QCOMPARE(store.profilesOf(ProfileStore::manualSubscriptionId()).size(), 2);

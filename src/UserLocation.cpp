@@ -15,6 +15,29 @@ namespace {
 constexpr const char *kIpWhoBase = "https://ipwho.is/";
 constexpr const char *kIpv4Echo = "https://ipv4.icanhazip.com";
 constexpr const char *kIpInfoUrl = "https://ipinfo.io/json";
+constexpr qint64 kMaxResponseBytes = 256 * 1024;
+
+QNetworkReply *getBounded(QNetworkAccessManager *network, const QNetworkRequest &request)
+{
+    QNetworkReply *reply = network->get(request);
+    QObject::connect(reply, &QNetworkReply::downloadProgress, reply,
+                     [reply](qint64 received, qint64) {
+                         if (received > kMaxResponseBytes
+                             && !reply->property("tooLarge").toBool()) {
+                             reply->setProperty("tooLarge", true);
+                             reply->abort();
+                         }
+                     });
+    return reply;
+}
+
+QByteArray boundedBody(QNetworkReply *reply)
+{
+    const QByteArray body = reply->readAll();
+    if (reply->property("tooLarge").toBool() || body.size() > kMaxResponseBytes)
+        return QByteArray();
+    return body;
+}
 
 bool parseLoc(const QString &loc, double *lat, double *lon)
 {
@@ -168,7 +191,7 @@ void UserLocation::stepFetchV4Ip()
     QNetworkRequest req{QUrl(QString::fromLatin1(kIpv4Echo))};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
-    m_reply = m_net->get(req);
+    m_reply = getBounded(m_net, req);
 
     connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
         if (gen != m_generation)
@@ -176,7 +199,7 @@ void UserLocation::stepFetchV4Ip()
         --m_inFlight;
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
-        const QByteArray body = r->readAll();
+        const QByteArray body = boundedBody(r);
         r->deleteLater();
 
         m_v4Ip = QString::fromUtf8(body).trimmed();
@@ -195,7 +218,7 @@ void UserLocation::stepGeolocateV4()
     const int gen = m_generation;
     const QUrl url(QString::fromLatin1(kIpWhoBase) + m_v4Ip);
     QNetworkRequest req{url};
-    m_reply = m_net->get(req);
+    m_reply = getBounded(m_net, req);
 
     connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
         if (gen != m_generation)
@@ -203,7 +226,7 @@ void UserLocation::stepGeolocateV4()
         --m_inFlight;
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
-        const QByteArray body = r->readAll();
+        const QByteArray body = boundedBody(r);
         r->deleteLater();
 
         QString returnedIp;
@@ -223,7 +246,7 @@ void UserLocation::stepGeolocateV6()
     QNetworkRequest req{QUrl(QString::fromLatin1(kIpWhoBase))};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
-    m_reply = m_net->get(req);
+    m_reply = getBounded(m_net, req);
 
     connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
         if (gen != m_generation)
@@ -231,7 +254,7 @@ void UserLocation::stepGeolocateV6()
         --m_inFlight;
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
-        const QByteArray body = r->readAll();
+        const QByteArray body = boundedBody(r);
         r->deleteLater();
 
         QString returnedIp;
@@ -263,7 +286,7 @@ void UserLocation::startIpinfoFallback()
     QNetworkRequest req{QUrl(QString::fromLatin1(kIpInfoUrl))};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
-    m_reply = m_net->get(req);
+    m_reply = getBounded(m_net, req);
 
     connect(m_reply, &QNetworkReply::finished, this, [this, gen] {
         if (gen != m_generation)
@@ -271,7 +294,7 @@ void UserLocation::startIpinfoFallback()
         --m_inFlight;
         QNetworkReply *r = m_reply;
         m_reply = nullptr;
-        const QByteArray body = r->readAll();
+        const QByteArray body = boundedBody(r);
         const QNetworkReply::NetworkError err = r->error();
         r->deleteLater();
 

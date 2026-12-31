@@ -1,0 +1,59 @@
+# Maintainer: Xraya packaging
+pkgname=xraya
+pkgver=0.1.0
+pkgrel=6
+pkgdesc="Xray proxy client GUI with TUN/TPROXY/REDIRECT capture helper"
+arch=('x86_64' 'aarch64')
+url="https://example.invalid/xraya"
+license=('custom')
+depends=('qt6-base' 'qt6-svg' 'xray' 'systemd' 'polkit')
+makedepends=('cmake' 'ninja' 'gcc')
+optdepends=(
+    'nftables: nft backend for TPROXY and REDIRECT capture'
+    'iptables: iptables/ip6tables fallback for TPROXY and REDIRECT capture'
+)
+install=xraya.install
+source=()
+sha256sums=()
+
+prepare() {
+    local root
+    root="$(cd -- "$startdir/../.." && pwd)"
+    if [[ ! -f "$root/CMakeLists.txt" || ! -d "$root/src" ]]; then
+        echo "Run makepkg from packaging/arch inside the Xraya repository." >&2
+        return 1
+    fi
+
+    mkdir -p "$srcdir/xraya"
+    find "$srcdir/xraya" -mindepth 1 -delete
+    cp -a -- "$root/CMakeLists.txt" "$root/src" "$root/helper" "$root/resources" "$srcdir/xraya/"
+}
+
+build() {
+    cmake -S "$srcdir/xraya" -B "$srcdir/build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build "$srcdir/build" --target xraya xraya_capture_helper -j"$(nproc)"
+}
+
+package() {
+    local root
+    root="$(cd -- "$startdir/../.." && pwd)"
+
+    DESTDIR="$pkgdir" cmake --install "$srcdir/build" --prefix /usr
+
+    install -Dm644 "$startdir/xraya-captured.socket" \
+        "$pkgdir/usr/lib/systemd/system/xraya-captured.socket"
+    install -Dm644 "$startdir/xraya-captured.service" \
+        "$pkgdir/usr/lib/systemd/system/xraya-captured.service"
+    install -Dm644 "$root/packaging/org.xraya.capture.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/org.xraya.capture.policy"
+    install -Dm644 "$root/packaging/49-xraya-capture.rules" \
+        "$pkgdir/usr/share/polkit-1/rules.d/49-xraya-capture.rules"
+    install -Dm644 "$root/packaging/xraya-capture.conf" \
+        "$pkgdir/usr/lib/tmpfiles.d/xraya-capture.conf"
+    install -Dm644 "$startdir/xraya.desktop" \
+        "$pkgdir/usr/share/applications/xraya.desktop"
+    install -Dm644 "$root/resources/icons/xraya.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/xraya.svg"
+}

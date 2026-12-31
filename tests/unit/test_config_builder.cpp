@@ -10,13 +10,20 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QProcess>
 #include <QString>
+#include <QTcpServer>
 #include <QTemporaryDir>
+
+namespace NodeEditorMapping {
+void loadTransportPathHost(const Profile &profile, QString *path, QString *host);
+void saveTransportPathHost(Profile *profile, const QString &path, const QString &host);
+}
 
 namespace {
 
@@ -90,13 +97,13 @@ bool runXrayTest(const QJsonObject &config, QString *detail)
 {
     QTemporaryDir dir;
     if (!dir.isValid()) {
-        *detail = QStringLiteral("无法创建临时目录");
+        *detail = QStringLiteral("Failed to create temporary directory");
         return false;
     }
     const QString path = dir.filePath(QStringLiteral("config.json"));
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        *detail = QStringLiteral("无法写入临时 config.json");
+        *detail = QStringLiteral("Failed to write temporary config.json");
         return false;
     }
     f.write(QJsonDocument(config).toJson(QJsonDocument::Indented));
@@ -107,19 +114,57 @@ bool runXrayTest(const QJsonObject &config, QString *detail)
     proc.start(xrayBinary(), { QStringLiteral("run"), QStringLiteral("-c"), path,
                                QStringLiteral("-test") });
     if (!proc.waitForStarted(10000)) {
-        *detail = QStringLiteral("xray 无法启动（waitForStarted 失败）");
+        *detail = QStringLiteral("xray failed to start (waitForStarted failed)");
         return false;
     }
     if (!proc.waitForFinished(30000)) {
         proc.kill();
         proc.waitForFinished(5000);
-        *detail = QStringLiteral("xray -test 超时（30s）");
+        *detail = QStringLiteral("xray -test timed out after 30s");
         return false;
     }
 
     const QString out = QString::fromUtf8(proc.readAll());
     *detail = out;
     return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+}
+
+int findFreePortWithGap(int gap, int start)
+{
+    for (int base = start; base + gap < ConfigBuilder::kMaxLocalPort; ++base) {
+        QTcpServer first;
+        if (!first.listen(QHostAddress::LocalHost, static_cast<quint16>(base))) {
+            continue;
+        }
+        QTcpServer second;
+        const bool secondFree =
+            second.listen(QHostAddress::LocalHost, static_cast<quint16>(base + gap));
+        first.close();
+        second.close();
+        if (secondFree) {
+            return base;
+        }
+    }
+    return -1;
+}
+
+int findFreePortBlock(int count, int start)
+{
+    for (int base = start; base + count < ConfigBuilder::kMaxLocalPort; ++base) {
+        bool allFree = true;
+        for (int i = 0; i < count; ++i) {
+            QTcpServer probe;
+            if (!probe.listen(QHostAddress::LocalHost, static_cast<quint16>(base + i))) {
+                allFree = false;
+                break;
+            }
+            probe.close();
+        }
+        if (allFree) {
+            return base;
+        }
+    }
+    return -1;
 }
 
 #define ASSERT_KEY_ABSENT(config, keyName)                                             \
@@ -193,7 +238,105 @@ private slots:
         QCOMPARE(hy.value(QStringLiteral("auth")).toString(), QStringLiteral("pass"));
     }
 
-    void vmessAlterIdIsAlwaysZero()
+    void flatOutboundSettingsMatchClientSchemas()
+    {
+        for (auto protocol : {Protocol::Vmess, Protocol::Vless, Protocol::Trojan,
+                              Protocol::Shadowsocks, Protocol::Http, Protocol::Socks}) {
+            auto profile = makeProfile(protocol);
+            QJsonObject expected{{QStringLiteral("address"), profile.server},
+                                 {QStringLiteral("port"), profile.port}};
+            if (protocol == Protocol::Vmess || protocol == Protocol::Vless) {
+                expected.insert(QStringLiteral("id"), profile.credentialId);
+                if (protocol == Protocol::Vmess)
+                    expected.insert(QStringLiteral("security"), QStringLiteral("auto"));
+                else
+                    expected.insert(QStringLiteral("encryption"), QStringLiteral("none"));
+            } else if (protocol == Protocol::Shadowsocks || protocol == Protocol::Trojan) {
+                expected.insert(QStringLiteral("password"), profile.credentialPw);
+                if (protocol == Protocol::Shadowsocks)
+                    expected.insert(QStringLiteral("method"), profile.ssMethod);
+            } else {
+                profile.credentialId = QStringLiteral("fixture");
+                profile.credentialPw = QStringLiteral("test-only");
+                expected.insert(QStringLiteral("user"), profile.credentialId);
+                expected.insert(QStringLiteral("pass"), profile.credentialPw);
+            }
+            const auto result = ConfigBuilder::build(profile, makeOptions());
+            QVERIFY2(result.ok, qPrintable(result.errorCode));
+            const auto outbound = result.config.value(QStringLiteral("outbounds")).toArray().first().toObject();
+            QCOMPARE(outbound.value(QStringLiteral("settings")).toObject(), expected);
+            QString diagnostic;
+            QVERIFY2(runXrayTest(result.config, &diagnostic), qPrintable(diagnostic));
+        }
+    }
+
+    void healthListenerIsPrivateAndRoutedBeforeCustomRules()
+    {
+        auto opt = makeOptions();
+        opt.allowLan = true;
+        opt.statsEnabled = true;
+        opt.probePort = 12012;
+        opt.probeToken = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        opt.routingMode = 3;
+        RoutingRule rule;
+        rule.kind = RoutingRuleKind::Port;
+        rule.value = QStringLiteral("443");
+        rule.target = RoutingRuleTarget::Block;
+        opt.customRules = {rule};
+        const auto profile = makeProfile(Protocol::Trojan);
+        const auto built = ConfigBuilder::build(profile, opt);
+        QVERIFY(built.ok);
+        const auto inbounds = built.config.value(QStringLiteral("inbounds")).toArray();
+        QCOMPARE(inbounds.size(), 4);
+        const auto health = inbounds.last().toObject();
+        QCOMPARE(health.value(QStringLiteral("listen")).toString(), QStringLiteral("127.0.0.1"));
+        QCOMPARE(health.value(QStringLiteral("tag")).toString(), QStringLiteral("health-in"));
+        QCOMPARE(health.value(QStringLiteral("port")).toInt(), opt.probePort);
+        QCOMPARE(health.value(QStringLiteral("protocol")).toString(), QStringLiteral("socks"));
+        const auto auth = health.value(QStringLiteral("settings")).toObject();
+        QCOMPARE(auth.value(QStringLiteral("auth")).toString(), QStringLiteral("password"));
+        const auto accounts = auth.value(QStringLiteral("accounts")).toArray();
+        QCOMPARE(accounts.size(), 1);
+        QVERIFY(accounts.first().toObject().value(QStringLiteral("pass")).toString() == opt.probeToken);
+        const auto rules = built.config.value(QStringLiteral("routing")).toObject()
+                               .value(QStringLiteral("rules")).toArray();
+        QCOMPARE(rules.size(), 3);
+        const QJsonObject expected{{QStringLiteral("type"), QStringLiteral("field")},
+                                   {QStringLiteral("inboundTag"), QJsonArray{QStringLiteral("health-in")}},
+                                   {QStringLiteral("outboundTag"), QStringLiteral("proxy")}};
+        QCOMPARE(rules.first().toObject(), expected);
+        QCOMPARE(rules.last().toObject().value(QStringLiteral("outboundTag")).toString(),
+                 QStringLiteral("block"));
+        for (int port : {opt.apiPort, opt.socksPort, opt.httpPort, -1, 65536}) {
+            opt.probePort = port;
+            QVERIFY(!ConfigBuilder::build(profile, opt).ok);
+        }
+        opt.probePort = 12012;
+        opt.probeToken.clear();
+        QVERIFY(!ConfigBuilder::build(profile, opt).ok);
+    }
+
+    void listenersExcludeApiAndTransparentPorts()
+    {
+        auto options = makeOptions();
+        options.statsEnabled = true;
+        for (const int port : {options.socksPort, options.httpPort}) {
+            options.apiPort = port;
+            const auto build = ConfigBuilder::build(makeProfile(Protocol::Vless), options);
+            QVERIFY(!build.ok);
+            QCOMPARE(build.errorCode, QStringLiteral("XE-CORE-PORT-024"));
+        }
+        QTcpServer occupied;
+        QVERIFY(occupied.listen(QHostAddress::LocalHost));
+        const int base = occupied.serverPort();
+        int socks = 0;
+        int http = 0;
+        QString error;
+        QVERIFY(ConfigBuilder::pickPortPair(base, base, &socks, &http, &error, base + 1, base + 2));
+        QVERIFY(socks > base + 2 && http > base + 2 && socks != http);
+    }
+
+    void vmessLegacyAlterIdIsOmitted()
     {
         Profile p = makeProfile(Protocol::Vmess);
         p.alterId = 64;
@@ -203,13 +346,10 @@ private slots:
 
         const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
                                     .toArray().first().toObject();
-        const QJsonArray vnext = out.value(QStringLiteral("settings")).toObject()
-                                     .value(QStringLiteral("vnext")).toArray();
-        QVERIFY2(!vnext.isEmpty(), "vmess 必须有 vnext");
-        const QJsonArray users = vnext.first().toObject()
-                                     .value(QStringLiteral("users")).toArray();
-        QVERIFY2(!users.isEmpty(), "vmess 必须有 users");
-        QCOMPARE(users.first().toObject().value(QStringLiteral("alterId")).toInt(), 0);
+        const auto settings = out.value(QStringLiteral("settings")).toObject();
+        QCOMPARE(settings.value(QStringLiteral("id")).toString(), p.credentialId);
+        QVERIFY(!settings.contains(QStringLiteral("alterId")));
+        QVERIFY(!settings.contains(QStringLiteral("vnext")));
     }
 
     void vlessEncryptionIsAlwaysNone()
@@ -220,12 +360,43 @@ private slots:
 
         const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
                                     .toArray().first().toObject();
-        const QJsonArray vnext = out.value(QStringLiteral("settings")).toObject()
-                                     .value(QStringLiteral("vnext")).toArray();
-        const QJsonArray users = vnext.first().toObject()
-                                     .value(QStringLiteral("users")).toArray();
-        QCOMPARE(users.first().toObject().value(QStringLiteral("encryption")).toString(),
-                 QStringLiteral("none"));
+        const auto settings = out.value(QStringLiteral("settings")).toObject();
+        QCOMPARE(settings.value(QStringLiteral("encryption")).toString(), QStringLiteral("none"));
+        QVERIFY(!settings.contains(QStringLiteral("vnext")));
+    }
+
+    void vlessXhttpTlsWithExtraPassesXrayTest()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.transport = Transport::Xhttp;
+        p.security = Security::Tls;
+        p.sni = QStringLiteral("edge.example.com");
+        p.xhttpMode = QStringLiteral("stream-one");
+        p.xhttpPath = QStringLiteral("/x");
+        p.xhttpHost = QStringLiteral("edge.example.com");
+        p.flow = QStringLiteral("xtls-rprx-vision");
+        QJsonObject extra;
+        extra.insert(QStringLiteral("xPaddingBytes"), 100);
+        extra.insert(QStringLiteral("xPaddingObfsMode"), true);
+        p.xhttpExtra = extra;
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject users = out.value(QStringLiteral("settings")).toObject();
+        QVERIFY2(!users.contains(QStringLiteral("flow")),
+                 "vision flow must be omitted for XHTTP transport");
+        const QJsonObject xhttp = out.value(QStringLiteral("streamSettings")).toObject()
+                                     .value(QStringLiteral("xhttpSettings")).toObject();
+        QCOMPARE(xhttp.value(QStringLiteral("extra")).toObject()
+                     .value(QStringLiteral("xPaddingBytes")).toInt(),
+                 100);
+
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail),
+                 qPrintable(QStringLiteral("xray -test failed:\n%1").arg(detail)));
     }
 
     void shadowsocksHasNoStreamSettings()
@@ -238,10 +409,41 @@ private slots:
                                     .toArray().first().toObject();
         QVERIFY2(!out.contains(QStringLiteral("streamSettings")),
                  "shadowsocks 出站不得包含 streamSettings");
-        const QJsonArray servers = out.value(QStringLiteral("settings")).toObject()
-                                       .value(QStringLiteral("servers")).toArray();
-        QCOMPARE(servers.first().toObject().value(QStringLiteral("method")).toString(),
+        const auto settings = out.value(QStringLiteral("settings")).toObject();
+        QVERIFY(!settings.contains(QStringLiteral("servers")));
+        QCOMPARE(settings.value(QStringLiteral("method")).toString(),
                  QStringLiteral("aes-256-gcm"));
+    }
+
+    void shadowsocksTransportSettingsAreGenerated()
+    {
+        Profile p = makeProfile(Protocol::Shadowsocks);
+        p.transport = Transport::Ws;
+        p.security = Security::Tls;
+        p.wsPath = QStringLiteral("/ss");
+        p.wsHost = QStringLiteral("ss.example.com");
+        p.sni = QStringLiteral("ss.example.com");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject stream = out.value(QStringLiteral("streamSettings")).toObject();
+        QCOMPARE(stream.value(QStringLiteral("network")).toString(), QStringLiteral("ws"));
+        QCOMPARE(stream.value(QStringLiteral("security")).toString(), QStringLiteral("tls"));
+        const QJsonObject ws = stream.value(QStringLiteral("wsSettings")).toObject();
+        QCOMPARE(ws.value(QStringLiteral("path")).toString(), QStringLiteral("/ss"));
+        QCOMPARE(ws.value(QStringLiteral("headers")).toObject()
+                     .value(QStringLiteral("Host")).toString(),
+                 QStringLiteral("ss.example.com"));
+        QCOMPARE(stream.value(QStringLiteral("tlsSettings")).toObject()
+                     .value(QStringLiteral("serverName")).toString(),
+                 QStringLiteral("ss.example.com"));
+
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail),
+                 qPrintable(QStringLiteral("xray -test failed:\n%1").arg(detail)));
     }
 
     void unsupportedProtocolIsRejected()
@@ -251,6 +453,23 @@ private slots:
         QVERIFY2(!result.ok, "tuic 不得生成配置（内核不支持）");
         QCOMPARE(result.errorCode, QStringLiteral("XE-NODE-PROTO-010"));
         QVERIFY2(result.config.isEmpty(), "失败时不得返回半成品配置");
+    }
+
+    void unsupportedProfileFlagIsRejected()
+    {
+        Profile p = makeProfile(Protocol::Trojan);
+        p.unsupportedReason = QStringLiteral("transport quic is not supported");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(!result.ok, "Profiles marked unsupported must not generate a config");
+        QCOMPARE(result.errorCode, QStringLiteral("XE-NODE-PROTO-010"));
+        QVERIFY2(result.config.isEmpty(), "Unsupported profiles must not return partial config");
+
+        p.supported = false;
+        p.unsupportedReason.clear();
+        const auto flagResult = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(!flagResult.ok, "supported=false must be rejected even without a reason");
+        QCOMPARE(flagResult.errorCode, QStringLiteral("XE-NODE-PROTO-010"));
     }
 
     void emptyServerIsRejected()
@@ -439,6 +658,40 @@ private slots:
                  qPrintable(QStringLiteral("loglevel 只允许 warning/info，实际：%1").arg(level)));
     }
 
+    void logLevelDefaultsToInfoAndAllowsWarning()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        const auto defaults = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(defaults.ok, qPrintable(defaults.errorCode + defaults.errorDetail));
+        QCOMPARE(defaults.config.value(QStringLiteral("log")).toObject()
+                     .value(QStringLiteral("loglevel")).toString(),
+                 QStringLiteral("info"));
+
+        BuildOptions warningOptions = makeOptions();
+        warningOptions.logLevel = QStringLiteral("warning");
+        const auto warned = ConfigBuilder::build(p, warningOptions);
+        QVERIFY2(warned.ok, qPrintable(warned.errorCode + warned.errorDetail));
+        QCOMPARE(warned.config.value(QStringLiteral("log")).toObject()
+                     .value(QStringLiteral("loglevel")).toString(),
+                 QStringLiteral("warning"));
+
+        BuildOptions invalidOptions = makeOptions();
+        invalidOptions.logLevel = QStringLiteral("debug");
+        const auto invalid = ConfigBuilder::build(p, invalidOptions);
+        QVERIFY2(invalid.ok, qPrintable(invalid.errorCode + invalid.errorDetail));
+        QCOMPARE(invalid.config.value(QStringLiteral("log")).toObject()
+                     .value(QStringLiteral("loglevel")).toString(),
+                 QStringLiteral("info"));
+        bool sawWarning = false;
+        for (const QString &warning : invalid.warnings) {
+            if (warning.contains(QStringLiteral("logLevel"))) {
+                sawWarning = true;
+                break;
+            }
+        }
+        QVERIFY2(sawWarning, "invalid logLevel must fall back with a warning");
+    }
+
     void accessLogIsDisabled()
     {
         const auto p = makeProfile(Protocol::Trojan);
@@ -483,6 +736,181 @@ private slots:
         QVERIFY2(result.ok, qPrintable(result.errorCode));
         QVERIFY2(!result.config.contains(QStringLiteral("stats")), "未启用统计时不得有 stats");
         QVERIFY2(!result.config.contains(QStringLiteral("policy")), "未启用统计时不得有 policy");
+    }
+};
+
+class EchConfigTest : public QObject
+{
+    Q_OBJECT
+
+private:
+    static QJsonObject proxyTlsSettings(const BuildResult &result)
+    {
+        for (const QJsonValue &value :
+             result.config.value(QStringLiteral("outbounds")).toArray()) {
+            const QJsonObject outbound = value.toObject();
+            if (outbound.value(QStringLiteral("tag")).toString()
+                == QLatin1String("proxy")) {
+                return outbound.value(QStringLiteral("streamSettings")).toObject()
+                    .value(QStringLiteral("tlsSettings")).toObject();
+            }
+        }
+        return {};
+    }
+
+    static Profile makeEchProfile(const QString &ech)
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.transport = Transport::Xhttp;
+        p.security = Security::Tls;
+        p.sni = QStringLiteral("rbrx.dpdns.org");
+        p.xhttpHost = QStringLiteral("rbrx.dpdns.org");
+        p.xhttpPath = QStringLiteral("/");
+        p.echConfigList = ech;
+        return p;
+    }
+
+private slots:
+    void knownDohResolverRewrittenToUdpInTproxy()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://dns.alidns.com/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTproxy;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject tls = proxyTlsSettings(result);
+        QCOMPARE(tls.value(QStringLiteral("echConfigList")).toString(),
+                 QStringLiteral("cloudflare-ech.com+udp://223.5.5.5"));
+        const QJsonObject echSockopt = tls.value(QStringLiteral("echSockopt")).toObject();
+        QCOMPARE(echSockopt.value(QStringLiteral("mark")).toInt(),
+                 CaptureMode::kDefaultMark);
+        QCOMPARE(echSockopt.value(QStringLiteral("domainStrategy")).toString(),
+                 QStringLiteral("UseIPv4"));
+
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail), qPrintable(detail));
+    }
+
+    void knownIpDohResolverRewrittenToUdp()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://1.1.1.1/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeRedirect;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject tls = proxyTlsSettings(result);
+        QCOMPARE(tls.value(QStringLiteral("echConfigList")).toString(),
+                 QStringLiteral("cloudflare-ech.com+udp://1.1.1.1"));
+        const QJsonObject echSockopt = tls.value(QStringLiteral("echSockopt")).toObject();
+        QCOMPARE(echSockopt.value(QStringLiteral("mark")).toInt(),
+                 CaptureMode::kDefaultMark);
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail), qPrintable(detail));
+    }
+
+    void tunEchHintsHaveNoBypassMark()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://dns.alidns.com/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTun;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject echSockopt =
+            proxyTlsSettings(result).value(QStringLiteral("echSockopt")).toObject();
+        QCOMPARE(echSockopt.value(QStringLiteral("domainStrategy")).toString(),
+                 QStringLiteral("UseIPv4"));
+        QVERIFY2(!echSockopt.contains(QStringLiteral("mark")),
+                 "TUN relies on autoOutboundsInterface, not SO_MARK");
+        QString detail;
+        QVERIFY2(runXrayTest(result.config, &detail), qPrintable(detail));
+    }
+
+    void systemProxyEchHintOnlyWhenDnsConfigured()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://dns.alidns.com/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeSystemProxy;
+        opt.dnsEnabled = true;
+        const auto withDns = ConfigBuilder::build(p, opt);
+        QVERIFY2(withDns.ok, qPrintable(withDns.errorCode + withDns.errorDetail));
+        const QJsonObject withDnsHint =
+            proxyTlsSettings(withDns).value(QStringLiteral("echSockopt")).toObject();
+        QCOMPARE(withDnsHint.value(QStringLiteral("domainStrategy")).toString(),
+                 QStringLiteral("UseIPv4"));
+        QVERIFY2(!withDnsHint.contains(QStringLiteral("mark")),
+                 "system-proxy mode must not add SO_MARK");
+
+        opt.dnsEnabled = false;
+        const auto withoutDns = ConfigBuilder::build(p, opt);
+        QVERIFY2(withoutDns.ok, qPrintable(withoutDns.errorCode + withoutDns.errorDetail));
+        QVERIFY2(!proxyTlsSettings(withoutDns).contains(QStringLiteral("echSockopt")),
+                 "without a dns section there is no Xray resolver to force IPv4");
+    }
+
+    void unknownDohKeepsUrlButAddsHints()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://doh.example.net/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTproxy;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject tls = proxyTlsSettings(result);
+        QCOMPARE(tls.value(QStringLiteral("echConfigList")).toString(),
+                 QStringLiteral("cloudflare-ech.com+https://doh.example.net/dns-query"));
+        const QJsonObject echSockopt = tls.value(QStringLiteral("echSockopt")).toObject();
+        QCOMPARE(echSockopt.value(QStringLiteral("mark")).toInt(),
+                 CaptureMode::kDefaultMark);
+        QCOMPARE(echSockopt.value(QStringLiteral("domainStrategy")).toString(),
+                 QStringLiteral("UseIPv4"));
+    }
+
+    void customDohPortIsNotRewritten()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://dns.alidns.com:8443/dns-query"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTproxy;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        QCOMPARE(proxyTlsSettings(result).value(QStringLiteral("echConfigList")).toString(),
+                 QStringLiteral("cloudflare-ech.com+https://dns.alidns.com:8443/dns-query"));
+    }
+
+    void customDohPathIsNotRewritten()
+    {
+        const Profile p = makeEchProfile(
+            QStringLiteral("cloudflare-ech.com+https://dns.alidns.com/custom"));
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTproxy;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        QCOMPARE(proxyTlsSettings(result).value(QStringLiteral("echConfigList")).toString(),
+                 QStringLiteral("cloudflare-ech.com+https://dns.alidns.com/custom"));
+    }
+
+    void base64EchConfigIsLeftDirect()
+    {
+        const QString encoded =
+            QStringLiteral("AEX+DQBBvgAgACB4jRLhEK59/tdsDsVxP1carG++/u4EZCh7e1BfcLdPbgAEAAEAAQASY2xvdWRmbGFyZS1lY2guY29tAAA=");
+        const Profile p = makeEchProfile(encoded);
+        BuildOptions opt = makeOptions();
+        opt.captureMode = ConfigBuilder::kCaptureModeTproxy;
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+
+        const QJsonObject tls = proxyTlsSettings(result);
+        QCOMPARE(tls.value(QStringLiteral("echConfigList")).toString(), encoded);
+        QVERIFY2(!tls.contains(QStringLiteral("echSockopt")),
+                 "base64 ECHConfigList needs no runtime resolver socket");
     }
 };
 
@@ -533,18 +961,164 @@ private slots:
             QCOMPARE(out.value(QStringLiteral("protocol")).toString(),
                      protocol == Protocol::Socks ? QStringLiteral("socks")
                                                  : QStringLiteral("http"));
-            const QJsonObject server = out.value(QStringLiteral("settings"))
-                                           .toObject()
-                                           .value(QStringLiteral("servers"))
-                                           .toArray()
-                                           .first()
-                                           .toObject();
+            const auto server = out.value(QStringLiteral("settings")).toObject();
+            QVERIFY(!server.contains(QStringLiteral("servers")));
+            QCOMPARE(server.value(QStringLiteral("user")).toString(), p.credentialId);
+            QCOMPARE(server.value(QStringLiteral("pass")).toString(), p.credentialPw);
             QCOMPARE(server.value(QStringLiteral("address")).toString(), p.server);
             QCOMPARE(server.value(QStringLiteral("port")).toInt(), p.port);
             QString detail;
             QVERIFY2(runXrayTest(result.config, &detail),
                      qPrintable(QStringLiteral("xray -test 未通过：%1").arg(detail)));
         }
+    }
+
+    void vlessVisionFlowDroppedForXhttpTls()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.transport = Transport::Xhttp;
+        p.security = Security::Tls;
+        p.sni = QStringLiteral("edge.example.com");
+        p.xhttpMode = QStringLiteral("stream-one");
+        p.xhttpPath = QStringLiteral("/x");
+        p.xhttpHost = QStringLiteral("edge.example.com");
+        p.flow = QStringLiteral("xtls-rprx-vision");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject user = out.value(QStringLiteral("settings")).toObject();
+        QVERIFY2(!user.contains(QStringLiteral("flow")),
+                 "vision flow must be omitted for XHTTP transport");
+        bool sawWarning = false;
+        for (const QString &warning : result.warnings) {
+            if (warning.contains(QStringLiteral("flow"), Qt::CaseInsensitive)
+                && warning.contains(QStringLiteral("dropped"), Qt::CaseInsensitive)) {
+                sawWarning = true;
+                break;
+            }
+        }
+        QVERIFY2(sawWarning, "dropping vision flow must add an English warning");
+    }
+
+    void vlessVisionFlowDroppedWithoutTls()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.transport = Transport::Tcp;
+        p.security = Security::None;
+        p.sni.clear();
+        p.flow = QStringLiteral("xtls-rprx-vision-udp443");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject user = out.value(QStringLiteral("settings")).toObject();
+        QVERIFY2(!user.contains(QStringLiteral("flow")),
+                 "vision flow must be omitted without TLS/REALITY");
+        bool sawWarning = false;
+        for (const QString &warning : result.warnings) {
+            if (warning.contains(QStringLiteral("flow"), Qt::CaseInsensitive)
+                && warning.contains(QStringLiteral("dropped"), Qt::CaseInsensitive)) {
+                sawWarning = true;
+                break;
+            }
+        }
+        QVERIFY2(sawWarning, "dropping vision flow must add an English warning");
+    }
+
+    void vlessVisionFlowKeptForTcpReality()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.flow = QStringLiteral("xtls-rprx-vision");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject user = out.value(QStringLiteral("settings")).toObject();
+        QCOMPARE(user.value(QStringLiteral("flow")).toString(),
+                 QStringLiteral("xtls-rprx-vision"));
+        for (const QString &warning : result.warnings) {
+            QVERIFY2(!warning.contains(QStringLiteral("dropped"), Qt::CaseInsensitive),
+                     "valid vision flow on TCP+REALITY must not be dropped");
+        }
+    }
+
+    void invalidVlessFlowStillRejected()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.flow = QStringLiteral("xtls-rprx-direct");
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(!result.ok, "unknown flow value must still be rejected");
+        QCOMPARE(result.errorCode, QStringLiteral("XE-NODE-VALUE-012"));
+    }
+
+    void effectiveSniFallsBackToXhttpHost()
+    {
+        Profile p = makeProfile(Protocol::Vless);
+        p.transport = Transport::Xhttp;
+        p.security = Security::Tls;
+        p.sni.clear();
+        p.xhttpHost = QStringLiteral("edge.example.com");
+        p.wsHost = QStringLiteral("stale.example.com");
+
+        const auto result = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonObject out = result.config.value(QStringLiteral("outbounds"))
+                                    .toArray().first().toObject();
+        const QJsonObject tls = out.value(QStringLiteral("streamSettings")).toObject()
+                                    .value(QStringLiteral("tlsSettings")).toObject();
+        QCOMPARE(tls.value(QStringLiteral("serverName")).toString(),
+                 QStringLiteral("edge.example.com"));
+
+        p.xhttpHost.clear();
+        const auto wsFallback = ConfigBuilder::build(p, makeOptions());
+        QVERIFY2(wsFallback.ok, qPrintable(wsFallback.errorCode + wsFallback.errorDetail));
+        const QJsonObject out2 = wsFallback.config.value(QStringLiteral("outbounds"))
+                                     .toArray().first().toObject();
+        const QJsonObject tls2 = out2.value(QStringLiteral("streamSettings")).toObject()
+                                     .value(QStringLiteral("tlsSettings")).toObject();
+        QCOMPARE(tls2.value(QStringLiteral("serverName")).toString(),
+                 QStringLiteral("stale.example.com"));
+    }
+
+    void pickPortPairReturnsLowerFreeHttpPort()
+    {
+        const int base = findFreePortWithGap(10, 24000);
+        QVERIFY2(base > 0, "could not find two free ports for pickPortPair test");
+        int socks = 0;
+        int http = 0;
+        QString errorCode;
+        const bool ok =
+            ConfigBuilder::pickPortPair(base + 10, base, &socks, &http, &errorCode);
+        QVERIFY2(ok, qPrintable(QStringLiteral("pickPortPair failed: %1").arg(errorCode)));
+        QCOMPARE(socks, base + 10);
+        QCOMPARE(http, base);
+    }
+
+    void pickPortPairAvoidsApiPort()
+    {
+        const int base = findFreePortBlock(3, 25000);
+        QVERIFY2(base > 0, "could not find three free ports for pickPortPair test");
+        int socks = 0;
+        int http = 0;
+        QString errorCode;
+        const bool ok =
+            ConfigBuilder::pickPortPair(base, base, &socks, &http, &errorCode, base);
+        QVERIFY2(ok, qPrintable(QStringLiteral("pickPortPair failed: %1").arg(errorCode)));
+        QVERIFY2(socks != base, "socks port must avoid apiPort");
+        QVERIFY2(http != base, "http port must avoid apiPort");
+        QVERIFY2(socks != http, "picked ports must be distinct");
+
+        const auto pair = ConfigBuilder::pickPortPair(base, base, base);
+        QVERIFY2(pair.has_value(), "expected overload must succeed with apiPort");
+        QVERIFY2(pair->first != base && pair->second != base,
+                 "expected overload must avoid apiPort");
+
+        QVERIFY2(!ConfigBuilder::pickPortPair(base, base, &socks, &http, &errorCode, 70000),
+                 "out-of-range apiPort must be rejected");
     }
 
     void sniffingAndAllowLan()
@@ -679,7 +1253,7 @@ private slots:
         bool warned = false;
         for (const QString &warning : result.warnings) {
             if (warning.contains(QStringLiteral("allowInsecure"))
-                && warning.contains(QStringLiteral("已移除"))) {
+                && warning.contains(QStringLiteral("removed"), Qt::CaseInsensitive)) {
                 warned = true;
             }
         }
@@ -726,6 +1300,7 @@ private slots:
         custom.target = RoutingRuleTarget::Proxy;
         opt.customRules = {custom};
         opt.adBlockEnabled = true;
+        opt.geoAssetsAvailable = true;
 
         const auto result = ConfigBuilder::build(p, opt);
         QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
@@ -740,6 +1315,42 @@ private slots:
                  QStringLiteral("geosite:category-ads-all"));
         QCOMPARE(rules.at(1).toObject().value(QStringLiteral("domain")).toArray().first().toString(),
                  QStringLiteral("domain:openai.com"));
+    }
+
+    void adBlockRuleSkippedWithoutGeoAssets()
+    {
+        const auto p = makeProfile(Protocol::Trojan);
+        BuildOptions opt = makeOptions();
+        opt.adBlockEnabled = true;
+        opt.geoAssetsAvailable = false;
+
+        const auto result = ConfigBuilder::build(p, opt);
+        QVERIFY2(result.ok, qPrintable(result.errorCode + result.errorDetail));
+        const QJsonArray rules = result.config.value(QStringLiteral("routing"))
+                                     .toObject()
+                                     .value(QStringLiteral("rules"))
+                                     .toArray();
+        bool hasAdBlockRule = false;
+        for (const QJsonValue &value : rules) {
+            const QJsonArray domains =
+                value.toObject().value(QStringLiteral("domain")).toArray();
+            for (const QJsonValue &domain : domains) {
+                if (domain.toString() == QStringLiteral("geosite:category-ads-all")) {
+                    hasAdBlockRule = true;
+                }
+            }
+        }
+        QVERIFY2(!hasAdBlockRule,
+                 "ad-block rule must be omitted when geo assets are unavailable");
+        bool sawWarning = false;
+        for (const QString &warning : result.warnings) {
+            if (warning.contains(QStringLiteral("ad-block"), Qt::CaseInsensitive)
+                && warning.contains(QStringLiteral("geo"), Qt::CaseInsensitive)) {
+                sawWarning = true;
+                break;
+            }
+        }
+        QVERIFY2(sawWarning, "skipping ad-block rule must add an English warning");
     }
 
     void customOnlyModeSkipsBuiltInBypass()
@@ -784,12 +1395,58 @@ private slots:
     }
 };
 
+class NodeEditorMappingTest : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void xhttpFieldsTakePrecedenceOverStaleWsFields()
+    {
+        Profile p;
+        p.transport = Transport::Xhttp;
+        p.xhttpPath = QStringLiteral("/xhttp");
+        p.xhttpHost = QStringLiteral("xhttp.example.com");
+        p.wsPath = QStringLiteral("/stale");
+        p.wsHost = QStringLiteral("stale.example.com");
+
+        QString path;
+        QString host;
+        NodeEditorMapping::loadTransportPathHost(p, &path, &host);
+        QCOMPARE(path, QStringLiteral("/xhttp"));
+        QCOMPARE(host, QStringLiteral("xhttp.example.com"));
+
+        NodeEditorMapping::saveTransportPathHost(&p, path, host);
+        QCOMPARE(p.xhttpPath, QStringLiteral("/xhttp"));
+        QCOMPARE(p.xhttpHost, QStringLiteral("xhttp.example.com"));
+    }
+
+    void xhttpFallsBackToWsFieldsWhenEmpty()
+    {
+        Profile p;
+        p.transport = Transport::Xhttp;
+        p.wsPath = QStringLiteral("/ws");
+        p.wsHost = QStringLiteral("ws.example.com");
+
+        QString path;
+        QString host;
+        NodeEditorMapping::loadTransportPathHost(p, &path, &host);
+        QCOMPARE(path, QStringLiteral("/ws"));
+        QCOMPARE(host, QStringLiteral("ws.example.com"));
+
+        NodeEditorMapping::saveTransportPathHost(&p, path, host);
+        QCOMPARE(p.xhttpPath, QStringLiteral("/ws"));
+        QCOMPARE(p.xhttpHost, QStringLiteral("ws.example.com"));
+    }
+};
+
 XRAYA_REGISTER_TEST(RoutingPageRuleContractTest)
 XRAYA_REGISTER_TEST(XrayConfigValidationTest)
 XRAYA_REGISTER_TEST(InboundContractTest)
 XRAYA_REGISTER_TEST(AllowInsecureAbsenceTest)
 XRAYA_REGISTER_TEST(LogConfigTest)
+XRAYA_REGISTER_TEST(EchConfigTest)
 XRAYA_REGISTER_TEST(CredentialPlacementTest)
 XRAYA_REGISTER_TEST(ProxyRoutingContractTest)
+XRAYA_REGISTER_TEST(NodeEditorMappingTest)
 
 #include "test_config_builder.moc"

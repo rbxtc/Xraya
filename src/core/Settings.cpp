@@ -1,10 +1,13 @@
 #include "core/Settings.h"
 
+#include "support/AppLog.h"
 #include "support/JsonStore.h"
 #include "support/Paths.h"
 
+#include <QFileInfo>
 #include <QJsonValue>
 #include <QSettings>
+#include <QStringList>
 
 namespace {
 
@@ -26,7 +29,7 @@ double fromPercent(int percent)
 
 QSettings makeUiSettings()
 {
-    return QSettings(QStringLiteral("Xraya"), QStringLiteral("Xraya"));
+    return QSettings();
 }
 
 } // namespace
@@ -55,11 +58,108 @@ int Settings::clampPort(int port)
     return qBound(1, port, 65535);
 }
 
+int Settings::captureMode() const
+{
+    return m_captureMode;
+}
+
+void Settings::setCaptureMode(int mode)
+{
+    m_captureMode = qBound(kCaptureModeLocalOnly, mode, kCaptureModeRedirect);
+}
+
+bool Settings::isCapturePortValid(int port) const
+{
+    if (port == kDefaultCapturePort) {
+        return true;
+    }
+    if (!isValidPort(port)) {
+        return false;
+    }
+    return port != m_socksPort && port != m_httpPort && port != m_apiPort;
+}
+
+QString Settings::capturePortConflict(int port) const
+{
+    if (port == kDefaultCapturePort) {
+        return QString();
+    }
+    if (!isValidPort(port)) {
+        return QStringLiteral("透明端口 %1 超出 1..65535 范围").arg(port);
+    }
+    QStringList conflicts;
+    if (port == m_socksPort)
+        conflicts << QStringLiteral("SOCKS");
+    if (port == m_httpPort)
+        conflicts << QStringLiteral("HTTP");
+    if (port == m_apiPort)
+        conflicts << QStringLiteral("API");
+    if (!conflicts.isEmpty()) {
+        return QStringLiteral("透明端口 %1 与本地端口冲突（%2）")
+            .arg(port)
+            .arg(conflicts.join(QStringLiteral("/")));
+    }
+    return QString();
+}
+
+bool Settings::setCapturePort(int port)
+{
+    if (!isCapturePortValid(port)) {
+        return false;
+    }
+    m_capturePort = port;
+    return true;
+}
+
+int Settings::capturePort() const
+{
+    return m_capturePort;
+}
+
+int Settings::effectiveCapturePort() const
+{
+    if (isValidPort(m_capturePort)) {
+        return m_capturePort;
+    }
+    // Contract §3.7: must match ConfigBuilder::effectiveCapturePort and the helper's
+    // autoCapturePort exactly: scan up to 64 times starting at httpPort + 1, wrap to
+    // 1024 above 65535, skip socks/http/api, and fall back to 10810.
+    int port = m_httpPort + 1;
+    for (int tries = 0; tries < 64; ++tries) {
+        if (port < 1 || port > 65535) {
+            port = 1024;
+        }
+        if (port != m_socksPort && port != m_httpPort && port != m_apiPort) {
+            return port;
+        }
+        ++port;
+    }
+    return 10810;
+}
+
+bool Settings::redirectRejectAllUdp() const
+{
+    return m_redirectRejectAllUdp;
+}
+
+void Settings::setRedirectRejectAllUdp(bool enabled)
+{
+    m_redirectRejectAllUdp = enabled;
+}
+
+bool Settings::systemProxyAuto() const
+{
+    return m_captureMode == kCaptureModeSystemProxy;
+}
+
+void Settings::setSystemProxyAuto(bool enabled)
+{
+    setCaptureMode(enabled ? kCaptureModeSystemProxy : kCaptureModeLocalOnly);
+}
+
 QString Settings::geoModeToKey(GeoMode mode)
 {
     switch (mode) {
-    case GeoMode::Heuristic:
-        return QStringLiteral("heuristic");
     case GeoMode::Offline:
         return QStringLiteral("offline");
     case GeoMode::Online:
@@ -71,16 +171,10 @@ QString Settings::geoModeToKey(GeoMode mode)
 Settings::GeoMode Settings::geoModeFromKey(const QString &key)
 {
     const QString k = key.trimmed().toLower();
-    if (k == QLatin1String("heuristic")) {
-        return GeoMode::Heuristic;
-    }
     if (k == QLatin1String("online")) {
         return GeoMode::Online;
     }
-    if (k == QLatin1String("offline")) {
-        return GeoMode::Offline;
-    }
-    return GeoMode::Heuristic;
+    return GeoMode::Offline;
 }
 
 void Settings::resetToDefaults()
@@ -107,7 +201,9 @@ void Settings::resetToDefaults()
     m_dnsDirect = QStringLiteral("223.5.5.5");
     m_muxEnabled = false;
     m_allowInsecure = false;
-    m_systemProxyAuto = false;
+    m_captureMode = kCaptureModeLocalOnly;
+    m_capturePort = kDefaultCapturePort;
+    m_redirectRejectAllUdp = false;
     m_systemProxyBypass =
         QStringLiteral("localhost,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1");
     m_closeToTray = false;
@@ -121,26 +217,92 @@ void Settings::resetToDefaults()
     m_realDelayUrl = QStringLiteral("https://www.gstatic.com/generate_204");
     m_realDelayTimeoutMs = 8000;
     m_realDelayConcurrency = 8;
+    m_lastError.clear();
 }
 
 bool Settings::load()
 {
-    resetToDefaults();
-
     const QString path = Paths::settingsFile();
+    const bool fileExisted = QFileInfo::exists(path);
     auto result = JsonStore::readObject(path);
     if (!result) {
+        m_lastError = result.error();
+        AppLog::instance().warn(
+            QStringLiteral("Failed to load settings.json; keeping current values: %1")
+                .arg(m_lastError));
         return false;
     }
 
-    fromJson(*result);
-    return true;
+    Settings loaded;
+    loaded.fromJson(*result);
+    const double loadedMapOpacity = loaded.m_mapOpacity;
+    const double loadedUiOpacity = loaded.m_uiOpacity;
+    const QString loadedWallpaper = loaded.m_wallpaperPath;
+    *this = loaded;
+    m_lastError.clear();
+    loadFromQSettings();
+    if (m_mapOpacity != loadedMapOpacity || m_uiOpacity != loadedUiOpacity
+        || m_wallpaperPath != loadedWallpaper) {
+        save();
+    }
+
+    if (!fileExisted && !migrateLegacyConnectionSettings())
+        return false;
+    return m_lastError.isEmpty();
 }
 
 bool Settings::save()
 {
     auto result = JsonStore::writeObject(Paths::settingsFile(), toJson());
-    return static_cast<bool>(result);
+    if (!result) {
+        m_lastError = result.error();
+        AppLog::instance().error(
+            QStringLiteral("Failed to save settings.json: %1").arg(m_lastError));
+        return false;
+    }
+    m_lastError.clear();
+    return true;
+}
+
+bool Settings::migrateLegacyConnectionSettings()
+{
+    QSettings legacy = makeUiSettings();
+    const QString migrationKey =
+        QStringLiteral("migration/connectionSettingsFromJsonAuthoritative");
+    if (legacy.value(migrationKey, false).toBool())
+        return true;
+
+    bool migrated = false;
+    if (legacy.contains(QStringLiteral("net/socksPort"))) {
+        setSocksPort(legacy.value(QStringLiteral("net/socksPort")).toInt());
+        migrated = true;
+    }
+    if (legacy.contains(QStringLiteral("net/httpPort"))) {
+        setHttpPort(legacy.value(QStringLiteral("net/httpPort")).toInt());
+        migrated = true;
+    }
+    if (legacy.contains(QStringLiteral("geo/mode"))) {
+        switch (legacy.value(QStringLiteral("geo/mode")).toInt()) {
+        case 1:
+            setGeoMode(GeoMode::Offline);
+            break;
+        case 2:
+            setGeoMode(GeoMode::Online);
+            break;
+        default:
+            setGeoMode(GeoMode::Offline);
+            break;
+        }
+        migrated = true;
+    }
+    if (!migrated)
+        return true;
+
+    if (!save())
+        return false;
+    legacy.setValue(migrationKey, true);
+    legacy.sync();
+    return true;
 }
 
 QJsonObject Settings::toJson() const
@@ -171,7 +333,11 @@ QJsonObject Settings::toJson() const
     o.insert(QStringLiteral("dnsDirect"), m_dnsDirect);
     o.insert(QStringLiteral("muxEnabled"), m_muxEnabled);
     o.insert(QStringLiteral("allowInsecure"), m_allowInsecure);
-    o.insert(QStringLiteral("systemProxyAuto"), m_systemProxyAuto);
+    // Capture mode: captureMode is authoritative; systemProxyAuto is a compatibility mirror for older versions.
+    o.insert(QStringLiteral("captureMode"), m_captureMode);
+    o.insert(QStringLiteral("capturePort"), m_capturePort);
+    o.insert(QStringLiteral("redirectRejectAllUdp"), m_redirectRejectAllUdp);
+    o.insert(QStringLiteral("systemProxyAuto"), systemProxyAuto());
     o.insert(QStringLiteral("systemProxyBypass"), m_systemProxyBypass);
     o.insert(QStringLiteral("closeToTray"), m_closeToTray);
     o.insert(QStringLiteral("autoConnectLast"), m_autoConnectLast);
@@ -246,13 +412,47 @@ void Settings::fromJson(const QJsonObject &o)
     readBool("dnsEnabled", &m_dnsEnabled);
     readBool("muxEnabled", &m_muxEnabled);
     readBool("allowInsecure", &m_allowInsecure);
-    readBool("systemProxyAuto", &m_systemProxyAuto);
     readBool("closeToTray", &m_closeToTray);
     readBool("autoConnectLast", &m_autoConnectLast);
     readBool("autostartEnabled", &m_autostartEnabled);
     readBool("startMinimized", &m_startMinimized);
     readBool("exitIpLookup", &m_exitIpLookup);
     readBool("adBlockEnabled", &m_adBlockEnabled);
+    readBool("redirectRejectAllUdp", &m_redirectRejectAllUdp);
+
+    // ---- Capture modes and transparent proxy port (docs/capture-modes.md §8.3) ----
+    // Prefer captureMode; when an older settings.json lacks the key, migrate smoothly from systemProxyAuto.
+    // Out-of-range or invalid captureMode is treated as absent, falling back to the legacy systemProxyAuto value.
+    const QJsonValue captureModeValue = o.value(QStringLiteral("captureMode"));
+    bool modeResolved = false;
+    if (captureModeValue.isDouble()) {
+        const double rawDouble = captureModeValue.toDouble();
+        const int raw = static_cast<int>(rawDouble);
+        if (rawDouble == static_cast<double>(raw)
+            && raw >= kCaptureModeLocalOnly && raw <= kCaptureModeRedirect) {
+            m_captureMode = raw;
+            modeResolved = true;
+        }
+    }
+    if (!modeResolved) {
+        const QJsonValue legacyAuto = o.value(QStringLiteral("systemProxyAuto"));
+        if (legacyAuto.isBool() && legacyAuto.toBool()) {
+            m_captureMode = kCaptureModeSystemProxy;
+        } else {
+            m_captureMode = kCaptureModeLocalOnly;
+        }
+    }
+
+    m_capturePort = kDefaultCapturePort;
+    const QJsonValue capturePortValue = o.value(QStringLiteral("capturePort"));
+    if (capturePortValue.isDouble()) {
+        const double rawDouble = capturePortValue.toDouble();
+        const int raw = static_cast<int>(rawDouble);
+        // Out-of-range or conflicting persisted values fall back to automatic; never keep an invalid value.
+        if (rawDouble == static_cast<double>(raw) && isCapturePortValid(raw)) {
+            m_capturePort = raw;
+        }
+    }
     auto readString = [&o](const char *key, QString *target) {
         const QJsonValue value = o.value(QString::fromLatin1(key));
         if (value.isString())
@@ -344,6 +544,10 @@ int Settings::socksPort() const
 void Settings::setSocksPort(int port)
 {
     m_socksPort = clampPort(port);
+    // Changing local ports may make a fixed transparent port conflict; fall back to automatic, never keep an invalid value.
+    if (m_capturePort != kDefaultCapturePort && !isCapturePortValid(m_capturePort)) {
+        m_capturePort = kDefaultCapturePort;
+    }
 }
 
 int Settings::httpPort() const
@@ -354,6 +558,9 @@ int Settings::httpPort() const
 void Settings::setHttpPort(int port)
 {
     m_httpPort = clampPort(port);
+    if (m_capturePort != kDefaultCapturePort && !isCapturePortValid(m_capturePort)) {
+        m_capturePort = kDefaultCapturePort;
+    }
 }
 
 int Settings::apiPort() const
@@ -364,6 +571,9 @@ int Settings::apiPort() const
 void Settings::setApiPort(int port)
 {
     m_apiPort = clampPort(port);
+    if (m_capturePort != kDefaultCapturePort && !isCapturePortValid(m_capturePort)) {
+        m_capturePort = kDefaultCapturePort;
+    }
 }
 
 Settings::GeoMode Settings::geoMode() const
@@ -481,8 +691,6 @@ void Settings::setMuxEnabled(bool enabled) { m_muxEnabled = enabled; }
 bool Settings::allowInsecure() const { return m_allowInsecure; }
 void Settings::setAllowInsecure(bool enabled) { m_allowInsecure = enabled; }
 
-bool Settings::systemProxyAuto() const { return m_systemProxyAuto; }
-void Settings::setSystemProxyAuto(bool enabled) { m_systemProxyAuto = enabled; }
 QString Settings::systemProxyBypass() const { return m_systemProxyBypass; }
 void Settings::setSystemProxyBypass(const QString &bypass) { m_systemProxyBypass = bypass; }
 bool Settings::closeToTray() const { return m_closeToTray; }

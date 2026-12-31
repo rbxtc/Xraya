@@ -7,6 +7,8 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QJsonValue>
+#include <QStringList>
+#include <QUrl>
 
 namespace {
 
@@ -51,6 +53,47 @@ bool jsonPresent(const QJsonObject &object, const QString &key)
         && !jsonString(object, key).trimmed().isEmpty();
 }
 
+bool jsonObjectFromText(const QString &text, QJsonObject *out)
+{
+    QString candidate = text.trimmed();
+    if (candidate.startsWith(QLatin1String("%7B"), Qt::CaseInsensitive)) {
+        candidate = QUrl::fromPercentEncoding(candidate.toUtf8());
+    }
+    if (candidate.isEmpty()) {
+        return false;
+    }
+    QJsonParseError error{};
+    const QJsonDocument document = QJsonDocument::fromJson(candidate.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !document.isObject()) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = document.object();
+    }
+    return true;
+}
+
+QJsonObject xhttpOptsOf(const QJsonObject &object)
+{
+    const QJsonValue value = object.value(QStringLiteral("xhttp-opts"));
+    if (value.isObject()) {
+        return value.toObject();
+    }
+    if (value.isString()) {
+        QJsonObject parsed;
+        if (jsonObjectFromText(value.toString(), &parsed)) {
+            return parsed;
+        }
+    }
+    return {};
+}
+
+QString allowInsecureWarning()
+{
+    return QStringLiteral("allowInsecure was removed from Xray and was ignored; "
+                          "use pinnedPeerCertSha256 instead");
+}
+
 bool jsonHasAllowInsecure(const QJsonObject &object)
 {
     for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
@@ -91,6 +134,59 @@ bool decodeVmessJson(const QString &encoded, QJsonObject *out)
     return true;
 }
 
+QString withLegacyStreamAliases(const QString &queryRaw)
+{
+    QStringList additions;
+    const QString type = UriParser::detail::queryValue(queryRaw, QStringLiteral("type")).trimmed();
+    if (type.isEmpty()) {
+        const QString obfs =
+            UriParser::detail::queryValue(queryRaw, QStringLiteral("obfs")).trimmed();
+        if (!obfs.isEmpty()) {
+            additions << QStringLiteral("type=%1")
+                             .arg(QString::fromLatin1(QUrl::toPercentEncoding(obfs)));
+        }
+    }
+
+    const QString security =
+        UriParser::detail::queryValue(queryRaw, QStringLiteral("security")).trimmed();
+    if (security.isEmpty()) {
+        const QString tls =
+            UriParser::detail::queryValue(queryRaw, QStringLiteral("tls")).trimmed().toLower();
+        if (tls == QLatin1String("1") || tls == QLatin1String("true")
+            || tls == QLatin1String("tls") || tls == QLatin1String("reality")) {
+            additions << QStringLiteral("security=%1")
+                             .arg(tls == QLatin1String("reality") ? QStringLiteral("reality")
+                                                                  : QStringLiteral("tls"));
+        }
+    }
+
+    if (UriParser::detail::queryValue(queryRaw, QStringLiteral("sni")).trimmed().isEmpty()) {
+        const QString peer =
+            UriParser::detail::queryValue(queryRaw, QStringLiteral("peer")).trimmed();
+        if (!peer.isEmpty()) {
+            additions << QStringLiteral("sni=%1")
+                             .arg(QString::fromLatin1(QUrl::toPercentEncoding(peer)));
+        }
+    }
+
+    if (UriParser::detail::queryValue(queryRaw, QStringLiteral("host")).trimmed().isEmpty()) {
+        const QString obfsParam =
+            UriParser::detail::queryValue(queryRaw, QStringLiteral("obfsParam")).trimmed();
+        if (!obfsParam.isEmpty()) {
+            additions << QStringLiteral("host=%1")
+                             .arg(QString::fromLatin1(QUrl::toPercentEncoding(obfsParam)));
+        }
+    }
+
+    if (additions.isEmpty()) {
+        return queryRaw;
+    }
+    if (queryRaw.isEmpty()) {
+        return additions.join(QLatin1Char('&'));
+    }
+    return queryRaw + QLatin1Char('&') + additions.join(QLatin1Char('&'));
+}
+
 ParseOutcome parseVmessJson(const QJsonObject &object)
 {
     ParseOutcome outcome;
@@ -126,7 +222,8 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     profile.alterId = 0;
     if (aid > 0) {
         outcome.warnings.append(
-            QStringLiteral("[降级] alterId>0 的老 vmess 节点已按 AEAD(alterId=0) 生成"));
+            QStringLiteral("[downgraded] Legacy vmess node with alterId>0 was "
+                           "generated as AEAD (alterId=0)"));
     }
 
     QString encryption = jsonString(object, QStringLiteral("scy")).trimmed().toLower();
@@ -142,12 +239,13 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
         encryption = QStringLiteral("auto");
     } else if (!kEncryptions.contains(encryption)) {
         encryption = QStringLiteral("auto");
-        outcome.warnings.append(QStringLiteral("[降级] 未知加密方式已按 auto 处理"));
+        outcome.warnings.append(QStringLiteral(
+            "[fallback] Unknown vmess cipher was treated as auto"));
     }
     profile.encryption = encryption;
 
     if (jsonHasAllowInsecure(object)) {
-        outcome.warnings.append(UriParser::detail::kAllowInsecureWarning);
+        outcome.warnings.append(allowInsecureWarning());
     }
 
     const QString net = jsonString(object, QStringLiteral("net")).trimmed().toLower();
@@ -155,10 +253,16 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     bool transportUnsupported = false;
     QString transportDetail;
     Transport transport = Transport::Tcp;
-    UriParser::detail::mapTransport(net, &transport, &h2Migrated, &transportUnsupported,
-                                    &transportDetail);
+    const bool transportMapped = UriParser::detail::mapTransport(
+        net, &transport, &h2Migrated, &transportUnsupported, &transportDetail);
     profile.transport = transport;
     profile.h2Migrated = h2Migrated;
+    if (!transportMapped || transportUnsupported) {
+        return failure(codes::kNodeValue, QStringLiteral("transport"),
+                       transportDetail.isEmpty()
+                           ? QStringLiteral("不支持的传输方式")
+                           : transportDetail);
+    }
 
     const QString headerType = jsonString(object, QStringLiteral("type")).trimmed().toLower();
     if (headerType == QLatin1String("http")) {
@@ -172,7 +276,8 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     Security security = Security::None;
     if (hasPbk) {
         security = Security::Reality;
-    } else if (tls == QLatin1String("tls") || tls == QLatin1String("reality")) {
+    } else if (tls == QLatin1String("tls") || tls == QLatin1String("reality")
+               || tls == QLatin1String("1") || tls == QLatin1String("true")) {
         security = Security::Tls;
     }
     profile.security = security;
@@ -182,7 +287,8 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     profile.wsHost = UriParser::detail::firstOfCommaList(
         jsonString(object, QStringLiteral("host")), &hostHadExtra);
     if (hostHadExtra) {
-        outcome.warnings.append(QStringLiteral("[降级] host 有多个取值，已取第一个"));
+        outcome.warnings.append(QStringLiteral(
+            "[fallback] host has multiple values; using the first"));
     }
     QString path = decodePercentIfNeeded(jsonString(object, QStringLiteral("path"))).trimmed();
     if (path.isEmpty()) {
@@ -192,7 +298,43 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     if (transport == Transport::Xhttp) {
         profile.xhttpPath = path;
         profile.xhttpHost = profile.wsHost;
-        profile.xhttpMode = QStringLiteral("auto");
+
+        const QJsonObject xhttpOpts = xhttpOptsOf(object);
+        QString mode = jsonString(xhttpOpts, QStringLiteral("mode")).trimmed().toLower();
+        if (mode.isEmpty()) {
+            mode = jsonString(object, QStringLiteral("mode")).trimmed().toLower();
+        }
+        static const QStringList kXhttpModes = {
+            QStringLiteral("auto"), QStringLiteral("packet-up"),
+            QStringLiteral("stream-up"), QStringLiteral("stream-one"),
+        };
+        if (mode.isEmpty()) {
+            mode = QStringLiteral("auto");
+        } else if (!kXhttpModes.contains(mode)) {
+            outcome.warnings.append(QStringLiteral(
+                "[fallback] Unknown xhttp mode \"%1\"; using auto").arg(mode));
+            mode = QStringLiteral("auto");
+        }
+        profile.xhttpMode = mode;
+
+        QJsonValue extraValue = xhttpOpts.value(QStringLiteral("extra"));
+        if (extraValue.isUndefined() || extraValue.isNull()) {
+            extraValue = object.value(QStringLiteral("extra"));
+        }
+        if (extraValue.isObject()) {
+            profile.xhttpExtra = extraValue.toObject();
+        } else if (extraValue.isString()) {
+            QJsonObject extra;
+            if (jsonObjectFromText(extraValue.toString(), &extra)) {
+                profile.xhttpExtra = extra;
+            } else {
+                outcome.warnings.append(QStringLiteral(
+                    "[fallback] xhttp extra is not a valid JSON object and was ignored"));
+            }
+        } else if (!extraValue.isUndefined() && !extraValue.isNull()) {
+            outcome.warnings.append(QStringLiteral(
+                "[fallback] xhttp extra is not a JSON object and was ignored"));
+        }
     }
     if (transport == Transport::HttpUpgrade) {
         profile.httpupgradePath = path;
@@ -200,6 +342,12 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
     }
     if (transport == Transport::Grpc) {
         profile.grpcServiceName = jsonString(object, QStringLiteral("path")).trimmed();
+        const QString grpcMode =
+            jsonString(object, QStringLiteral("mode")).trimmed().toLower();
+        profile.grpcMultiMode =
+            object.value(QStringLiteral("grpcMultiMode")).toBool(false)
+            || grpcMode == QLatin1String("multi")
+            || headerType == QLatin1String("multi");
     }
 
     QString sni = jsonString(object, QStringLiteral("sni")).trimmed();
@@ -260,11 +408,6 @@ ParseOutcome parseVmessJson(const QJsonObject &object)
         profile.supported = false;
         profile.unsupportedReason = comboReason;
     }
-    if (transportUnsupported) {
-        profile.supported = false;
-        profile.unsupportedReason = transportDetail;
-    }
-
     return outcome;
 }
 
@@ -327,12 +470,13 @@ ParseOutcome parseVmessLegacy(const QString &payload, const QString &queryRaw,
     }
     profile.port = port;
 
-    profile.transport = Transport::Tcp;
-    profile.security = Security::None;
     profile.alterId = 0;
 
-    if (UriParser::detail::hasAllowInsecureKey(queryRaw)) {
-        outcome.warnings.append(UriParser::detail::kAllowInsecureWarning);
+    ParseError streamError;
+    if (!UriParser::detail::applyStreamQuery(withLegacyStreamAliases(queryRaw),
+                                             Protocol::Vmess, &profile,
+                                             &outcome.warnings, &streamError)) {
+        return failure(streamError.code, streamError.field, streamError.detail);
     }
 
     const QString name = UriParser::detail::finalizeName(

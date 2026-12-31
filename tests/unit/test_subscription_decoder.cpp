@@ -381,6 +381,45 @@ private slots:
         QCOMPARE(warnings.size(), 1);
     }
 
+    void numericXPaddingBytesIsAccepted()
+    {
+        QStringList warnings;
+        const auto extra = UriParser::detail::parseXhttpExtra(
+            QStringLiteral("extra=%7B%22xPaddingBytes%22%3A100%7D"), &warnings);
+        QVERIFY(extra.present);
+        QVERIFY2(extra.usable, qPrintable(warnings.join(QStringLiteral("; "))));
+        QVERIFY2(warnings.isEmpty(), "numeric xPaddingBytes must not warn");
+        QVERIFY2(extra.json.value(QStringLiteral("xPaddingBytes")).isDouble(),
+                 "numeric xPaddingBytes must be preserved as a JSON number");
+        QCOMPARE(extra.json.value(QStringLiteral("xPaddingBytes")).toInt(), 100);
+    }
+
+    void stringXPaddingBytesIsStillAccepted()
+    {
+        QStringList warnings;
+        const auto extra = UriParser::detail::parseXhttpExtra(
+            QStringLiteral("extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D"), &warnings);
+        QVERIFY(extra.usable);
+        QVERIFY(warnings.isEmpty());
+        QCOMPARE(extra.json.value(QStringLiteral("xPaddingBytes")).toString(),
+                 QStringLiteral("100-200"));
+    }
+
+    void invalidXPaddingBytesTypeIsDropped()
+    {
+        QStringList warnings;
+        const auto extra = UriParser::detail::parseXhttpExtra(
+            QStringLiteral("extra=%7B%22xPaddingBytes%22%3Atrue%2C"
+                           "%22xPaddingMethod%22%3A%22tokenish%22%7D"),
+            &warnings);
+        QVERIFY(extra.usable);
+        QVERIFY2(!extra.json.contains(QStringLiteral("xPaddingBytes")),
+                 "boolean xPaddingBytes must still be rejected");
+        QCOMPARE(extra.json.value(QStringLiteral("xPaddingMethod")).toString(),
+                 QStringLiteral("tokenish"));
+        QCOMPARE(warnings.size(), 1);
+    }
+
     void missingExtraIsSilent()
     {
         QStringList warnings;

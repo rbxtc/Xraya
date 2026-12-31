@@ -24,6 +24,7 @@ public:
     void applyTheme();
 
     int routingMode() const;
+    void setRoutingMode(int mode);
 
 public slots:
     void setGeoUpdateProgress(int percent);
