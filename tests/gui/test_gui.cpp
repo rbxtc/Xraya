@@ -43,6 +43,7 @@
 #include <QFontDatabase>
 #include <QFontInfo>
 #include <QHostAddress>
+#include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
 #include <QLabel>
@@ -89,6 +90,40 @@ bool colorNear(const QColor &a, const QColor &b, int tolerance = 40)
            && std::abs(a.green() - b.green()) <= tolerance
            && std::abs(a.blue() - b.blue()) <= tolerance;
 }
+
+double contrastRatio(const QColor &a, const QColor &b)
+{
+    const auto luminance = [](const QColor &color) {
+        const auto channel = [](double value) {
+            return value <= 0.04045 ? value / 12.92
+                                    : std::pow((value + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * channel(color.redF())
+            + 0.7152 * channel(color.greenF())
+            + 0.0722 * channel(color.blueF());
+    };
+    const double first = luminance(a);
+    const double second = luminance(b);
+    return (qMax(first, second) + 0.05) / (qMin(first, second) + 0.05);
+}
+
+class PaintCountingMapView : public MapView
+{
+public:
+    using MapView::MapView;
+    int paintCount() const { return m_paintCount; }
+    void resetPaintCount() { m_paintCount = 0; }
+
+protected:
+    void paintEvent(QPaintEvent *event) override
+    {
+        ++m_paintCount;
+        MapView::paintEvent(event);
+    }
+
+private:
+    int m_paintCount = 0;
+};
 
 int countNear(const QImage &img, const QColor &target, int tolerance = 24)
 {
@@ -331,6 +366,19 @@ private slots:
     void appLogReachesLogPage();
     void m3InputsClampBoundaries();
     void accentPaletteSwitchAndPersistence();
+    void mapBackgroundFollowsAccentPalette();
+    void themeAccentSourcesStayConsistent();
+    void mapOpacityZeroClearsPreviousFrame();
+    void mapOpacityOnlyAffectsBaseLayer();
+    void mapRepaintsAfterDirectThemeApply();
+    void settingsRuntimeRowDropsRemovedCopy();
+    void destructiveButtonsMeetContrastInBothThemes();
+    void routingGeoIconsFollowTheme();
+    void disabledCustomControlsUseDisabledPalette();
+    void chipActiveStateReservesIndicatorWidth();
+    void hudSeparatorsBlendWithBackground();
+    void keyboardFocusIndicatorsForDropdownAndSwatch();
+    void settingsAccentSwatchesFollowReload();
     void uiCopyHasNoEscapedPercentOrTypo();
     void expandedOverviewBadgeShowsStatus();
     void bottomSheetBindsLinkExitAndRuntime();
@@ -340,6 +388,7 @@ private slots:
     void p0p2SettingsAndNodeEditor();
     void routingPageAndSubscriptionDialog();
     void captureScreenshotsWhenRequested();
+    void captureMapAccentScreenshotsWhenRequested();
     void sidebarSwitchMovesOnlyPill();
     void sidebarPillMotionPixelAssertions();
     void sidebarOnlyPillMovesPixelAssertions();
@@ -495,7 +544,8 @@ void GuiWiringTest::mainWindowConstructsShowsAndGrabs()
              qPrintable(QStringLiteral("整窗只有 %1 种颜色，说明界面没有真正渲染")
                             .arg(distinct.size())));
 
-    const int landPixels = countNear(img, QColor(0x44, 0x4e, 0x61), 10);
+    const QColor mapLand = Theme::palette().mapLand;
+    const int landPixels = countNear(img, mapLand, 10);
     QVERIFY2(landPixels > 500,
              qPrintable(QStringLiteral("陆地色像素只有 %1 个（预期 >500），地图数据可能没画上")
                             .arg(landPixels)));
@@ -570,6 +620,7 @@ void GuiWiringTest::mapOpacityAndMotionPolicy()
     const auto restore = qScopeGuard([&] {
         nav->setCurrentRow(0);
         map->setMarkerActive(false);
+        map->setContentOpacity(1.0);
         m_window->setMapOpacity(old);
     });
     nav->setCurrentRow(0);
@@ -582,31 +633,30 @@ void GuiWiringTest::mapOpacityAndMotionPolicy()
         }
         return false;
     };
-    QTRY_COMPARE(map->contentOpacity(), 0.25);
+    QTRY_COMPARE(map->backgroundOpacity(), 0.25);
+    QTRY_VERIFY_WITH_TIMEOUT(map->contentOpacity() > 0.99, 3000);
     QCOMPARE(running(map), Motion::enabled());
     for (int i = 0; i < 3; ++i) {
         nav->setCurrentRow(1);
         QVERIFY(!running(map));
         QCOMPARE(map->contentOpacity(), 0.0);
+        QCOMPARE(map->backgroundOpacity(), 0.25);
         nav->setCurrentRow(0);
         if (!Motion::enabled())
-            QCOMPARE(map->contentOpacity(), 0.25);
+            QCOMPARE(map->contentOpacity(), 1.0);
         QTest::qWait(35);
-        QVERIFY(map->contentOpacity() <= 0.25);
+        QVERIFY(map->contentOpacity() > 0.0 && map->contentOpacity() <= 1.0);
     }
     m_window->setMapOpacity(15);
-    QElapsedTimer timer;
-    timer.start();
-    while (timer.elapsed() < 280) {
-        QTest::qWait(12);
-        QVERIFY(map->contentOpacity() <= 0.15);
-    }
-    QCOMPARE(map->contentOpacity(), 0.15);
+    QCOMPARE(map->backgroundOpacity(), 0.15);
+    QCOMPARE(map->contentOpacity(), 1.0);
     pane->setMapVisible(false, false);
     QCOMPARE(map->contentOpacity(), 0.0);
+    QCOMPARE(map->backgroundOpacity(), 0.15);
     QVERIFY(!running(map));
     pane->setMapVisible(true, false);
-    QCOMPARE(map->contentOpacity(), 0.15);
+    QCOMPARE(map->contentOpacity(), 1.0);
+    QCOMPARE(map->backgroundOpacity(), 0.15);
     M3::LinearProgress progress;
     progress.setIndeterminate(true);
     progress.show();
@@ -1366,7 +1416,8 @@ void GuiWiringTest::mapMarkerOnlyAppearsWhenConnected()
     QVERIFY(pane->isMapVisible());
 
     m_window->setAccentColor(QStringLiteral("#5A9DF5"));
-    QCOMPARE(map->accentColor().name(), QStringLiteral("#5a9df5"));
+    QApplication::processEvents();
+    QCOMPARE(map->accentColor(), Theme::palette().primary);
 
     search->setText(QStringLiteral("东京"));
     QApplication::processEvents();
@@ -1374,9 +1425,10 @@ void GuiWiringTest::mapMarkerOnlyAppearsWhenConnected()
     QVERIFY2(selectFirstProfileRow(tree), "东京过滤后找不到任何节点行");
     QApplication::processEvents();
 
+    QTRY_COMPARE(map->backgroundOpacity(), 1.0);
     QTRY_VERIFY_WITH_TIMEOUT(map->contentOpacity() > 0.99, 3000);
 
-    const QColor accent(0x5A, 0x9D, 0xF5);
+    const QColor accent = Theme::palette().primary;
 
     QCOMPARE(map->markerActive(), false);
     {
@@ -2985,6 +3037,464 @@ void GuiWiringTest::accentPaletteSwitchAndPersistence()
     QApplication::processEvents();
 }
 
+void GuiWiringTest::mapBackgroundFollowsAccentPalette()
+{
+    auto *nav = m_window->findChild<M3::Sidebar *>(QStringLiteral("navList"));
+    auto *map = m_window->findChild<MapView *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(map != nullptr);
+
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        nav->setCurrentRow(0);
+        QApplication::processEvents();
+    });
+
+    nav->setCurrentRow(0);
+    map->clearRoute();
+    map->setShowHopRoute(false);
+    map->setMarkerActive(false);
+    map->clearLocalOrigin();
+    map->setContentOpacity(1.0);
+    QApplication::processEvents();
+
+    for (int mode : {0, 1}) {
+        m_window->setThemeMode(mode);
+        m_window->setAccentColor(QStringLiteral("#C4316B"));
+        QApplication::processEvents();
+        const Theme::Palette rose = Theme::palette();
+        const QImage roseImage = map->grab().toImage();
+        QVERIFY2(!roseImage.isNull(), "MapView grab returned an empty image");
+
+        m_window->setAccentColor(QStringLiteral("#1E9E63"));
+        QApplication::processEvents();
+        const Theme::Palette green = Theme::palette();
+        const QImage greenImage = map->grab().toImage();
+        QVERIFY2(!greenImage.isNull(), "MapView grab returned an empty image");
+
+        QVERIFY2(green.mapOceanTop != rose.mapOceanTop
+                     || green.mapOceanMid != rose.mapOceanMid
+                     || green.mapOceanBottom != rose.mapOceanBottom,
+                 qPrintable(QStringLiteral("Mode %1: map ocean colors ignored the accent change")
+                                .arg(mode)));
+        QVERIFY2(green.mapLand != rose.mapLand,
+                 qPrintable(QStringLiteral("Mode %1: map land color ignored the accent change")
+                                .arg(mode)));
+        QVERIFY2(green.mapCoast != rose.mapCoast,
+                 qPrintable(QStringLiteral("Mode %1: map coast color ignored the accent change")
+                                .arg(mode)));
+        QVERIFY2(greenImage != roseImage,
+                 qPrintable(QStringLiteral("Mode %1: rendered map stayed identical across accents")
+                                .arg(mode)));
+        QVERIFY2(countNear(roseImage, rose.mapLand, 8) > 500,
+                 qPrintable(QStringLiteral("Mode %1: rendered map does not use the rose land tone")
+                                .arg(mode)));
+        QVERIFY2(countNear(greenImage, green.mapLand, 8) > 500,
+                 qPrintable(QStringLiteral("Mode %1: rendered map does not use the green land tone")
+                                .arg(mode)));
+        QVERIFY2(countNear(roseImage, rose.mapOceanMid, 15) > 500,
+                 qPrintable(QStringLiteral("Mode %1: rendered map does not use the rose ocean tone")
+                                .arg(mode)));
+        QVERIFY2(countNear(greenImage, green.mapOceanMid, 15) > 500,
+                 qPrintable(QStringLiteral("Mode %1: rendered map does not use the green ocean tone")
+                                .arg(mode)));
+    }
+}
+
+void GuiWiringTest::themeAccentSourcesStayConsistent()
+{
+    auto *map = m_window->findChild<MapView *>();
+    auto *sheet = m_window->findChild<BottomSheet *>();
+    QVERIFY(map != nullptr);
+    QVERIFY(sheet != nullptr);
+    auto *spark = sheet->findChild<SpeedSparkline *>(QStringLiteral("cardSpeedSparkline"));
+    QVERIFY2(spark != nullptr, "Missing cardSpeedSparkline");
+
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        QApplication::processEvents();
+    });
+
+    for (int mode : {0, 1}) {
+        m_window->setThemeMode(mode);
+        m_window->setAccentColor(QStringLiteral("#C4316B"));
+        QApplication::processEvents();
+        QCOMPARE(map->accentColor(), Theme::palette().primary);
+        QCOMPARE(spark->accentColor(), Theme::palette().primary);
+
+        m_window->setThemeMode(mode == 0 ? 1 : 0);
+        QApplication::processEvents();
+        QCOMPARE(map->accentColor(), Theme::palette().primary);
+        QCOMPARE(spark->accentColor(), Theme::palette().primary);
+    }
+}
+
+void GuiWiringTest::mapOpacityZeroClearsPreviousFrame()
+{
+    auto *nav = m_window->findChild<M3::Sidebar *>(QStringLiteral("navList"));
+    auto *map = m_window->findChild<MapView *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(map != nullptr);
+
+    const int previousOpacity = m_window->mapOpacity();
+    const auto restore = qScopeGuard([&] {
+        nav->setCurrentRow(0);
+        m_window->setMapOpacity(previousOpacity);
+        QApplication::processEvents();
+    });
+
+    nav->setCurrentRow(0);
+    map->clearRoute();
+    map->setShowHopRoute(false);
+    map->setMarkerActive(false);
+    map->clearLocalOrigin();
+    m_window->setMapOpacity(100);
+    QApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(map->contentOpacity() > 0.99, 3000);
+
+    const QPoint localPoint(int(map->width() * 0.39), int(map->height() * 0.55));
+    const QPoint windowPoint = map->mapTo(m_window, localPoint);
+    const QImage before = m_window->grab().toImage();
+    QVERIFY2(!before.isNull(), "MainWindow grab before hiding the map failed");
+    const QColor mapPixel = before.pixelColor(windowPoint);
+
+    m_window->setMapOpacity(0);
+    QApplication::processEvents();
+    QTRY_COMPARE_WITH_TIMEOUT(map->backgroundOpacity(), 0.0, 1000);
+    QCOMPARE(map->contentOpacity(), 1.0);
+    const QImage after = m_window->grab().toImage();
+    QVERIFY2(!after.isNull(), "MainWindow grab after hiding the map failed");
+    const QColor actual = after.pixelColor(windowPoint);
+
+    const qreal t = qBound(0.0, qreal(windowPoint.y()) / qMax(1, m_window->height() - 1), 1.0);
+    const QColor top = Theme::palette().wallpaperTop;
+    const QColor bottom = Theme::palette().wallpaperBottom;
+    const QColor expected(qRound(top.red() * (1.0 - t) + bottom.red() * t),
+                          qRound(top.green() * (1.0 - t) + bottom.green() * t),
+                          qRound(top.blue() * (1.0 - t) + bottom.blue() * t));
+    QVERIFY2(colorNear(actual, expected, 12),
+             qPrintable(QStringLiteral("Map at 0% opacity left a stale pixel %1 instead of wallpaper %2")
+                            .arg(actual.name(), expected.name())));
+    QVERIFY2(actual != mapPixel,
+             qPrintable(QStringLiteral("Map pixel %1 survived at 0% opacity").arg(actual.name())));
+}
+
+void GuiWiringTest::mapOpacityOnlyAffectsBaseLayer()
+{
+    auto *nav = m_window->findChild<M3::Sidebar *>(QStringLiteral("navList"));
+    auto *map = m_window->findChild<MapView *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(map != nullptr);
+
+    const int previousOpacity = m_window->mapOpacity();
+    const auto restore = qScopeGuard([&] {
+        nav->setCurrentRow(0);
+        map->clearRoute();
+        map->setShowHopRoute(false);
+        map->setMarkerActive(false);
+        map->clearLocalOrigin();
+        map->setContentOpacity(1.0);
+        m_window->setMapOpacity(previousOpacity);
+        QApplication::processEvents();
+    });
+
+    nav->setCurrentRow(0);
+    map->clearRoute();
+    map->setShowHopRoute(false);
+    map->clearLocalOrigin();
+    m_window->setMapOpacity(0);
+    map->setContentOpacity(1.0);
+    map->setMarker(QPointF(139.7, 35.7), QStringLiteral("Tokyo"));
+    map->setMarkerActive(true);
+    QApplication::processEvents();
+
+    QCOMPARE(map->backgroundOpacity(), 0.0);
+    QCOMPARE(map->contentOpacity(), 1.0);
+    const QImage image = map->grab().toImage();
+    QVERIFY(!image.isNull());
+    const QColor accent = Theme::palette().primary;
+    QVERIFY2(countNear(image, accent, 30) > 0,
+             "Route/marker disappeared when only the map base opacity was zero");
+}
+
+void GuiWiringTest::mapRepaintsAfterDirectThemeApply()
+{
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setThemeMode(previousTheme == 0 ? 1 : 0);
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        QApplication::processEvents();
+    });
+
+    Theme::apply(*qApp, Theme::Mode::Dark, QColor(QStringLiteral("#C4316B")));
+    PaintCountingMapView map;
+    SpeedSparkline spark;
+    map.resize(640, 400);
+    spark.resize(120, 24);
+    map.show();
+    spark.show();
+    QApplication::processEvents();
+    map.resetPaintCount();
+    Theme::apply(*qApp, Theme::Mode::Light, QColor(QStringLiteral("#1E9E63")));
+    QApplication::processEvents();
+    QTest::qWait(20);
+    QVERIFY2(map.paintCount() > 0, "MapView did not repaint after a direct Theme::apply");
+    QCOMPARE(map.accentColor(), Theme::palette().primary);
+    QCOMPARE(spark.accentColor(), Theme::palette().primary);
+}
+
+void GuiWiringTest::settingsRuntimeRowDropsRemovedCopy()
+{
+    auto *settings = m_window->findChild<SettingsPage *>();
+    QVERIFY(settings != nullptr);
+    bool sawRuntimeRow = false;
+    for (QWidget *row : settings->findChildren<QWidget *>(QStringLiteral("settingsRow"))) {
+        auto *title = row->findChild<QLabel *>(QStringLiteral("settingsLabel"));
+        if (!title || title->text() != QStringLiteral("运行时与架构"))
+            continue;
+        sawRuntimeRow = true;
+        auto *hint = row->findChild<QLabel *>(QStringLiteral("settingsHint"));
+        QVERIFY2(!hint || !hint->isVisible() || hint->text().isEmpty(),
+                 qPrintable(QStringLiteral("Removed runtime sentence still visible: %1")
+                                .arg(hint ? hint->text() : QString())));
+        QVERIFY2(!hint || !hint->text().contains(QStringLiteral("QML")),
+                 "Removed QML sentence still present in the runtime row");
+        QVERIFY2(!hint || !hint->text().contains(QStringLiteral("WebEngine")),
+                 "Removed WebEngine sentence still present in the runtime row");
+    }
+    QVERIFY2(sawRuntimeRow, "Settings page lost the runtime and architecture row");
+}
+
+void GuiWiringTest::destructiveButtonsMeetContrastInBothThemes()
+{
+    M3::PillButton button(QStringLiteral("Delete"));
+    button.setVariant(M3::ButtonVariant::Error);
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        QApplication::processEvents();
+    });
+    for (int mode : {0, 1}) {
+        m_window->setThemeMode(mode);
+        m_window->setAccentColor(QStringLiteral("#4C8DF6"));
+        QApplication::processEvents();
+        const double ratio = contrastRatio(button.containerColor(), button.contentColor());
+        QVERIFY2(ratio >= 4.5,
+                 qPrintable(QStringLiteral("Mode %1 destructive button contrast is only %2")
+                                .arg(mode)
+                                .arg(ratio, 0, 'f', 2)));
+    }
+}
+
+void GuiWiringTest::routingGeoIconsFollowTheme()
+{
+    auto *page = m_window->findChild<RoutingPage *>();
+    QVERIFY(page != nullptr);
+    const auto icons = page->findChildren<QLabel *>(QStringLiteral("routingGeoIcon"));
+    QCOMPARE(icons.size(), 2);
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        QApplication::processEvents();
+    });
+    for (int mode : {0, 1}) {
+        m_window->setThemeMode(mode);
+        m_window->setAccentColor(QStringLiteral("#4C8DF6"));
+        QApplication::processEvents();
+        const QColor ink = Theme::palette().onSecondaryContainer;
+        for (QLabel *icon : icons) {
+            const QImage glyph = icon->pixmap().toImage();
+            QVERIFY2(!glyph.isNull(), "Missing routing Geo database icon");
+            QVERIFY2(countNear(glyph, ink, 8) >= 8,
+                     qPrintable(QStringLiteral("Routing Geo icon did not adopt theme %1").arg(mode)));
+        }
+    }
+}
+
+void GuiWiringTest::disabledCustomControlsUseDisabledPalette()
+{
+    const Theme::Palette p = Theme::palette();
+
+    M3::Switch sw;
+    sw.resize(52, 32);
+    sw.setChecked(true);
+    sw.setThumbProgress(1.0);
+    sw.setEnabled(false);
+    sw.show();
+    QApplication::processEvents();
+    const QImage switchImage = sw.grab().toImage();
+    QVERIFY(!switchImage.isNull());
+    const QColor switchTrack = switchImage.pixelColor(6, 16);
+    QVERIFY2(colorNear(switchTrack, p.surfaceLow, 8),
+             qPrintable(QStringLiteral("Disabled switch track %1 does not use disabled palette %2")
+                            .arg(switchTrack.name(), p.surfaceLow.name())));
+    QVERIFY(!colorNear(switchTrack, p.primary, 20));
+
+    M3::SegmentedControl segmented;
+    segmented.addOption(QStringLiteral("Proxy"));
+    segmented.addOption(QStringLiteral("Direct"));
+    segmented.resize(segmented.sizeHint());
+    segmented.setCurrentIndex(0);
+    segmented.setEnabled(false);
+    segmented.show();
+    QApplication::processEvents();
+    const QImage segmentedImage = segmented.grab().toImage();
+    QVERIFY(!segmentedImage.isNull());
+    const QColor segmentFill = segmentedImage.pixelColor(segmented.width() / 4, 8);
+    QVERIFY2(colorNear(segmentFill, p.surfaceHighest, 8),
+             qPrintable(QStringLiteral("Disabled segment fill %1 does not use disabled palette %2")
+                            .arg(segmentFill.name(), p.surfaceHighest.name())));
+    QVERIFY(!colorNear(segmentFill, p.secondaryContainer, 20));
+
+    M3::NumberField number;
+    number.resize(132, 40);
+    number.setEnabled(false);
+    number.show();
+    QApplication::processEvents();
+    const QImage numberImage = number.grab().toImage();
+    QVERIFY(!numberImage.isNull());
+    const QColor numberFill = numberImage.pixelColor(8, 20);
+    QVERIFY2(colorNear(numberFill, p.surfaceLow, 8),
+             qPrintable(QStringLiteral("Disabled number field fill %1 does not use disabled palette %2")
+                            .arg(numberFill.name(), p.surfaceLow.name())));
+    QVERIFY(!colorNear(numberFill, p.surfaceHigh, 8));
+}
+
+void GuiWiringTest::chipActiveStateReservesIndicatorWidth()
+{
+    QWidget host;
+    auto *layout = new QHBoxLayout(&host);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto *chip = new M3::Chip(QStringLiteral("INFO 7"), &host);
+    chip->setCheckIndicatorVisible(true);
+    layout->addWidget(chip);
+    layout->addStretch(1);
+    host.resize(300, 48);
+    host.show();
+    QApplication::processEvents();
+    const int inactiveWidth = chip->width();
+    const int inactiveHint = chip->sizeHint().width();
+    chip->setActive(true);
+    QApplication::processEvents();
+    QVERIFY2(chip->width() >= chip->sizeHint().width(),
+             qPrintable(QStringLiteral("Active chip width %1 is smaller than its hint %2")
+                            .arg(chip->width())
+                            .arg(chip->sizeHint().width())));
+    QVERIFY2(chip->width() > inactiveWidth, "Active chip did not reserve space for its check icon");
+    QVERIFY2(chip->sizeHint().width() > inactiveHint, "Active chip sizeHint did not include its check icon");
+}
+
+void GuiWiringTest::hudSeparatorsBlendWithBackground()
+{
+    auto *pane = m_window->findChild<MapPane *>();
+    auto *nav = m_window->findChild<M3::Sidebar *>(QStringLiteral("navList"));
+    QVERIFY(pane != nullptr);
+    QVERIFY(nav != nullptr);
+    const auto separators = pane->findChildren<QWidget *>(QStringLiteral("mapHudSeparator"));
+    QCOMPARE(separators.size(), 2);
+    const int previousOpacity = m_window->mapOpacity();
+    const auto restore = qScopeGuard([&] {
+        nav->setCurrentRow(0);
+        m_window->setMapOpacity(previousOpacity);
+        QApplication::processEvents();
+    });
+    nav->setCurrentRow(0);
+    m_window->setMapOpacity(100);
+    QApplication::processEvents();
+    const QPoint windowPoint = separators.first()->mapTo(
+        m_window, QPoint(0, separators.first()->height() / 2));
+    const QColor overMap = m_window->grab().toImage().pixelColor(windowPoint);
+    m_window->setMapOpacity(0);
+    QApplication::processEvents();
+    const QColor overWallpaper = m_window->grab().toImage().pixelColor(windowPoint);
+    QVERIFY2(overMap != overWallpaper,
+             qPrintable(QStringLiteral("HUD separator stayed opaque (%1) over different backgrounds")
+                            .arg(overMap.name())));
+}
+
+void GuiWiringTest::keyboardFocusIndicatorsForDropdownAndSwatch()
+{
+    const QColor primary = Theme::palette().primary;
+    M3::Dropdown dropdown;
+    dropdown.addItem(QStringLiteral("Sample"));
+    dropdown.resize(200, 40);
+    dropdown.show();
+    dropdown.activateWindow();
+    if (!QTest::qWaitForWindowActive(&dropdown, 1000))
+        QSKIP("Platform does not grant window activation; skipping keyboard focus check");
+    dropdown.clearFocus();
+    QApplication::processEvents();
+    const QImage dropdownIdle = dropdown.grab().toImage();
+    dropdown.setFocus(Qt::TabFocusReason);
+    QApplication::processEvents();
+    QVERIFY2(dropdown.hasFocus(), "Dropdown did not accept keyboard focus");
+    const QImage dropdownFocused = dropdown.grab().toImage();
+    QVERIFY2(dropdownFocused != dropdownIdle, "Dropdown showed no keyboard focus indicator");
+    QVERIFY2(countNear(dropdownFocused, primary, 24) > 0,
+             "Dropdown focus border does not use the theme primary color");
+
+    M3::ColorSwatch swatch(QColor(QStringLiteral("#C4316B")));
+    swatch.show();
+    swatch.activateWindow();
+    if (!QTest::qWaitForWindowActive(&swatch, 1000))
+        QSKIP("Platform does not grant window activation; skipping keyboard focus check");
+    swatch.clearFocus();
+    QApplication::processEvents();
+    const QImage swatchIdle = swatch.grab().toImage();
+    swatch.setFocus(Qt::TabFocusReason);
+    QApplication::processEvents();
+    QVERIFY2(swatch.hasFocus(), "ColorSwatch did not accept keyboard focus");
+    const QImage swatchFocused = swatch.grab().toImage();
+    QVERIFY2(swatchFocused != swatchIdle, "ColorSwatch showed no keyboard focus indicator");
+    QVERIFY2(countNear(swatchFocused, primary, 24) > 0,
+             "ColorSwatch focus ring does not use the theme primary color");
+}
+
+void GuiWiringTest::settingsAccentSwatchesFollowReload()
+{
+    auto *page = m_window->findChild<SettingsPage *>();
+    QVERIFY(page != nullptr);
+    const auto swatches = page->findChildren<M3::ColorSwatch *>();
+    QCOMPARE(swatches.size(), 6);
+    const QString previousAccent = m_window->accentColor();
+    const auto restore = qScopeGuard([&] {
+        m_window->setAccentColor(previousAccent);
+        page->reload();
+        QApplication::processEvents();
+    });
+    m_window->setAccentColor(QStringLiteral("#C4316B"));
+    page->reload();
+    QApplication::processEvents();
+    int checked = 0;
+    for (M3::ColorSwatch *swatch : swatches) {
+        if (swatch->isChecked()) {
+            ++checked;
+            QCOMPARE(swatch->color().name(), QStringLiteral("#c4316b"));
+        }
+    }
+    QCOMPARE(checked, 1);
+
+    m_window->setAccentColor(QStringLiteral("#123456"));
+    page->reload();
+    QApplication::processEvents();
+    checked = 0;
+    for (M3::ColorSwatch *swatch : swatches)
+        checked += swatch->isChecked() ? 1 : 0;
+    QCOMPARE(checked, 0);
+}
+
 void GuiWiringTest::uiCopyHasNoEscapedPercentOrTypo()
 {
     auto *settingsPage = m_window->findChild<SettingsPage *>();
@@ -3657,6 +4167,65 @@ void GuiWiringTest::routingPageAndSubscriptionDialog()
 
     nav->setCurrentRow(0);
     QApplication::processEvents();
+}
+
+void GuiWiringTest::captureMapAccentScreenshotsWhenRequested()
+{
+    const QString shotDir = qEnvironmentVariable("XRAYA_SHOT_DIR");
+    if (shotDir.isEmpty())
+        QSKIP("XRAYA_SHOT_DIR is not set; skipping map accent screenshot probe");
+    QDir dir(shotDir);
+    QVERIFY2(dir.exists() || dir.mkpath(QStringLiteral(".")),
+             qPrintable(QStringLiteral("Failed to create screenshot directory: %1").arg(shotDir)));
+    auto *nav = m_window->findChild<M3::Sidebar *>(QStringLiteral("navList"));
+    auto *map = m_window->findChild<MapView *>();
+    QVERIFY(nav != nullptr);
+    QVERIFY(map != nullptr);
+    if (auto *snackbar = m_window->findChild<M3::Snackbar *>())
+        snackbar->clearQueue();
+
+    const int previousTheme = m_window->themeMode();
+    const QString previousAccent = m_window->accentColor();
+    const int previousOpacity = m_window->mapOpacity();
+    const auto restore = qScopeGuard([&] {
+        nav->setCurrentRow(0);
+        map->clearRoute();
+        map->setMarkerActive(false);
+        map->setShowHopRoute(false);
+        m_window->setMapOpacity(previousOpacity);
+        m_window->setThemeMode(previousTheme);
+        m_window->setAccentColor(previousAccent);
+        QApplication::processEvents();
+    });
+
+    m_window->resize(1280, 800);
+    m_window->show();
+    QApplication::processEvents();
+    nav->setCurrentRow(0);
+    m_window->setMapOpacity(100);
+    for (int mode : {0, 1}) {
+        m_window->setThemeMode(mode);
+        for (const QString &accent : {QStringLiteral("#4C8DF6"), QStringLiteral("#C4316B"),
+                                      QStringLiteral("#1E9E63"), QStringLiteral("#B26A00")}) {
+            m_window->setAccentColor(accent);
+            map->clearRoute();
+            map->setMarkerActive(false);
+            map->setShowHopRoute(false);
+            map->setContentOpacity(1.0);
+            map->setMarker(QPointF(139.7, 35.7), QStringLiteral("Tokyo"));
+            map->setMarkerActive(true);
+            map->setRouteEndpoints(QPointF(116.4, 39.9), QStringLiteral("Local"),
+                                   QPointF(139.7, 35.7), QStringLiteral("Tokyo"));
+            QApplication::processEvents();
+            QTest::qWait(Motion::enabled() ? 600 : 40);
+            const QString path = dir.filePath(
+                QStringLiteral("map-%1-%2.png")
+                    .arg(mode == 1 ? QStringLiteral("light") : QStringLiteral("dark"),
+                         accent.mid(1).toLower()));
+            QVERIFY2(m_window->grab().save(path),
+                     qPrintable(QStringLiteral("Failed to save screenshot: %1").arg(path)));
+        }
+    }
 }
 
 void GuiWiringTest::captureScreenshotsWhenRequested()

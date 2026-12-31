@@ -50,12 +50,13 @@ public:
     QSize sizeHint() const override;
 
 protected:
+    void changeEvent(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
 
 private:
     QVector<double> m_downSamples;
     QVector<double> m_upSamples;
-    QColor m_accentColor{0x4c, 0x8d, 0xf6};
+    QColor m_accentColor;
     bool m_running = false;
     bool m_dualSeries = false;
     bool m_gridVisible = false;

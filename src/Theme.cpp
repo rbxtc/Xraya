@@ -223,17 +223,20 @@ Palette makePalette(Mode mode, const QColor &requestedAccent)
         p.wallpaperTop = neutral.at(10);
         p.wallpaperBottom = neutral.at(5);
 
-        p.mapOceanTop = QColor(0x16, 0x1b, 0x26);
-        p.mapOceanMid = QColor(0x1a, 0x20, 0x2b);
-        p.mapOceanBottom = QColor(0x10, 0x14, 0x1d);
-        p.mapLand = QColor(0x44, 0x4e, 0x61);
-        p.mapGlow = QColor(0x52, 0x60, 0x78, 55);
-        p.mapCoast = QColor(0x5e, 0x70, 0x91);
-        p.mapGrid = QColor(0x25, 0x2c, 0x3a, 140);
-        p.mapLabelBg = QColor(0x22, 0x27, 0x31, 230);
-        p.mapLabelBorder = QColor(0x43, 0x4c, 0x5c);
-        p.mapLabelText = QColor(0xe4, 0xe6, 0xea);
-        p.mapLabelTextDim = QColor(0x8a, 0x8f, 0x9e);
+        p.mapOceanTop = secondary.at(16);
+        p.mapOceanMid = secondary.at(14);
+        p.mapOceanBottom = secondary.at(10);
+        p.mapLand = secondary.at(32);
+        p.mapGlow = secondary.at(48);
+        p.mapGlow.setAlpha(55);
+        p.mapCoast = secondary.at(60);
+        p.mapGrid = secondary.at(35);
+        p.mapGrid.setAlpha(140);
+        p.mapLabelBg = neutral.at(14);
+        p.mapLabelBg.setAlpha(230);
+        p.mapLabelBorder = neutralVariant.at(30);
+        p.mapLabelText = neutral.at(90);
+        p.mapLabelTextDim = neutralVariant.at(65);
 
         p.success = QColor(0x3d, 0xdc, 0x97);
         p.warning = QColor(0xff, 0xb4, 0x54);
@@ -286,17 +289,20 @@ Palette makePalette(Mode mode, const QColor &requestedAccent)
         p.wallpaperTop = neutral.at(94);
         p.wallpaperBottom = neutral.at(98);
 
-        p.mapOceanTop = QColor(0xbd, 0xd5, 0xec);
-        p.mapOceanMid = QColor(0xcb, 0xdf, 0xf2);
-        p.mapOceanBottom = QColor(0xda, 0xe8, 0xf7);
-        p.mapLand = QColor(0xf8, 0xfa, 0xfd);
-        p.mapGlow = QColor(0x7f, 0xa2, 0xc4, 78);
-        p.mapCoast = QColor(0x8c, 0xa9, 0xc6);
-        p.mapGrid = QColor(0x8f, 0xa9, 0xc5, 80);
-        p.mapLabelBg = QColor(0xff, 0xff, 0xff, 235);
-        p.mapLabelBorder = QColor(0xc9, 0xd5, 0xe4);
-        p.mapLabelText = QColor(0x1b, 0x1f, 0x27);
-        p.mapLabelTextDim = QColor(0x6b, 0x74, 0x85);
+        p.mapOceanTop = secondary.at(90);
+        p.mapOceanMid = secondary.at(86);
+        p.mapOceanBottom = secondary.at(82);
+        p.mapLand = neutral.at(98);
+        p.mapGlow = secondary.at(68);
+        p.mapGlow.setAlpha(78);
+        p.mapCoast = secondary.at(60);
+        p.mapGrid = secondary.at(68);
+        p.mapGrid.setAlpha(80);
+        p.mapLabelBg = neutral.at(99);
+        p.mapLabelBg.setAlpha(235);
+        p.mapLabelBorder = neutralVariant.at(80);
+        p.mapLabelText = neutral.at(10);
+        p.mapLabelTextDim = neutralVariant.at(45);
 
         p.success = QColor(0x0e, 0x8a, 0x5a);
         p.warning = QColor(0x9a, 0x5b, 0x00);

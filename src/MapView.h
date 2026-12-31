@@ -39,6 +39,8 @@ public:
 
     void setContentOpacity(qreal opacity);
     qreal contentOpacity() const { return m_contentOpacity; }
+    void setBackgroundOpacity(qreal opacity);
+    qreal backgroundOpacity() const { return m_backgroundOpacity; }
 
     void setAccentColor(const QColor &color);
     QColor accentColor() const { return m_accentColor; }
@@ -71,6 +73,7 @@ public:
     int displayedHopBadgeCount() const { return m_displayedHopBadgeCount; }
 
 protected:
+    void changeEvent(QEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     void showEvent(QShowEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
@@ -101,11 +104,12 @@ private:
     QPointF m_marker{-1.0, -1.0};
     QString m_markerLabel;
     bool m_markerActive = false;
-    QColor m_accentColor{0x4c, 0x8d, 0xf6};
+    QColor m_accentColor;
     double m_zoom = 1.0;
     QPointF m_pan;
     QPoint m_lastMouse;
     qreal m_contentOpacity = 1.0;
+    qreal m_backgroundOpacity = 1.0;
     int m_insetLeft = 0;
     int m_insetTop = 0;
     int m_insetRight = 0;

@@ -271,6 +271,8 @@ QWidget *RoutingPage::buildGeoCard()
         rowLayout->setContentsMargins(0, 2, 0, 2);
         rowLayout->setSpacing(10);
         auto *icon = new QLabel(row);
+        icon->setObjectName(QStringLiteral("routingGeoIcon"));
+        icon->setProperty("iconResource", QStringLiteral(":/icons/database.svg"));
         icon->setFixedSize(28, 28);
         icon->setPixmap(themedIcon(QStringLiteral(":/icons/database.svg"),
                                    Theme::palette().onSecondaryContainer, 20)
@@ -703,6 +705,12 @@ void RoutingPage::applyTheme()
     }
     if (m_geoUpdateButton)
         m_geoUpdateButton->refreshTheme();
+    const QColor iconColor = Theme::palette().onSecondaryContainer;
+    for (QLabel *icon : findChildren<QLabel *>(QStringLiteral("routingGeoIcon"))) {
+        const QString glyph = icon->property("iconResource").toString();
+        if (!glyph.isEmpty())
+            icon->setPixmap(themedIcon(glyph, iconColor, 20).pixmap(20, 20));
+    }
     m_mode->update();
     rebuildRules();
     refreshGeoStatus();

@@ -436,7 +436,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_sheet->setSummaryText(QStringLiteral("未选择节点"));
     m_sheet->setProtocolText(QString());
     m_sheet->setSpeedText(QStringLiteral("—"));
-    m_sheet->setSparklineAccent(m_accentColor);
+    m_sheet->setSparklineAccent(Theme::palette().primary);
     m_sheet->setSparklineRunning(false);
     if (m_map)
         m_map->clearLocalOrigin();
@@ -4252,9 +4252,9 @@ void MainWindow::setAccentColor(const QString &hex)
     QSettings().setValue(QStringLiteral("ui/accentColor"), m_accentColor);
 
     if (m_map)
-        m_map->setAccentColor(base);
+        m_map->setAccentColor(Theme::palette().primary);
     if (m_sheet)
-        m_sheet->setSparklineAccent(base);
+        m_sheet->setSparklineAccent(Theme::palette().primary);
 
     applyTheme();
 }
@@ -4327,6 +4327,8 @@ void MainWindow::applyTheme()
     if (m_statusDot)
         setStatusDotPhase(m_dotPhase);
 
+    if (m_pane)
+        m_pane->applyTheme();
     if (m_map)
         m_map->update();
     if (m_host)
@@ -4339,6 +4341,7 @@ void MainWindow::applyTheme()
         m_routingPage->applyTheme();
     if (m_sheet)
         m_sheet->applyTheme();
+    updateTrayIcon();
 }
 
 void MainWindow::refreshNavIcons()

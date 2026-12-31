@@ -23,6 +23,7 @@ public:
     int overlayLeftInset() const { return m_overlayLeftInset; }
 
     void setMapOpacity(qreal opacity);
+    void applyTheme();
     void setMapVisible(bool visible, bool animate = true);
     bool isMapVisible() const { return m_mapVisible; }
 

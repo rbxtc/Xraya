@@ -5,6 +5,7 @@
 
 #include <QFile>
 #include <QFontMetricsF>
+#include <QEvent>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -157,6 +158,7 @@ MapView::MapView(QWidget *parent)
     setCursor(Qt::OpenHandCursor);
     setAutoFillBackground(false);
     setAttribute(Qt::WA_OpaquePaintEvent, false);
+    m_accentColor = Theme::palette().primary;
     loadLandmass();
 }
 
@@ -261,6 +263,19 @@ void MapView::setAccentColor(const QColor &color)
         return;
     m_accentColor = color;
     update();
+}
+
+void MapView::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ApplicationPaletteChange) {
+        const QColor primary = Theme::palette().primary;
+        if (primary.isValid())
+            m_accentColor = primary;
+        update();
+    }
 }
 
 void MapView::setRouteEndpoints(const QPointF &originLonLat, const QString &originLabel,
@@ -524,6 +539,15 @@ void MapView::setContentOpacity(qreal opacity)
         m_displayedLabelCount = 0;
         m_displayedHopBadgeCount = 0;
     }
+    update();
+}
+
+void MapView::setBackgroundOpacity(qreal opacity)
+{
+    const qreal clamped = qBound(0.0, opacity, 1.0);
+    if (qFuzzyCompare(clamped, m_backgroundOpacity))
+        return;
+    m_backgroundOpacity = clamped;
     update();
 }
 
@@ -987,63 +1011,68 @@ void MapView::paintEvent(QPaintEvent *event)
 
     const Theme::Palette &theme = Theme::palette();
 
-    painter.setOpacity(m_contentOpacity);
+    const qreal contentOpacity = m_contentOpacity;
+    const qreal backgroundOpacity = m_backgroundOpacity;
+    painter.setOpacity(contentOpacity);
 
-    QLinearGradient ocean(0, 0, 0, height());
-    ocean.setColorAt(0.0, theme.mapOceanTop);
-    ocean.setColorAt(0.55, theme.mapOceanMid);
-    ocean.setColorAt(1.0, theme.mapOceanBottom);
-    painter.fillRect(rect(), ocean);
+    if (backgroundOpacity > 0.001) {
+        painter.save();
+        painter.setOpacity(contentOpacity * backgroundOpacity);
+        QLinearGradient ocean(0, 0, 0, height());
+        ocean.setColorAt(0.0, theme.mapOceanTop);
+        ocean.setColorAt(0.55, theme.mapOceanMid);
+        ocean.setColorAt(1.0, theme.mapOceanBottom);
+        painter.fillRect(rect(), ocean);
 
-    const double worldW = width() * m_zoom;
+        const double worldW = width() * m_zoom;
+        const double originX = (this->width() - worldW) / 2.0 + m_pan.x();
+        const int copyStart = worldW > 1.0
+            ? static_cast<int>(std::floor((0.0 - originX) / worldW)) - 1
+            : -1;
+        const int copyEnd = worldW > 1.0
+            ? static_cast<int>(std::ceil((this->width() - originX) / worldW)) + 1
+            : 1;
 
-    const double originX = (this->width() - worldW) / 2.0 + m_pan.x();
-    const int copyStart = worldW > 1.0
-        ? static_cast<int>(std::floor((0.0 - originX) / worldW)) - 1
-        : -1;
-    const int copyEnd = worldW > 1.0
-        ? static_cast<int>(std::ceil((this->width() - originX) / worldW)) + 1
-        : 1;
-
-    painter.setPen(QPen(theme.mapGrid, 0.8));
-    for (int copy = copyStart; copy <= copyEnd; ++copy) {
-        const double dx = copy * worldW;
-        for (int lon = -180; lon <= 180; lon += 30) {
-            const QPointF top = toScreen(project(lon, kMaxLatitude)) + QPointF(dx, 0);
-            const QPointF bottom = toScreen(project(lon, -kMaxLatitude)) + QPointF(dx, 0);
-            if (top.x() >= -1 && top.x() <= width() + 1)
-                painter.drawLine(top, bottom);
-        }
-        for (int lat = -60; lat <= 60; lat += 30) {
-            const QPointF left = toScreen(project(-180, lat)) + QPointF(dx, 0);
-            const QPointF right = toScreen(project(180, lat)) + QPointF(dx, 0);
-            if (left.y() >= -1 && left.y() <= height() + 1)
-                painter.drawLine(left, right);
-        }
-    }
-
-    painter.setBrush(theme.mapLand);
-
-    for (int copy = copyStart; copy <= copyEnd; ++copy) {
-        const double dx = copy * worldW;
-
-        painter.setBrush(theme.mapLand);
-        painter.setPen(QPen(theme.mapGlow, 2.6));
-        QVector<QPolygonF> screenLand;
-        screenLand.reserve(m_land.size());
-        for (const QPolygonF &land : m_land) {
-            QPolygonF screenPolygon;
-            screenPolygon.reserve(land.size());
-            for (const QPointF &lonLat : land)
-                screenPolygon << toScreen(project(lonLat.x(), lonLat.y())) + QPointF(dx, 0);
-            screenLand.append(screenPolygon);
-            painter.drawPolygon(screenPolygon);
+        painter.setPen(QPen(theme.mapGrid, 0.8));
+        for (int copy = copyStart; copy <= copyEnd; ++copy) {
+            const double dx = copy * worldW;
+            for (int lon = -180; lon <= 180; lon += 30) {
+                const QPointF top = toScreen(project(lon, kMaxLatitude)) + QPointF(dx, 0);
+                const QPointF bottom = toScreen(project(lon, -kMaxLatitude)) + QPointF(dx, 0);
+                if (top.x() >= -1 && top.x() <= width() + 1)
+                    painter.drawLine(top, bottom);
+            }
+            for (int lat = -60; lat <= 60; lat += 30) {
+                const QPointF left = toScreen(project(-180, lat)) + QPointF(dx, 0);
+                const QPointF right = toScreen(project(180, lat)) + QPointF(dx, 0);
+                if (left.y() >= -1 && left.y() <= height() + 1)
+                    painter.drawLine(left, right);
+            }
         }
 
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(theme.mapCoast, 0.9));
-        for (const QPolygonF &polygon : screenLand)
-            painter.drawPolygon(polygon);
+        for (int copy = copyStart; copy <= copyEnd; ++copy) {
+            const double dx = copy * worldW;
+
+            painter.setBrush(theme.mapLand);
+            painter.setPen(QPen(theme.mapGlow, 2.6));
+            QVector<QPolygonF> screenLand;
+            screenLand.reserve(m_land.size());
+            for (const QPolygonF &land : m_land) {
+                QPolygonF screenPolygon;
+                screenPolygon.reserve(land.size());
+                for (const QPointF &lonLat : land)
+                    screenPolygon << toScreen(project(lonLat.x(), lonLat.y())) + QPointF(dx, 0);
+                screenLand.append(screenPolygon);
+                painter.drawPolygon(screenPolygon);
+            }
+
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(theme.mapCoast, 0.9));
+            for (const QPolygonF &polygon : screenLand)
+                painter.drawPolygon(polygon);
+        }
+        painter.restore();
+        painter.setOpacity(contentOpacity);
     }
 
     if (m_showHopRoute)

@@ -438,14 +438,17 @@ void PillButton::refreshTheme()
 QColor PillButton::containerColor() const
 {
     const Theme::Palette &p = Theme::palette();
-    if (!isEnabled())
+    if (!isEnabled()) {
+        if (m_variant == ButtonVariant::Outlined || m_variant == ButtonVariant::Text)
+            return Qt::transparent;
         return p.surfaceHigh;
+    }
     switch (m_variant) {
     case ButtonVariant::Filled:  return p.primary;
     case ButtonVariant::Tonal:   return p.secondaryContainer;
     case ButtonVariant::Outlined:
     case ButtonVariant::Text:    return Qt::transparent;
-    case ButtonVariant::Error:   return p.dangerFill;
+    case ButtonVariant::Error:   return p.error;
     }
     return p.primary;
 }
@@ -519,6 +522,7 @@ void PillButton::paintEvent(QPaintEvent *)
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     const int buttonHeight = heightForSize();
+    const int contentHeight = height();
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     const int pillRadius = m_cornerRadius >= 0
                                ? m_cornerRadius
@@ -614,7 +618,7 @@ void PillButton::paintEvent(QPaintEvent *)
 
     int x = (width() - totalWidth) / 2;
     if (showIndicator) {
-        const QRect iconRect(x, (buttonHeight - m_iconPixels) / 2, m_iconPixels, m_iconPixels);
+        const QRect iconRect(x, (contentHeight - m_iconPixels) / 2, m_iconPixels, m_iconPixels);
         if (m_loading) {
             drawSpinner(iconRect);
         } else {
@@ -623,12 +627,12 @@ void PillButton::paintEvent(QPaintEvent *)
         }
         x += m_iconPixels + gap;
     }
-    const QRect textRect(x, 0, textWidth, buttonHeight);
+    const QRect textRect(x, 0, textWidth, contentHeight);
     painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, label);
     x += textWidth;
     if (trailingWidth > 0) {
         x += trailingGap;
-        const QRect iconRect(x, (buttonHeight - m_trailingIconPixels) / 2,
+        const QRect iconRect(x, (contentHeight - m_trailingIconPixels) / 2,
                              m_trailingIconPixels, m_trailingIconPixels);
         trailingIcon.paint(&painter, iconRect, Qt::AlignCenter,
                            isEnabled() ? QIcon::Normal : QIcon::Disabled);
@@ -997,18 +1001,19 @@ QSize SegmentedControl::minimumSizeHint() const
 void SegmentedControl::paintEvent(QPaintEvent *)
 {
     const Theme::Palette &p = Theme::palette();
+    const bool enabled = isEnabled();
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     painter.setPen(QPen(p.outlineVariant, 1.0));
-    painter.setBrush(p.surfaceHigh);
+    painter.setBrush(enabled ? p.surfaceHigh : p.surfaceLow);
     painter.drawRoundedRect(box, box.height() / 2, box.height() / 2);
 
     const QRect slider = sliderRect();
     if (!slider.isNull()) {
         painter.setPen(Qt::NoPen);
-        painter.setBrush(p.secondaryContainer);
+        painter.setBrush(enabled ? p.secondaryContainer : p.surfaceHighest);
         painter.drawRoundedRect(QRectF(slider).adjusted(0.5, 0.5, -0.5, -0.5),
                                 slider.height() / 2, slider.height() / 2);
     }
@@ -1016,7 +1021,7 @@ void SegmentedControl::paintEvent(QPaintEvent *)
     for (int i = 0; i < m_options.size(); ++i) {
         const QRect seg = segmentRect(i);
         const bool selected = i == m_current;
-        if (!selected && i == m_hover) {
+        if (enabled && !selected && i == m_hover) {
             painter.setPen(Qt::NoPen);
             painter.setBrush(p.surfaceHighest);
             painter.drawRoundedRect(QRectF(seg).adjusted(0.5, 0.5, -0.5, -0.5),
@@ -1027,7 +1032,10 @@ void SegmentedControl::paintEvent(QPaintEvent *)
         labelFont.setPixelSize(m_compact ? 12 : 13);
         labelFont.setWeight(selected ? QFont::DemiBold : QFont::Medium);
         painter.setFont(labelFont);
-        painter.setPen(selected ? p.onSecondaryContainer : p.onSurfaceVariant);
+        const QColor ink = !enabled
+            ? p.textDisabled
+            : (selected ? p.onSecondaryContainer : p.onSurfaceVariant);
+        painter.setPen(ink);
 
         const Option &option = m_options.at(i);
         const QFontMetrics metrics(labelFont);
@@ -1039,10 +1047,7 @@ void SegmentedControl::paintEvent(QPaintEvent *)
         }
         const QPixmap icon = iconResource.isEmpty()
                                  ? QPixmap()
-                                 : tintedPixmap(iconResource,
-                                                selected ? p.onSecondaryContainer
-                                                         : p.onSurfaceVariant,
-                                                selected ? 14 : 16);
+                                 : tintedPixmap(iconResource, ink, selected ? 14 : 16);
         const int iconWidth = icon.isNull() ? 0 : (selected ? 14 : 16);
         const int gap = icon.isNull() ? 0 : 8;
         const int padding = m_compact ? 16 : 20;
@@ -1059,7 +1064,7 @@ void SegmentedControl::paintEvent(QPaintEvent *)
         painter.drawText(QRect(x, seg.top(), textWidth + 2, seg.height()),
                          Qt::AlignLeft | Qt::AlignVCenter, label);
 
-        if (selected && hasFocus() && m_focusVisible) {
+        if (enabled && selected && hasFocus() && m_focusVisible) {
             painter.setBrush(Qt::NoBrush);
             painter.setPen(QPen(p.primary, 2.0));
             painter.drawRoundedRect(QRectF(seg).adjusted(1.5, 1.5, -1.5, -1.5),
@@ -1247,12 +1252,13 @@ QSize NumberField::minimumSizeHint() const
 void NumberField::paintEvent(QPaintEvent *)
 {
     const Theme::Palette &p = Theme::palette();
+    const bool enabled = isEnabled();
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
-    const bool focused = m_edit && m_edit->hasFocus();
+    const bool focused = enabled && m_edit && m_edit->hasFocus();
     const QRectF box = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-    painter.setBrush(p.surfaceHigh);
+    painter.setBrush(enabled ? p.surfaceHigh : p.surfaceLow);
     painter.setPen(QPen(focused ? p.primary : p.outlineVariant, focused ? 1.5 : 1.0));
     painter.drawRoundedRect(box, 20, 20);
 }
@@ -1280,6 +1286,7 @@ ColorSwatch::ColorSwatch(const QColor &color, QWidget *parent)
 {
     setCheckable(true);
     setCursor(Qt::PointingHandCursor);
+    setFocusPolicy(Qt::StrongFocus);
     setFixedSize(36, 36);
     setAttribute(Qt::WA_Hover, true);
 }
@@ -1318,6 +1325,12 @@ void ColorSwatch::paintEvent(QPaintEvent *)
         if (!icon.isNull())
             painter.drawPixmap(QRect(11, 11, 14, 14), icon);
     }
+
+    if (hasFocus() && m_focusVisible) {
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(p.primary, 2.0));
+        painter.drawEllipse(QRectF(1.5, 1.5, width() - 3.0, height() - 3.0));
+    }
 }
 
 void ColorSwatch::enterEvent(QEnterEvent *event)
@@ -1332,6 +1345,22 @@ void ColorSwatch::leaveEvent(QEvent *event)
     m_hovered = false;
     update();
     QAbstractButton::leaveEvent(event);
+}
+
+void ColorSwatch::focusInEvent(QFocusEvent *event)
+{
+    const Qt::FocusReason reason = event->reason();
+    m_focusVisible = reason == Qt::TabFocusReason || reason == Qt::BacktabFocusReason
+                     || reason == Qt::ShortcutFocusReason;
+    update();
+    QAbstractButton::focusInEvent(event);
+}
+
+void ColorSwatch::focusOutEvent(QFocusEvent *event)
+{
+    m_focusVisible = false;
+    update();
+    QAbstractButton::focusOutEvent(event);
 }
 
 // Switch
@@ -1383,16 +1412,17 @@ void Switch::animateTo(bool checked)
 void Switch::paintEvent(QPaintEvent *)
 {
     const Theme::Palette &p = Theme::palette();
+    const bool enabled = isEnabled();
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     const QRectF track(0.5, 4.5, width() - 1.0, height() - 9.0);
     const bool on = isChecked();
-    painter.setPen(on ? Qt::NoPen : QPen(p.outlineVariant, 1.0));
-    painter.setBrush(on ? p.primary : p.surfaceHighest);
+    painter.setPen(on && enabled ? Qt::NoPen : QPen(p.outlineVariant, 1.0));
+    painter.setBrush(!enabled ? p.surfaceLow : on ? p.primary : p.surfaceHighest);
     painter.drawRoundedRect(track, track.height() / 2.0, track.height() / 2.0);
 
-    if (m_hovered && isEnabled()) {
+    if (m_hovered && enabled) {
         QColor layer = on ? p.onPrimary : p.onSurface;
         layer.setAlpha(20);
         painter.setPen(Qt::NoPen);
@@ -1406,24 +1436,24 @@ void Switch::paintEvent(QPaintEvent *)
     const QRectF thumb(x, track.center().y() - thumbSize / 2.0, thumbSize, thumbSize);
 
     painter.setPen(Qt::NoPen);
-    painter.setBrush(on ? p.onPrimary : p.surfaceLow);
+    painter.setBrush(!enabled ? p.surfaceHighest : on ? p.onPrimary : p.surfaceLow);
     painter.drawEllipse(thumb);
 
     const bool darkThumb = on && p.onPrimary.lightness() < 150;
     const QString icon = on ? (darkThumb ? QStringLiteral(":/icons/check-light.svg")
                                           : QStringLiteral(":/icons/check-dark.svg"))
                             : QStringLiteral(":/icons/close.svg");
-    const QPixmap glyph = tintedPixmap(icon, on ? p.primary : p.onSurfaceVariant, 14);
+    const QPixmap glyph = tintedPixmap(
+        icon, !enabled ? p.textDisabled : on ? p.primary : p.onSurfaceVariant, 14);
     if (!glyph.isNull()) {
         painter.drawPixmap(QRect(thumb.center().x() - 7.0, thumb.center().y() - 7.0, 14, 14),
                            glyph);
     }
 
-    if (hasFocus() && m_focusVisible) {
+    if (enabled && hasFocus() && m_focusVisible) {
         painter.setBrush(Qt::NoBrush);
         painter.setPen(QPen(p.primary, 2.0));
-        painter.drawRoundedRect(track.adjusted(-2, -2, 2, 2), track.height() / 2.0 + 2.0,
-                                track.height() / 2.0 + 2.0);
+        painter.drawRoundedRect(QRectF(1.0, 1.0, width() - 2.0, height() - 2.0), 15.0, 15.0);
     }
 }
 
@@ -1479,12 +1509,14 @@ void Chip::setActive(bool active)
     if (m_active == active)
         return;
     m_active = active;
+    updateGeometry();
     update();
 }
 
 void Chip::setCheckIndicatorVisible(bool visible)
 {
     m_checkIndicator = visible;
+    updateGeometry();
     update();
 }
 
@@ -1925,18 +1957,22 @@ QSize Dropdown::sizeHint() const
 void Dropdown::paintEvent(QPaintEvent *)
 {
     const Theme::Palette &p = Theme::palette();
+    const bool enabled = isEnabled();
+    const bool focusVisible = enabled && hasFocus() && m_focusVisible;
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     const QRectF box(0.5, 0.5, width() - 1.0, height() - 1.0);
-    painter.setPen(QPen(m_popup && m_popup->isVisible() ? p.primary : p.outlineVariant, 1.0));
-    painter.setBrush(m_hovered ? p.surfaceHigh : p.surfaceHighest);
+    const bool active = enabled && ((m_popup && m_popup->isVisible()) || focusVisible);
+    painter.setPen(QPen(active ? p.primary : p.outlineVariant, focusVisible ? 1.5 : 1.0));
+    painter.setBrush(!enabled ? p.surfaceLow
+                              : (m_hovered || focusVisible) ? p.surfaceHigh : p.surfaceHighest);
     painter.drawRoundedRect(box, 12, 12);
 
     QFont font = QWidget::font();
     font.setPixelSize(13);
     font.setWeight(QFont::Medium);
     painter.setFont(font);
-    painter.setPen(m_current >= 0 ? p.onSurface : p.textTertiary);
+    painter.setPen(!enabled ? p.textDisabled : m_current >= 0 ? p.onSurface : p.textTertiary);
     const QString text = currentText().isEmpty() ? m_placeholder : currentText();
     const QFontMetrics metrics(font);
     const QRect textRect(14, 0, qMax(0, width() - 48), height());
@@ -1944,7 +1980,8 @@ void Dropdown::paintEvent(QPaintEvent *)
                      metrics.elidedText(text, Qt::ElideRight, textRect.width()));
 
     const QPixmap chevron =
-        tintedPixmap(QStringLiteral(":/icons/chevron-down.svg"), p.onSurfaceVariant, 16);
+        tintedPixmap(QStringLiteral(":/icons/chevron-down.svg"),
+                     enabled ? p.onSurfaceVariant : p.textDisabled, 16);
     if (!chevron.isNull()) {
         painter.drawPixmap(QRect(width() - 30, (height() - 16) / 2, 16, 16), chevron);
     }
@@ -1975,6 +2012,22 @@ void Dropdown::leaveEvent(QEvent *event)
     m_hovered = false;
     update();
     QWidget::leaveEvent(event);
+}
+
+void Dropdown::focusInEvent(QFocusEvent *event)
+{
+    const Qt::FocusReason reason = event->reason();
+    m_focusVisible = reason == Qt::TabFocusReason || reason == Qt::BacktabFocusReason
+                     || reason == Qt::ShortcutFocusReason;
+    update();
+    QWidget::focusInEvent(event);
+}
+
+void Dropdown::focusOutEvent(QFocusEvent *event)
+{
+    m_focusVisible = false;
+    update();
+    QWidget::focusOutEvent(event);
 }
 
 void Dropdown::keyPressEvent(QKeyEvent *event)

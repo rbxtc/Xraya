@@ -328,10 +328,13 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void enterEvent(QEnterEvent *event) override;
     void leaveEvent(QEvent *event) override;
+    void focusInEvent(QFocusEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
 
 private:
     QColor m_color;
     bool m_hovered = false;
+    bool m_focusVisible = false;
 };
 
 class Switch : public QAbstractButton
@@ -503,6 +506,8 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void enterEvent(QEnterEvent *event) override;
     void leaveEvent(QEvent *event) override;
+    void focusInEvent(QFocusEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
@@ -521,6 +526,7 @@ private:
     int m_current = -1;
     QString m_placeholder = QStringLiteral("请选择");
     bool m_hovered = false;
+    bool m_focusVisible = false;
     QFrame *m_popup = nullptr;
     QWidget *m_popupList = nullptr;
     int m_popupHover = -1;

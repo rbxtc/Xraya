@@ -2,6 +2,7 @@
 
 #include "Theme.h"
 
+#include <QEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPaintEvent>
@@ -19,6 +20,7 @@ SpeedSparkline::SpeedSparkline(QWidget *parent)
     setFocusPolicy(Qt::NoFocus);
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    m_accentColor = Theme::palette().primary;
 }
 
 QSize SpeedSparkline::sizeHint() const
@@ -34,6 +36,19 @@ void SpeedSparkline::setAccentColor(const QColor &color)
         return;
     m_accentColor = color;
     update();
+}
+
+void SpeedSparkline::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange
+        || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ApplicationPaletteChange) {
+        const QColor primary = Theme::palette().primary;
+        if (primary.isValid())
+            m_accentColor = primary;
+        update();
+    }
 }
 
 void SpeedSparkline::setRunning(bool running)

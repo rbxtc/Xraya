@@ -19,6 +19,7 @@ public:
     explicit HudSeparator(QWidget *parent = nullptr)
         : QWidget(parent)
     {
+        setObjectName(QStringLiteral("mapHudSeparator"));
         setFixedSize(1, 18);
         setAutoFillBackground(false);
         setAttribute(Qt::WA_TransparentForMouseEvents, true);
@@ -35,14 +36,10 @@ protected:
     void paintEvent(QPaintEvent *) override
     {
         const Theme::Palette &palette = Theme::palette();
-        const QColor base = palette.mapOceanMid;
-        const QColor tone = palette.outlineVariant;
-        constexpr qreal alpha = 120.0 / 255.0;
-        const QColor blended(qRound(tone.red() * alpha + base.red() * (1.0 - alpha)),
-                             qRound(tone.green() * alpha + base.green() * (1.0 - alpha)),
-                             qRound(tone.blue() * alpha + base.blue() * (1.0 - alpha)));
+        QColor tone = palette.outlineVariant;
+        tone.setAlpha(120);
         QPainter painter(this);
-        painter.fillRect(rect(), blended);
+        painter.fillRect(rect(), tone);
     }
 };
 
@@ -126,7 +123,16 @@ void MapPane::resizeEvent(QResizeEvent *event)
 void MapPane::setMapOpacity(qreal opacity)
 {
     m_mapOpacity = qBound(0.0, opacity, 1.0);
-    m_map->setContentOpacity(m_mapOpacity * m_animOpacity);
+    m_map->setBackgroundOpacity(m_mapOpacity);
+}
+
+void MapPane::applyTheme()
+{
+    for (M3::PillButton *button : findChildren<M3::PillButton *>())
+        button->refreshTheme();
+    for (QWidget *separator : findChildren<QWidget *>(QStringLiteral("mapHudSeparator")))
+        separator->update();
+    update();
 }
 
 void MapPane::setMapVisible(bool visible, bool animate)
@@ -141,7 +147,7 @@ void MapPane::setMapVisible(bool visible, bool animate)
     const qreal to = visible ? 1.0 : 0.0;
     if (!animate || !isVisible() || !Motion::enabled() || qFuzzyCompare(from, to)) {
         m_animOpacity = to;
-        m_map->setContentOpacity(m_mapOpacity * to);
+        m_map->setContentOpacity(to);
         return;
     }
 
@@ -151,7 +157,7 @@ void MapPane::setMapVisible(bool visible, bool animate)
         m_opacityAnim->setEasingCurve(QEasingCurve::OutCubic);
         connect(m_opacityAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
             m_animOpacity = v.toReal();
-            m_map->setContentOpacity(m_mapOpacity * m_animOpacity);
+            m_map->setContentOpacity(m_animOpacity);
         });
     }
     m_opacityAnim->stop();

@@ -957,7 +957,7 @@ void SettingsPage::buildAbout(QVBoxLayout *root)
     qtLayout->addWidget(m_qtVersion, 1);
     g->addWidget(formRow(QStringLiteral(":/icons/terminal.svg"),
                          QStringLiteral("运行时与架构"),
-                         QStringLiteral("Qt6 Widgets + 自绘 M3E 组件；无 QML / WebEngine。"),
+                         QString(),
                          qtRow, this));
 }
 
@@ -1411,6 +1411,19 @@ void SettingsPage::reload()
 
     if (m_themeSegment)
         m_themeSegment->setCurrentIndex(qs.value(QStringLiteral("ui/themeMode"), 0).toInt());
+    const QString currentAccent =
+        qs.value(QStringLiteral("ui/accentColor"), Theme::defaultAccent()).toString();
+    auto *accentGroup = m_accentRow ? m_accentRow->findChild<QButtonGroup *>() : nullptr;
+    if (accentGroup)
+        accentGroup->setExclusive(false);
+    for (M3::ColorSwatch *swatch : findChildren<M3::ColorSwatch *>()) {
+        const bool selected =
+            swatch->color().name().compare(currentAccent, Qt::CaseInsensitive) == 0;
+        if (swatch->isChecked() != selected)
+            swatch->setChecked(selected);
+    }
+    if (accentGroup)
+        accentGroup->setExclusive(true);
 
     const QString wallpaper = qs.value(QStringLiteral("ui/wallpaperPath")).toString();
     m_wallpaperName->setText(wallpaper.isEmpty()
