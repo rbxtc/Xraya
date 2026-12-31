@@ -98,7 +98,7 @@ Set `XRAYA_DATA_DIR` to relocate both data and configuration directories.
 ## License
 
 Xraya's source code is licensed under the [GNU General Public License,
-version 3 only](LICENSE) (`GPL-3.0-only`).
+version 3 or any later version](LICENSE) (`GPL-3.0-or-later`).
 
 Bundled third-party assets retain their own terms. See the [icon license](resources/icons/LICENSE.txt)
 and the SIL Open Font License notices for [JetBrains Mono](resources/fonts/OFL-JetBrainsMono.txt)
